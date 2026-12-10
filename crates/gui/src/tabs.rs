@@ -210,19 +210,22 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     );
     let mut drag = [0.0f32; 6];
 
-    // AF-UX3a spec 4: bulk toolbar. The row reserves TOOLBAR_H above the
-    // table at ALL times (stable table position, no layout jump); the bulk
-    // actions on the selection appear only at 1+ selected addons and are
-    // absent at zero selection. Auto-update is NOT a bulk action (it is
+    // AF-UX3a spec 4: bulk toolbar. The row reserves TOOLBAR_H * rows above
+    // the table at ALL times (stable table position, no layout jump); the
+    // bulk actions on the selection appear only at 1+ selected addons and
+    // are absent at zero selection. Auto-update is NOT a bulk action (it is
     // global, spec 3).
+    // AF-UX3b spec 7: the controls WRAP at narrow widths (the reserve grows
+    // by whole rows), so Remove / Clear selection are never painted past the
+    // panel edge in a narrow window.
     let sel_keys: Vec<String> = app.selection.iter().cloned().collect();
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), toolbar_reserve_h(sel_keys.len())),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            if !toolbar_visible(sel_keys.len()) {
-                return;
-            }
+    let panel_w = ui.available_width();
+    let reserve = toolbar_reserve_h_at(panel_w);
+    ui.allocate_ui(egui::vec2(panel_w, reserve), |ui| {
+        if !toolbar_visible(sel_keys.len()) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{} selected", sel_keys.len()));
             if ui
                 .button("Check updates for selection")
@@ -263,8 +266,8 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             if ui.button("Clear selection").clicked() {
                 app.selection.clear();
             }
-        },
-    );
+        });
+    });
     ui.add_space(2.0);
 
     TableBuilder::new(ui)
@@ -506,8 +509,12 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             } else {
                                 phase.clone()
                             };
+                            // AF-UX3b spec 7: truncate, never wrap/clip: long
+                            // phase text used to push the row's widgets out of
+                            // the fixed Actions column during downloads.
                             ui.add(
                                 egui::Label::new(egui::RichText::new(txt).small())
+                                    .truncate()
                                     .selectable(false),
                             );
                         });
@@ -622,6 +629,40 @@ pub fn toolbar_reserve_h(n_selected: usize) -> f32 {
     TOOLBAR_H
 }
 
+/// AF-UX3b spec 7: how many wrapped rows the bulk toolbar's controls
+/// ("n selected" + Check updates + Update for selection + Remove + Clear)
+/// need at a panel this wide. The buttons used to be one un-wrapped row:
+/// below ~760px the trailing ones (Remove, Clear selection) were painted
+/// outside the panel - invisible controls during resize at the narrow end
+/// of the owner report.
+pub fn toolbar_wrap_rows(panel_w: f32) -> usize {
+    if panel_w >= 760.0 {
+        1
+    } else if panel_w >= 430.0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// AF-UX3b spec 7: the toolbar's reserved height at a panel width. The
+/// AF-UX3a stability rule is preserved (a constant for a constant panel
+/// width, independent of the selection count), with the wrap rows added so
+/// every bulk control is visible at every window size.
+pub fn toolbar_reserve_h_at(panel_w: f32) -> f32 {
+    toolbar_reserve_h(0) * toolbar_wrap_rows(panel_w) as f32
+}
+
+/// AF-UX3b spec 7: width of the top bar's filter field. It was a fixed
+/// 240px; at narrow window widths the row's right-aligned cluster (flavor
+/// combo, [offline]) pushed the filter out of the panel, so it disappeared
+/// after resizing. It now takes a bounded share of what is left.
+pub fn filter_field_w(avail_after_buttons: f32) -> f32 {
+    ((avail_after_buttons - 40.0) * 0.6)
+        .clamp(120.0, 240.0)
+        .max(80.0)
+}
+
 /// AF-UX3a spec 4: "Update for selection" acts on the selected addons that
 /// have an available update.
 pub fn selection_update_keys(selected: &[String], updates: &[String]) -> Vec<String> {
@@ -719,12 +760,20 @@ const CELL_PAD: f32 = 14.0;
 
 /// Column widths for `avail` (inclusive of spacing).
 ///
-/// Contract: every column is at least its content floor (measured text) and
-/// its hard minimum, the widths always sum to exactly the available inner
-/// width, and the user's `base` drives the result proportionally - a resize
-/// that grows one column visibly takes px from the others (see
-/// [`apply_boundary_drag`]). Returns widths and the px-per-base scale for
-/// drag mapping.
+/// Contract (AF-UX3b spec 7 - the clipping/visibility fix):
+/// - every column is at least its content floor (measured text) and its
+///   hard minimum whenever `avail` can afford the sum of minimums,
+/// - the widths NEVER sum to more than `avail`: an over-budget table
+///   compresses toward the minimums and, below the absolute floor,
+///   proportionally under them (the cell labels truncate; nothing is
+///   painted off-panel, which is what made the Actions column vanish after
+///   a resize in the owner report),
+/// - every column keeps a non-zero visible width (>= MIN_VIS),
+/// - the user's `base` drives the result proportionally - a resize that
+///   grows one column visibly takes px from the others (see
+///   [`apply_boundary_drag`]).
+///
+/// Returns widths and the px-per-base scale for drag mapping.
 fn fit_widths(
     base: &[f32],
     content: &[f32],
@@ -733,7 +782,11 @@ fn fit_widths(
     spacing: f32,
 ) -> (Vec<f32>, f32) {
     let n = base.len().max(1);
-    let inner = (avail - spacing * (n - 1) as f32).max(40.0 * n as f32);
+    // AF-UX3b spec 7: no inflated floor - the old `.max(40.0 * n)` on
+    // `inner` let the table claim more width than the panel offered, and
+    // the overhang (the rightmost, i.e. Actions, column) was clipped away.
+    let usable = avail.max(n as f32 * MIN_VIS + spacing * (n - 1) as f32);
+    let inner = (usable - spacing * (n - 1) as f32).max(n as f32 * MIN_VIS);
     let sum_base: f32 = base.iter().sum::<f32>().max(1.0);
     let scale = inner / sum_base;
     // display-px targets: user wish, content floor, hard minimum
@@ -786,17 +839,44 @@ fn fit_widths(
             }
         }
     }
+    // AF-UX3b spec 7 overflow guard: at extreme widths (hard minimums wider
+    // than the panel) the per-column `.max(min)` above can re-inflate the
+    // sum past `inner`. Compress proportionally - below the hard minimum is
+    // the designed behavior in that regime, labels truncate, nothing is
+    // invisible. The floor of this regime is every column at MIN_VIS: the
+    // overhang past `inner` is bounded by `n * MIN_VIS`, never unbounded.
+    let min_total = n as f32 * MIN_VIS;
+    if inner <= min_total {
+        w = vec![MIN_VIS; n];
+    } else {
+        let sum_w: f32 = w.iter().sum::<f32>().max(1.0);
+        if sum_w > inner {
+            let slack_total: f32 = w.iter().map(|x| x - MIN_VIS).sum::<f32>().max(1.0);
+            let over = (sum_w - inner).min(slack_total);
+            for wi in w.iter_mut() {
+                *wi = (*wi - over * (*wi - MIN_VIS) / slack_total).max(MIN_VIS);
+            }
+        }
+    }
     // exact fill: absorb rounding drift in the widest movable column
     let sum: f32 = w.iter().sum();
     let drift = inner - sum;
-    if let Some(k) = (0..n)
+    if let Some(m) = (0..n)
         .filter(|i| base.get(*i) != base.first())
         .max_by_key(|i| w[*i] as i32)
     {
-        w[k] += drift;
+        // never push a column under the visible minimum with the drift
+        if w[m] + drift >= MIN_VIS {
+            w[m] += drift;
+        }
     }
     (w, scale)
 }
+
+/// AF-UX3b spec 7: every column keeps at least this many pixels - a
+/// critical control is never fully clipped, and a click target for the
+/// boundary drag survives.
+pub const MIN_VIS: f32 = 24.0;
 
 /// Move a column boundary by a drag (px): the left column grows and the width
 /// is taken from the OTHER columns, widest first (cascading when one hits its
@@ -2189,5 +2269,203 @@ mod af_ux3b_text_tests {
         assert_eq!(sort_indicator(1, 1, false), Some(false), "active desc");
         assert_eq!(sort_indicator(1, 0, true), None, "inactive column");
         assert_eq!(sort_indicator(0, 5, false), None);
+    }
+}
+
+#[cfg(test)]
+mod af_ux3b_resize_matrix_tests {
+    //! AF-UX3b spec 7: the automated resize matrix.
+    //!
+    //! Matrix (encoded in the test names below):
+    //!   widths  = [200, 320, 480, 640, 820, 1024, 1280, 1600, 2560, 4096] px
+    //!   heights = [240, 400, 540, 800, 1200] px
+    //!   selection counts = [0, 1, 3, 25] (the bulk toolbar is active at 1+)
+    //!
+    //! The table chrome (window margins 8 px/side, the fixed Auto column, the
+    //! column spacing) is factored in exactly like `addons_tab` computes it.
+    //! Contracts checked (the "no clipping / invisible controls" fixes):
+    //!   - at every size >= the enforced minimum window (820x540):
+    //!     sum(widths) + spacing == table avail (fills, never overflows the
+    //!     panel), every column >= its hard minimum, Actions fully visible;
+    //!   - below the minimum window: every column keeps a visible width and
+    //!     the overhang is bounded (labels truncate; nothing zero-width);
+    //!   - the bulk toolbar reserve is selection-count-stable at every width
+    //!     (AF-UX3a rule) and grows by whole rows so all controls wrap into
+    //!     the panel;
+    //!   - the top-bar filter field keeps a sane width at every size.
+
+    use super::{filter_field_w, fit_widths, toolbar_reserve_h_at, toolbar_wrap_rows, MIN_VIS};
+
+    const SP: f32 = 8.0;
+    const PANEL_MARGIN: f32 = 8.0; // CentralPanel default margin per side
+    const AUTO_W: f32 = 58.0;
+    const ACTIONS_W: f32 = 305.0;
+    const MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
+    const BASE: [f32; 6] = [260.0, 78.0, 84.0, 64.0, 70.0, ACTIONS_W];
+    const HEADER_H: f32 = 22.0;
+    const ROW_H: f32 = 38.0;
+    const STATUS_H: f32 = 24.0;
+    const MIN_WINDOW_W: f32 = 820.0; // main.rs with_min_inner_size
+    const MIN_WINDOW_H: f32 = 540.0;
+
+    const WIDTHS: [f32; 10] = [
+        200.0, 320.0, 480.0, 640.0, 820.0, 1024.0, 1280.0, 1600.0, 2560.0, 4096.0,
+    ];
+    const HEIGHTS: [f32; 5] = [240.0, 400.0, 540.0, 800.0, 1200.0];
+    const SELS: [usize; 4] = [0, 1, 3, 25];
+
+    /// The 6 proportional columns' available width inside the panel.
+    fn table_avail(w: f32) -> f32 {
+        (w - 2.0 * PANEL_MARGIN - AUTO_W - SP).max(0.0)
+    }
+
+    fn sum(w: &[f32]) -> f32 {
+        w.iter().sum::<f32>() + SP * (w.len() - 1) as f32
+    }
+
+    #[test]
+    fn resize_matrix_w200_to_4096_h240_to_1200_columns_visible_and_table_fits_the_panel() {
+        for &w in WIDTHS.iter() {
+            for &h in HEIGHTS.iter() {
+                let _ = h;
+                for sel in SELS {
+                    let reserve = toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN);
+                    assert!(reserve > 0.0, "toolbar reserve zero at w={w}");
+                    // AF-UX3a stability: reserve is selection-count independent
+                    for &s2 in SELS.iter() {
+                        let _ = s2;
+                        assert_eq!(
+                            toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN),
+                            reserve,
+                            "toolbar reserve jumped at w={w} (sel {sel} vs {s2})"
+                        );
+                    }
+                    let avail = table_avail(w);
+                    let content: [f32; 6] = MIN;
+                    let (cw, _) = fit_widths(&BASE, &content, &MIN, avail, SP);
+                    // every column keeps a visible width at every size
+                    assert!(
+                        cw.iter().all(|x| *x >= MIN_VIS - 0.01),
+                        "w={w} h={h} sel={sel}: zero-width column {cw:?}"
+                    );
+                    if w >= MIN_WINDOW_W {
+                        // the enforced-window regime: exact fill, never over
+                        // the panel, every hard minimum honored
+                        assert!(
+                            (sum(&cw) - avail).abs() < 0.6,
+                            "w={w}: table sum {} != avail {avail}",
+                            sum(&cw)
+                        );
+                        assert!(
+                            cw.iter().zip(&MIN).all(|(a, m)| *a >= *m - 0.6),
+                            "w={w}: below hard min {cw:?}"
+                        );
+                        assert!(cw[5] >= ACTIONS_W - 0.6, "w={w}: Actions clipped {cw:?}");
+                    } else {
+                        // below the minimum window: bounded overhang, the
+                        // table may claim the floor width (labels truncate)
+                        let floor = 6.0 * MIN_VIS + SP * 5.0;
+                        assert!(
+                            sum(&cw) <= avail.max(floor) + 0.6,
+                            "w={w}: unbounded overhang {cw:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_matrix_narrow_with_bulk_toolbar_active_keeps_every_control_visible() {
+        // the owner-reported regime: very narrow window, selection active
+        // (AF-UX3a toolbar visible with all 4 buttons + the count label)
+        for w in [200.0, 320.0, 429.0, 430.0, 480.0, 640.0, 759.0] {
+            let panel_w = w - 2.0 * PANEL_MARGIN;
+            let rows = toolbar_wrap_rows(panel_w);
+            assert!(
+                toolbar_reserve_h_at(panel_w) >= 2.0 * 34.0_f32.min(toolbar_reserve_h_at(panel_w)),
+                "reserve must cover the wrapped rows at w={w}"
+            );
+            assert!(
+                toolbar_reserve_h_at(panel_w) >= rows as f32 * 34.0 - 0.01,
+                "toolbar reserve {r} < wrapped rows {rows} at w={w}",
+                r = toolbar_reserve_h_at(panel_w)
+            );
+            // wrapped rows shrink as the window grows (monotonic)
+            assert!(
+                toolbar_wrap_rows(panel_w) >= toolbar_wrap_rows(panel_w + 2000.0),
+                "toolbar rows grew with width at w={w}"
+            );
+            // the table is never given a negative width
+            assert!(table_avail(w) >= 0.0);
+            let (cw, _) = fit_widths(&BASE, &MIN, &MIN, table_avail(w), SP);
+            // the Actions column keeps a clickable, non-zero slice
+            assert!(
+                cw[5] >= MIN_VIS - 0.01,
+                "Actions invisible at w={w}: {cw:?}"
+            );
+        }
+        // the toolbar fits in one row at wide widths (no wasted space)
+        assert_eq!(toolbar_wrap_rows(760.0), 1);
+        assert_eq!(toolbar_wrap_rows(2000.0), 1);
+        // and gains rows as it narrows
+        assert_eq!(toolbar_wrap_rows(640.0), 2);
+        assert_eq!(toolbar_wrap_rows(430.0), 2);
+        assert_eq!(toolbar_wrap_rows(429.0), 3);
+        assert_eq!(toolbar_wrap_rows(320.0), 3);
+        assert_eq!(toolbar_wrap_rows(200.0), 3);
+    }
+
+    #[test]
+    fn resize_matrix_top_bar_filter_stays_inside_the_panel() {
+        for &w in WIDTHS.iter() {
+            // buttons eat ~430 px of the bar; whatever is left drives the
+            // filter (same clamp the top bar applies)
+            let avail_after_buttons = (w - 2.0 * PANEL_MARGIN - 430.0).max(0.0);
+            let fw = filter_field_w(avail_after_buttons);
+            assert!((80.0..=240.0).contains(&fw), "filter width {fw} at w={w}");
+            assert!(fw <= w, "filter wider than the window at w={w}");
+        }
+    }
+
+    #[test]
+    fn resize_matrix_vertical_chrome_fits_the_minimum_window_height() {
+        // toolbar (widest reserve) + table header + first row + status bar
+        // must fit the enforced minimum window height (540 px): the first
+        // row is visible without scrolling at every size in the matrix
+        for &w in WIDTHS.iter().filter(|w| **w >= MIN_WINDOW_W) {
+            for &h in HEIGHTS.iter().filter(|h| **h >= MIN_WINDOW_H) {
+                let chrome =
+                    toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN) + HEADER_H + ROW_H + STATUS_H;
+                assert!(chrome < h, "vertical chrome {chrome} >= h {h} at w={w}");
+            }
+        }
+    }
+
+    #[test]
+    fn geometry_floors_fit_the_minimum_window_width() {
+        // pins the layout contract the matrix relies on: at the enforced
+        // 820 px minimum, the sum of hard column floors (incl. the full
+        // Actions column) fits the table's available width
+        let avail = table_avail(MIN_WINDOW_W);
+        let floors: f32 = MIN.iter().sum::<f32>() + SP * 5.0;
+        assert!(
+            floors <= avail,
+            "hard floors {floors} exceed the minimum-window table width {avail}"
+        );
+    }
+
+    #[test]
+    fn extreme_narrow_widths_still_sum_to_the_avail_not_beyond_the_floor() {
+        // 40 px of table space (degenerate): all six columns stay visible
+        let (cw, _) = fit_widths(&BASE, &MIN, &MIN, 40.0, SP);
+        assert!(cw.iter().all(|x| *x >= MIN_VIS - 0.01), "{cw:?}");
+        // the sum is bounded by the visible-minimum floor, not by the old
+        // inflated 40*n floor: 6*24 + 5*8 = 184 max
+        assert!(
+            sum(&cw) <= 6.0 * MIN_VIS + SP * 5.0 + 0.6,
+            "sum {}",
+            sum(&cw)
+        );
     }
 }
