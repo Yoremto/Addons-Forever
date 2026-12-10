@@ -29,11 +29,27 @@ pub enum Cmd {
     /// Re-install/update a known addon.
     InstallExisting(String),
     /// Fresh install of a searched addon.
-    InstallNew { provider: ProviderKind, external_id: String, name: String, channel: Option<Channel> },
+    InstallNew {
+        provider: ProviderKind,
+        external_id: String,
+        name: String,
+        channel: Option<Channel>,
+    },
     Uninstall(String),
-    Search { provider: ProviderKind, query: String, page: u32 },
-    Changelog { key: String },
-    SetFlags { key: String, auto: Option<bool>, ignored: Option<bool>, channel: Option<Channel> },
+    Search {
+        provider: ProviderKind,
+        query: String,
+        page: u32,
+    },
+    Changelog {
+        key: String,
+    },
+    SetFlags {
+        key: String,
+        auto: Option<bool>,
+        ignored: Option<bool>,
+        channel: Option<Channel>,
+    },
     /// Turn auto-update on/off for every tracked addon at once.
     SetAutoAll(bool),
     /// Write a portable JSON manifest of the tracked addons.
@@ -41,29 +57,75 @@ pub enum Cmd {
     /// Install every addon listed in a portable JSON manifest.
     ImportAddons(std::path::PathBuf),
     /// Manual provider binding ("set source").
-    Override { key: String, provider: ProviderKind, external_id: String },
+    Override {
+        key: String,
+        provider: ProviderKind,
+        external_id: String,
+    },
     /// Install by pasting a URL (github repo, curse slug page, mmoui file, zip URL).
     InstallUrl(String),
     SaveConfig(Box<AppConfig>),
+    /// AF-IMP-1: the UI's autosaves (window autosize, zoom shortcut) go
+    /// through the command channel: the worker is the only ini writer, so a
+    /// stale UI snapshot can never clobber `[addon ...]` sections the worker
+    /// just persisted. `None` fields stay unchanged.
+    SaveUiConfig {
+        scale: Option<f32>,
+        window_w: Option<f32>,
+        window_h: Option<f32>,
+    },
     /// Query the app release feed (no install).
     CheckAppUpdate,
     /// Install the app update (swap + restart-on-next-launch).
     SelfUpdate,
     /// Result of a background scan; dropped when a newer scan has started.
-    ScanFinished { gen: u64, report: Box<scan::ScanReport> },
+    ScanFinished {
+        gen: u64,
+        report: Box<scan::ScanReport>,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum Ev {
     /// Full store snapshot after every mutation (GUI renders from this).
-    State { addons: Vec<AddonState> },
-    ScanProgress { folder: String, done: usize, total: usize },
-    ScanDone { matched: usize, unmatched: usize },
-    CheckProgress { name: String, done: usize, total: usize },
-    CheckDone { updates: Vec<UpdateInfo>, failed: Vec<(String, String)>, offline: bool },
-    InstallProgress { key: String, name: String, phase: String, bytes: u64, total: Option<u64> },
-    InstallDone { key: String, name: String, version: Option<String> },
-    Failed { key: String, msg: String },
+    State {
+        addons: Vec<AddonState>,
+    },
+    ScanProgress {
+        folder: String,
+        done: usize,
+        total: usize,
+    },
+    ScanDone {
+        matched: usize,
+        unmatched: usize,
+    },
+    CheckProgress {
+        name: String,
+        done: usize,
+        total: usize,
+    },
+    CheckDone {
+        updates: Vec<UpdateInfo>,
+        failed: Vec<(String, String)>,
+        offline: bool,
+    },
+    InstallProgress {
+        key: String,
+        name: String,
+        phase: String,
+        bytes: u64,
+        total: Option<u64>,
+    },
+    InstallDone {
+        key: String,
+        name: String,
+        version: Option<String>,
+    },
+    Failed {
+        key: String,
+        msg: String,
+    },
     SearchDone {
         #[allow(dead_code)] // reserved for UI filtering
         provider: ProviderKind,
@@ -72,19 +134,42 @@ pub enum Ev {
         items: Vec<SearchItem>,
         total: u32,
     },
-    ChangelogDone { key: String, title: String, text: String },
+    ChangelogDone {
+        key: String,
+        title: String,
+        text: String,
+    },
     /// A newer app release exists (the update flows live in Settings).
-    SelfUpdateAvailable { version: String },
+    SelfUpdateAvailable {
+        version: String,
+    },
     /// A just-installed addon declares dependencies that are missing from the
     /// AddOns folder; the GUI offers to install them.
-    DepsFound { addon: String, deps: Vec<DepStatus> },
-    Log { line: String },
-    SelfUpdateDone { info: String },
+    DepsFound {
+        addon: String,
+        deps: Vec<DepStatus>,
+    },
+    Log {
+        line: String,
+    },
+    SelfUpdateDone {
+        info: String,
+    },
+    /// AF-IMP-1: the worker thread ended (panic, runtime failure, spawn
+    /// failure). The UI turns this into a visible banner: a dead worker must
+    /// never present as silent buttons.
+    WorkerDied {
+        msg: String,
+    },
 }
 
 pub struct WorkerHandle {
     pub tx: mpsc::UnboundedSender<Cmd>,
     pub rx: mpsc::UnboundedReceiver<Ev>,
+    /// AF-IMP-1: false once the worker thread has exited for any reason.
+    /// Independent of the event channel, so it also detects a thread that
+    /// died before/without sending anything.
+    pub alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Spawn the worker thread with its own tokio runtime; it owns the StateStore.
@@ -111,22 +196,88 @@ pub fn spawn(cfg: Arc<AppConfig>, data_dir: PathBuf, app_version: &'static str) 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let handle_tx = cmd_tx.clone();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Ev>();
+    // AF-IMP-1: liveness. The flag flips to false when the worker thread
+    // leaves `worker_main` for any reason (normal end, panic, runtime build
+    // failure), so the GUI can show a banner instead of dead buttons.
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let thread_alive = alive.clone();
+    let spawn_alive = alive.clone();
+    let spawn_ev = ev_tx.clone();
 
-    std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("fa-worker".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(async move {
-                run(cmd_tx.clone(), &mut cmd_rx, &ev_tx, cfg, data_dir, app_version).await;
-            });
-        })
-        .expect("spawn worker thread");
+            struct AliveGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for AliveGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _alive = AliveGuard(thread_alive);
+            worker_main(cmd_tx, &mut cmd_rx, &ev_tx, cfg, data_dir, app_version);
+        });
 
-    WorkerHandle { tx: handle_tx, rx: ev_rx }
+    if let Err(e) = spawn_res {
+        spawn_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = spawn_ev.send(Ev::WorkerDied {
+            msg: format!("could not start the background worker: {e}"),
+        });
+    }
+
+    WorkerHandle {
+        tx: handle_tx,
+        rx: ev_rx,
+        alive,
+    }
+}
+
+/// Worker thread body: builds the runtime and runs the command loop. A tokio
+/// runtime build failure and a panic inside the loop are reported on the event
+/// channel (AF-IMP-1) rather than reaching the thread's default panic hook,
+/// where the GUI would see nothing at all.
+fn worker_main(
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    ev: &mpsc::UnboundedSender<Ev>,
+    cfg: Arc<AppConfig>,
+    data_dir: PathBuf,
+    app_version: &'static str,
+) {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = ev.send(Ev::WorkerDied {
+                msg: format!("the background worker could not start (no async runtime): {e}"),
+            });
+            return;
+        }
+    };
+    let body = std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            run(cmd_tx, cmd_rx, ev, cfg, data_dir, app_version).await;
+        })
+    });
+    if let Err(p) = std::panic::catch_unwind(body) {
+        let msg = panic_message(&p);
+        let _ = ev.send(Ev::WorkerDied {
+            msg: format!("the background worker crashed: {msg}"),
+        });
+    }
+}
+
+/// Panic payload to text, for the crash banner.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 struct Worker {
@@ -151,7 +302,9 @@ struct Worker {
 impl Worker {
     fn log(&self, line: impl AsRef<str>) {
         let ts = chrono_now();
-        let _ = self.ev.send(Ev::Log { line: format!("[{ts}] {}", line.as_ref()) });
+        let _ = self.ev.send(Ev::Log {
+            line: format!("[{ts}] {}", line.as_ref()),
+        });
     }
 
     fn addons_dir(&self) -> Option<PathBuf> {
@@ -207,7 +360,10 @@ impl Worker {
     fn start_scan(&mut self) {
         let Some(dir) = self.addons_dir() else {
             self.log("scan: no AddOns directory configured");
-            let _ = self.ev.send(Ev::ScanDone { matched: 0, unmatched: 0 });
+            let _ = self.ev.send(Ev::ScanDone {
+                matched: 0,
+                unmatched: 0,
+            });
             return;
         };
         self.gen += 1;
@@ -218,20 +374,32 @@ impl Worker {
         let tx = self.cmd_tx.clone();
         tokio::spawn(async move {
             let mut progress = |folder: &str, done: usize, total: usize| {
-                let _ = ev.send(Ev::ScanProgress { folder: folder.to_string(), done, total });
+                let _ = ev.send(Ev::ScanProgress {
+                    folder: folder.to_string(),
+                    done,
+                    total,
+                });
             };
             let fut = scan::scan_addons(&ctx, &dir, &sel, &mut progress);
             match tokio::time::timeout(std::time::Duration::from_secs(120), fut).await {
                 Ok(Ok(report)) => {
-                    let _ = tx.send(Cmd::ScanFinished { gen, report: Box::new(report) });
+                    let _ = tx.send(Cmd::ScanFinished {
+                        gen,
+                        report: Box::new(report),
+                    });
                 }
                 Ok(Err(e)) => {
-                    let _ = ev.send(Ev::Failed { key: String::new(), msg: format!("Scan: {e}") });
+                    let _ = ev.send(Ev::Failed {
+                        key: String::new(),
+                        msg: format!("Scan: {e}"),
+                    });
                 }
                 Err(_) => {
                     let _ = ev.send(Ev::Failed {
                         key: String::new(),
-                        msg: "Scan timed out after 120s (folder unreadable or provider unreachable)".into(),
+                        msg:
+                            "Scan timed out after 120s (folder unreadable or provider unreachable)"
+                                .into(),
                     });
                 }
             }
@@ -303,14 +471,21 @@ impl Worker {
                 )),
                 None => self.log("scan: no AddOns directory configured (set the AddOns folder in Settings and press Save settings)"),
             }
-            let _ = self.ev.send(Ev::ScanDone { matched: 0, unmatched: 0 });
+            let _ = self.ev.send(Ev::ScanDone {
+                matched: 0,
+                unmatched: 0,
+            });
             return;
         };
         let ev = self.ev.clone();
         let sel = self.sel(self.cfg.updates.channel);
         self.log(format!("scanning {}", dir.display()));
         let mut progress = |folder: &str, done: usize, total: usize| {
-            let _ = ev.send(Ev::ScanProgress { folder: folder.to_string(), done, total });
+            let _ = ev.send(Ev::ScanProgress {
+                folder: folder.to_string(),
+                done,
+                total,
+            });
         };
         let fut = scan::scan_addons(&self.ctx, &dir, &sel, &mut progress);
         match tokio::time::timeout(std::time::Duration::from_secs(120), fut).await {
@@ -323,7 +498,9 @@ impl Worker {
                 let unmatched = report.unmatched.len();
                 scan::apply_scan_report(&mut self.store, &report, &self.cfg);
                 self.save_state();
-                self.log(format!("scan done: {matched} matched, {unmatched} unmanaged"));
+                self.log(format!(
+                    "scan done: {matched} matched, {unmatched} unmanaged"
+                ));
                 // common mistake: pointing the app at the game install root
                 // (which has an Interface folder) instead of Interface\AddOns
                 if matched == 0 && dir.join("Interface").is_dir() && (unmatched <= 2) {
@@ -337,13 +514,17 @@ impl Worker {
             }
             Ok(Err(e)) => {
                 self.log(format!("scan failed: {e}"));
-                let _ = self.ev.send(Ev::Failed { key: String::new(), msg: format!("Scan: {e}") });
+                let _ = self.ev.send(Ev::Failed {
+                    key: String::new(),
+                    msg: format!("Scan: {e}"),
+                });
             }
             Err(_) => {
                 self.log("scan timed out");
                 let _ = self.ev.send(Ev::Failed {
                     key: String::new(),
-                    msg: "Scan timed out after 120s (folder unreadable or provider unreachable)".into(),
+                    msg: "Scan timed out after 120s (folder unreadable or provider unreachable)"
+                        .into(),
                 });
             }
         }
@@ -359,7 +540,11 @@ impl Worker {
             &reg,
             &sel,
             &mut |name, done, total| {
-                let _ = ev.send(Ev::CheckProgress { name: name.to_string(), done, total });
+                let _ = ev.send(Ev::CheckProgress {
+                    name: name.to_string(),
+                    done,
+                    total,
+                });
             },
         )
         .await
@@ -367,7 +552,10 @@ impl Worker {
             Ok(o) => o,
             Err(e) => {
                 self.log(format!("check failed: {e}"));
-                let _ = self.ev.send(Ev::Failed { key: String::new(), msg: format!("Check: {e}") });
+                let _ = self.ev.send(Ev::Failed {
+                    key: String::new(),
+                    msg: format!("Check: {e}"),
+                });
                 return Default::default();
             }
         };
@@ -402,8 +590,12 @@ impl Worker {
         let reg = Registry::new(&self.ctx);
         let sel = self.sel(self.cfg.updates.channel);
         let ev = self.ev.clone();
-        let names: std::collections::HashMap<String, String> =
-            self.store.addons.iter().map(|(k, a)| (k.clone(), a.name.clone())).collect();
+        let names: std::collections::HashMap<String, String> = self
+            .store
+            .addons
+            .iter()
+            .map(|(k, a)| (k.clone(), a.name.clone()))
+            .collect();
         self.log(format!("updating {} addon(s)", infos.len()));
         let summary = update::apply_updates(
             &self.ctx,
@@ -439,14 +631,24 @@ impl Worker {
                     });
                 }
                 for (key, msg) in &s.failed {
-                    let _ = ev.send(Ev::Failed { key: key.clone(), msg: msg.clone() });
+                    let _ = ev.send(Ev::Failed {
+                        key: key.clone(),
+                        msg: msg.clone(),
+                    });
                 }
                 self.save_state();
-                self.log(format!("apply done: {} updated, {} failed", s.updated, s.failed.len()));
+                self.log(format!(
+                    "apply done: {} updated, {} failed",
+                    s.updated,
+                    s.failed.len()
+                ));
             }
             Err(e) => {
                 self.log(format!("apply failed: {e}"));
-                let _ = ev.send(Ev::Failed { key: String::new(), msg: format!("Apply: {e}") });
+                let _ = ev.send(Ev::Failed {
+                    key: String::new(),
+                    msg: format!("Apply: {e}"),
+                });
             }
         }
     }
@@ -473,7 +675,9 @@ impl Worker {
             match &dep.source {
                 Some((provider, id)) => self.log(format!(
                     "dependency of {addon_name}: {} ({}, resolved to {}#{id})",
-                    dep.name, "found", provider.label()
+                    dep.name,
+                    "found",
+                    provider.label()
                 )),
                 None => self.log(format!(
                     "dependency of {addon_name}: {} (not found in providers)",
@@ -481,11 +685,16 @@ impl Worker {
                 )),
             }
         }
-        let _ = self.ev.send(Ev::DepsFound { addon: addon_name.to_string(), deps: unmet });
+        let _ = self.ev.send(Ev::DepsFound {
+            addon: addon_name.to_string(),
+            deps: unmet,
+        });
     }
 
     async fn do_install_existing(&mut self, key: String) {
-        let Some(st) = self.store.addons.get(&key).cloned() else { return };
+        let Some(st) = self.store.addons.get(&key).cloned() else {
+            return;
+        };
         let reg = Registry::new(&self.ctx);
         let Some(dir) = self.addons_dir() else { return };
         let ev = self.ev.clone();
@@ -495,8 +704,14 @@ impl Worker {
         let owned = self.store.folder_owners();
         let old_folders = st.folders.clone();
         let res: Result<(), String> = async {
-            let metas = provider.meta(&self.ctx, std::slice::from_ref(&st.external_id)).await.map_err(|e| e.to_string())?;
-            let meta = metas.into_iter().next().ok_or("provider returned no data")?;
+            let metas = provider
+                .meta(&self.ctx, std::slice::from_ref(&st.external_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            let meta = metas
+                .into_iter()
+                .next()
+                .ok_or("provider returned no data")?;
             let file = provider
                 .pick(&meta, &sel)
                 .ok_or("no compatible file for this client/channel")?;
@@ -529,10 +744,18 @@ impl Worker {
                 st.pending_update = None;
                 st.cached_remote = Some(meta.clone());
             }
-            for r in install::cleanup_dropped_roots(&dir, &old_folders, &outcome.folders, &owned, &key) {
-                self.log(format!("removed folder {r}, dropped by the update of {name}"));
+            for r in
+                install::cleanup_dropped_roots(&dir, &old_folders, &outcome.folders, &owned, &key)
+            {
+                self.log(format!(
+                    "removed folder {r}, dropped by the update of {name}"
+                ));
             }
-            let _ = ev.send(Ev::InstallDone { key: key.clone(), name: name.clone(), version: outcome.version });
+            let _ = ev.send(Ev::InstallDone {
+                key: key.clone(),
+                name: name.clone(),
+                version: outcome.version,
+            });
             self.check_install_deps(&outcome.folders, &name).await;
             Ok(())
         }
@@ -544,7 +767,13 @@ impl Worker {
         self.save_state();
     }
 
-    async fn do_install_new(&mut self, provider: ProviderKind, external_id: String, name: String, channel: Option<Channel>) {
+    async fn do_install_new(
+        &mut self,
+        provider: ProviderKind,
+        external_id: String,
+        name: String,
+        channel: Option<Channel>,
+    ) {
         let reg = Registry::new(&self.ctx);
         let Some(dir) = self.addons_dir() else {
             self.log("install: no AddOns directory configured (set it in Settings and press Save settings)");
@@ -559,8 +788,14 @@ impl Worker {
         let prov = reg.get(provider);
         let owned = self.store.folder_owners();
         let res: Result<(), String> = async {
-            let metas = prov.meta(&self.ctx, std::slice::from_ref(&external_id)).await.map_err(|e| e.to_string())?;
-            let meta = metas.into_iter().next().ok_or("provider returned no data")?;
+            let metas = prov
+                .meta(&self.ctx, std::slice::from_ref(&external_id))
+                .await
+                .map_err(|e| e.to_string())?;
+            let meta = metas
+                .into_iter()
+                .next()
+                .ok_or("provider returned no data")?;
             // Provider records get renamed and recycled (observed on CurseForge:
             // an addon id found by exact-name search resolving to an unrelated
             // project). Say so in the log instead of silently installing it.
@@ -572,7 +807,9 @@ impl Worker {
                     provider.label()
                 ));
             }
-            let file = prov.pick(&meta, &sel).ok_or("no compatible file for this client/channel")?;
+            let file = prov
+                .pick(&meta, &sel)
+                .ok_or("no compatible file for this client/channel")?;
             let mut prog = {
                 let ev = ev.clone();
                 let key = key.clone();
@@ -623,7 +860,11 @@ impl Worker {
                 st.name = name.clone();
             }
             self.store.upsert(st);
-            let _ = ev.send(Ev::InstallDone { key: key.clone(), name: name.clone(), version: outcome.version });
+            let _ = ev.send(Ev::InstallDone {
+                key: key.clone(),
+                name: name.clone(),
+                version: outcome.version,
+            });
             self.check_install_deps(&outcome.folders, &name).await;
             Ok(())
         }
@@ -636,7 +877,9 @@ impl Worker {
     }
 
     async fn do_uninstall(&mut self, key: String) {
-        let Some(st) = self.store.addons.get(&key).cloned() else { return };
+        let Some(st) = self.store.addons.get(&key).cloned() else {
+            return;
+        };
         let Some(dir) = self.addons_dir() else { return };
         match install::uninstall(&self.ctx, &dir, &st).await {
             Ok(()) => {
@@ -645,7 +888,10 @@ impl Worker {
                 self.save_state();
             }
             Err(e) => {
-                let _ = self.ev.send(Ev::Failed { key, msg: format!("Uninstall: {e}") });
+                let _ = self.ev.send(Ev::Failed {
+                    key,
+                    msg: format!("Uninstall: {e}"),
+                });
             }
         }
     }
@@ -702,10 +948,16 @@ impl Worker {
             }
         };
         if manifest.version > 1 {
-            self.log(format!("import failed: unsupported manifest version {}", manifest.version));
+            self.log(format!(
+                "import failed: unsupported manifest version {}",
+                manifest.version
+            ));
             let _ = self.ev.send(Ev::Failed {
                 key: "import".into(),
-                msg: format!("unsupported manifest version {} (this build reads version 1)", manifest.version),
+                msg: format!(
+                    "unsupported manifest version {} (this build reads version 1)",
+                    manifest.version
+                ),
             });
             return;
         }
@@ -714,11 +966,20 @@ impl Worker {
         let mut ok = 0usize;
         for e in manifest.addons {
             let Some(provider) = ProviderKind::from_key(&e.provider) else {
-                self.log(format!("import skip `{}`: unknown provider `{}`", e.name, e.provider));
+                self.log(format!(
+                    "import skip `{}`: unknown provider `{}`",
+                    e.name, e.provider
+                ));
                 continue;
             };
             let entry_channel = Channel::from_key(&e.channel);
-            self.do_install_new(provider, e.external_id.clone(), e.name.clone(), entry_channel).await;
+            self.do_install_new(
+                provider,
+                e.external_id.clone(),
+                e.name.clone(),
+                entry_channel,
+            )
+            .await;
             let key = addons_forever_core::store::AddonState::key(provider, &e.external_id);
             if let Some(st) = self.store.addons.get_mut(&key) {
                 st.auto_update = e.auto_update;
@@ -744,7 +1005,11 @@ impl Worker {
         let mut page = 0u32;
         let mut err = None;
         loop {
-            match reg.get(provider).search(&self.ctx, &query, page, PER as u32, &sel).await {
+            match reg
+                .get(provider)
+                .search(&self.ctx, &query, page, PER as u32, &sel)
+                .await
+            {
                 Ok(p) => {
                     total = p.total as usize;
                     if p.items.is_empty() {
@@ -765,9 +1030,10 @@ impl Worker {
         }
         if let Some(e) = err {
             if all.is_empty() {
-                let _ = self
-                    .ev
-                    .send(Ev::Failed { key: "search".into(), msg: format!("{} search: {e}", provider.label()) });
+                let _ = self.ev.send(Ev::Failed {
+                    key: "search".into(),
+                    msg: format!("{} search: {e}", provider.label()),
+                });
                 return;
             }
         }
@@ -780,24 +1046,38 @@ impl Worker {
                 .cmp(&a.downloads.unwrap_or(0))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        let _ = self.ev.send(Ev::SearchDone { provider, query, page: 0, items: all, total: total as u32 });
+        let _ = self.ev.send(Ev::SearchDone {
+            provider,
+            query,
+            page: 0,
+            items: all,
+            total: total as u32,
+        });
     }
 
     async fn do_changelog(&mut self, key: String) {
-        let Some(st) = self.store.addons.get(&key).cloned() else { return };
+        let Some(st) = self.store.addons.get(&key).cloned() else {
+            return;
+        };
         let reg = Registry::new(&self.ctx);
         let prov = reg.get(st.provider);
         let meta = match st.cached_remote.clone() {
             Some(m) => m,
             None => {
                 let ev = self.ev.clone();
-                let _ = ev.send(Ev::ChangelogDone { key, title: st.name, text: "No cached metadata. Update first.".into() });
+                let _ = ev.send(Ev::ChangelogDone {
+                    key,
+                    title: st.name,
+                    text: "No cached metadata. Update first.".into(),
+                });
                 return;
             }
         };
         let sel = self.sel(st.channel);
         let title = st.name.clone();
-        let file = prov.pick(&meta, &sel).or_else(|| meta.files.first().cloned());
+        let file = prov
+            .pick(&meta, &sel)
+            .or_else(|| meta.files.first().cloned());
         let text = match file {
             Some(f) => match prov.changelog(&self.ctx, &meta, &f).await {
                 Ok(Some(t)) => t,
@@ -807,6 +1087,20 @@ impl Worker {
             None => "No file available.".into(),
         };
         let _ = self.ev.send(Ev::ChangelogDone { key, title, text });
+    }
+
+    /// AF-IMP-1: `[ui]` autosaves (window size, zoom) land on the worker's
+    /// *current* config, so they can never drop `[addon ...]` sections the
+    /// worker wrote after the UI snapshot was taken.
+    fn do_save_ui(&mut self, scale: Option<f32>, window_w: Option<f32>, window_h: Option<f32>) {
+        let mut c = (*self.cfg).clone();
+        if apply_ui_config(&mut c, scale, window_w, window_h) {
+            self.cfg = Arc::new(c.clone());
+        }
+        let path = addons_forever_core::config::AppConfig::config_path(&self.data_dir);
+        if let Err(e) = c.save(&path) {
+            self.log(format!("autosave failed: {e}"));
+        }
     }
 
     fn do_save_config(&mut self, mut new_cfg: AppConfig, path: &Path) {
@@ -880,7 +1174,9 @@ impl Worker {
         };
         if self.cfg.network.offline {
             if manual {
-                let _ = self.ev.send(Ev::SelfUpdateDone { info: "offline mode: no update check performed".into() });
+                let _ = self.ev.send(Ev::SelfUpdateDone {
+                    info: "offline mode: no update check performed".into(),
+                });
             }
             return;
         }
@@ -890,11 +1186,14 @@ impl Worker {
         match crate::selfupdate::check(&ctx, &repo).await {
             Ok(Some(version)) => {
                 self.log(format!("app update available: {}", version));
-                let _ = ev.send(Ev::SelfUpdateAvailable { version: version.clone() });
+                let _ = ev.send(Ev::SelfUpdateAvailable {
+                    version: version.clone(),
+                });
                 if auto {
                     if cfg!(windows) {
                         let r = repo.clone();
-                        let out = tokio::task::spawn_blocking(move || crate::selfupdate::run(&r)).await;
+                        let out =
+                            tokio::task::spawn_blocking(move || crate::selfupdate::run(&r)).await;
                         let info = match out {
                             Ok(Ok(msg)) => msg,
                             Ok(Err(e)) => format!("app update failed: {e}"),
@@ -919,7 +1218,9 @@ impl Worker {
             Err(e) => {
                 self.log(format!("app update check failed: {e}"));
                 if manual {
-                    let _ = ev.send(Ev::SelfUpdateDone { info: format!("app update check failed: {e}") });
+                    let _ = ev.send(Ev::SelfUpdateDone {
+                        info: format!("app update check failed: {e}"),
+                    });
                 }
             }
         }
@@ -937,7 +1238,8 @@ impl Worker {
     fn do_self_update(&mut self) {
         if self.cfg.network.offline {
             let _ = self.ev.send(Ev::SelfUpdateDone {
-                info: "offline mode: the app will not download anything, including its own update".into(),
+                info: "offline mode: the app will not download anything, including its own update"
+                    .into(),
             });
             return;
         }
@@ -967,6 +1269,39 @@ impl Worker {
     }
 }
 
+/// Apply a UI autosave delta to `cfg` (values clamped exactly like the ini
+/// parser). Returns true when anything changed.
+fn apply_ui_config(
+    cfg: &mut AppConfig,
+    scale: Option<f32>,
+    window_w: Option<f32>,
+    window_h: Option<f32>,
+) -> bool {
+    let mut changed = false;
+    if let Some(s) = scale {
+        let s = s.clamp(0.5, 2.5);
+        if (cfg.ui.scale - s).abs() > f32::EPSILON {
+            cfg.ui.scale = s;
+            changed = true;
+        }
+    }
+    if let Some(w) = window_w {
+        let w = w.clamp(600.0, 8000.0);
+        if (cfg.ui.window_w - w).abs() > f32::EPSILON {
+            cfg.ui.window_w = w;
+            changed = true;
+        }
+    }
+    if let Some(h) = window_h {
+        let h = h.clamp(400.0, 8000.0);
+        if (cfg.ui.window_h - h).abs() > f32::EPSILON {
+            cfg.ui.window_h = h;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn phase_str(p: &InstallProgress) -> &'static str {
     match p {
         InstallProgress::Extracting => "extract",
@@ -988,7 +1323,9 @@ async fn run(
     // Fold legacy state.json/egui-ui.toml/logs into the ini, then delete them.
     let mut cfg = (*cfg).clone();
     if StateStore::migrate_into_cfg(&data_dir, &mut cfg) {
-        let _ = cfg.save(&addons_forever_core::config::AppConfig::config_path(&data_dir));
+        let _ = cfg.save(&addons_forever_core::config::AppConfig::config_path(
+            &data_dir,
+        ));
     }
     let cfg = Arc::new(cfg);
     // Installed addons and their sources persist in the ini: start with the
@@ -1012,15 +1349,22 @@ async fn run(
     w.emit_state();
 
     // startup jobs
+    let mut last_check: i64 = 0;
     let cfg0 = w.cfg.clone();
     let mut startup_check_done = false;
+    let mut superseded = false;
     if cfg0.app.addons_dir.is_some() || cfg0.app.auto_detect {
         if cfg0.ui.scan_on_start {
             w.do_scan().await;
         } else {
             w.log("startup scan disabled ([ui] scan_on_start = false)");
         }
-        if cfg0.updates.check_on_startup {
+        // AF-IMP-1: the startup chain (scan -> check -> apply) is long, and
+        // the command loop is not draining while it runs. Between the steps,
+        // process what the UI queued: a Rescan/SetFlavor there is newer user
+        // intent and supersedes the rest of the chain (it rescans on its own).
+        superseded = drain_startup(&mut w, cmd_rx, &mut last_check).await;
+        if !superseded && cfg0.updates.check_on_startup {
             let outcome = w.do_check().await;
             if cfg0.updates.auto_update {
                 let targets = update::auto_update_targets(&w.store, &outcome.updates);
@@ -1032,16 +1376,21 @@ async fn run(
             // AF-11: a startup check counts as a completed check, so the
             // periodic scheduler is armed without needing a manual Check
             startup_check_done = true;
+            superseded = drain_startup(&mut w, cmd_rx, &mut last_check).await;
         }
     } else {
         w.log("AddOns folder not configured. Open Settings.");
     }
-    w.do_check_app_update(false).await;
+    if !superseded {
+        w.do_check_app_update(false).await;
+    }
 
     // AF-11: arm the periodic cycle from the startup check (a run check set
     // `last_check` before, which is why auto-update only ever worked after a
-    // manual Check)
-    let mut last_check: i64 = if startup_check_done { now_unix() } else { 0 };
+    // manual Check). A check dispatched during the startup drain already set it.
+    if startup_check_done && last_check == 0 {
+        last_check = now_unix();
+    }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1049,95 +1398,9 @@ async fn run(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                match cmd {
-                    Cmd::Rescan => w.start_scan(),
-                    Cmd::SetFlavor(f) => w.do_set_flavor(f).await,
-                    Cmd::ScanFinished { gen, report } => {
-                        if gen != w.gen {
-                            w.log("scan superseded, result discarded");
-                        } else {
-                            let matched = report.matched.len();
-                            let unmatched = report.unmatched.len();
-                            scan::apply_scan_report(&mut w.store, &report, &w.cfg);
-                            w.save_state();
-                            w.log(format!("scan done: {matched} matched, {unmatched} unmanaged"));
-                            let _ = w.ev.send(Ev::ScanDone { matched, unmatched });
-                        }
-                    }
-                    Cmd::Check => { w.do_check().await; last_check = now_unix(); }
-                    Cmd::ApplyAll => {
-                        let outcome = w.do_check().await;
-                        w.do_apply(outcome.updates).await;
-                        last_check = now_unix(); // AF-11: any completed check arms the scheduler
-                    }
-                    Cmd::ApplyKey(key) => {
-                        let info = w.store.addons.get(&key).and_then(|st| {
-                            let p = st.pending_update.clone()?;
-                            let target = st.cached_remote.as_ref()?.files.iter().find(|f| f.file_id == p.file_id)?.clone();
-                            Some(UpdateInfo {
-                                key: key.clone(),
-                                name: st.name.clone(),
-                                current: st.installed_version.clone(),
-                                target,
-                                version: p.version,
-                            })
-                        });
-                        match info {
-                            Some(i) => w.do_apply(vec![i]).await,
-                            None => w.do_install_existing(key).await,
-                        }
-                    }
-                    Cmd::InstallExisting(key) => w.do_install_existing(key).await,
-                    Cmd::InstallNew { provider, external_id, name, channel } => {
-                        w.do_install_new(provider, external_id, name, channel).await
-                    }
-                    Cmd::InstallUrl(url) => match parse_install_url(&w.ctx, &url).await {
-                        Ok((provider, external_id, name)) => {
-                            w.do_install_new(provider, external_id, name, None).await
-                        }
-                        Err(msg) => {
-                            let _ = w.ev.send(Ev::Failed { key: "install-url".into(), msg: msg.clone() });
-                            w.log(format!("bad install URL {url}: {msg}"));
-                        }
-                    },
-                    Cmd::Uninstall(key) => w.do_uninstall(key).await,
-                    Cmd::Search { provider, query, page } => w.do_search(provider, query, page).await,
-                    Cmd::Changelog { key } => w.do_changelog(key).await,
-                    Cmd::ExportAddons(p) => w.do_export(p),
-                    Cmd::ImportAddons(p) => w.do_import(p).await,
-                    Cmd::SetAutoAll(on) => {
-                        for a in w.store.addons.values_mut() {
-                            a.auto_update = on;
-                        }
-                        w.save_state();
-                        w.log(format!("auto-update {} for all addons", if on { "enabled" } else { "disabled" }));
-                    }
-                    Cmd::SetFlags { key, auto, ignored, channel } => {
-                        if let Some(st) = w.store.addons.get_mut(&key) {
-                            if let Some(a) = auto { st.auto_update = a; }
-                            if let Some(i) = ignored { st.ignored = i; }
-                            if let Some(c) = channel { st.channel = c; }
-                        }
-                        w.save_state();
-                    }
-                    Cmd::Override { key, provider, external_id } => {
-                        if let Some(mut st) = w.store.addons.remove(&key) {
-                            st.provider = provider;
-                            st.external_id = external_id.clone();
-                            st.key = AddonState::key(provider, &external_id);
-                            st.manual = true;
-                            st.cached_remote = None;
-                            w.store.upsert(st);
-                            w.save_state();
-                            w.log(format!("source set to {}/{}", provider.label(), external_id));
-                        }
-                    }
-                    Cmd::SaveConfig(new_cfg) => {
-                        let path = AppConfig::config_path(&w.data_dir);
-                        w.do_save_config(*new_cfg, &path);
-                    }
-                    Cmd::CheckAppUpdate => w.do_check_app_update(true).await,
-                    Cmd::SelfUpdate => w.do_self_update(),
+                let d = dispatch(&mut w, cmd, &mut last_check).await;
+                if d.stop {
+                    break;
                 }
             }
             _ = w.watcher_rx.recv() => {
@@ -1165,6 +1428,189 @@ async fn run(
     }
 }
 
+/// Outcome of one dispatched command.
+#[derive(Default)]
+struct Dispatch {
+    stop: bool,
+    /// AF-IMP-1: a queued Rescan / SetFlavor handled between startup steps:
+    /// it carries its own rescan, so the startup chain must not continue.
+    supersede_startup: bool,
+}
+
+/// AF-IMP-1: process commands that queued up while the startup chain ran.
+/// Returns true when one of them superseded the chain.
+async fn drain_startup(
+    w: &mut Worker,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    last_check: &mut i64,
+) -> bool {
+    let mut superseded = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        let d = dispatch(w, cmd, last_check).await;
+        superseded |= d.supersede_startup;
+        if d.stop {
+            break;
+        }
+    }
+    if superseded {
+        w.log("startup steps after a user action were skipped");
+    }
+    superseded
+}
+
+/// One command, one effect. Shared by the command loop and the startup drain
+/// (AF-IMP-1) so queued intents are handled identically in both paths.
+async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
+    let mut d = Dispatch::default();
+    match cmd {
+        Cmd::Rescan => {
+            w.start_scan();
+            d.supersede_startup = true;
+        }
+        Cmd::SetFlavor(f) => {
+            w.do_set_flavor(f).await;
+            d.supersede_startup = true;
+        }
+        Cmd::ScanFinished { gen, report } => {
+            if gen != w.gen {
+                w.log("scan superseded, result discarded");
+            } else {
+                let matched = report.matched.len();
+                let unmatched = report.unmatched.len();
+                scan::apply_scan_report(&mut w.store, &report, &w.cfg);
+                w.save_state();
+                w.log(format!(
+                    "scan done: {matched} matched, {unmatched} unmanaged"
+                ));
+                let _ = w.ev.send(Ev::ScanDone { matched, unmatched });
+            }
+        }
+        Cmd::Check => {
+            w.do_check().await;
+            *last_check = now_unix();
+        }
+        Cmd::ApplyAll => {
+            let outcome = w.do_check().await;
+            w.do_apply(outcome.updates).await;
+            *last_check = now_unix(); // AF-11: any completed check arms the scheduler
+        }
+        Cmd::ApplyKey(key) => {
+            let info = w.store.addons.get(&key).and_then(|st| {
+                let p = st.pending_update.clone()?;
+                let target = st
+                    .cached_remote
+                    .as_ref()?
+                    .files
+                    .iter()
+                    .find(|f| f.file_id == p.file_id)?
+                    .clone();
+                Some(UpdateInfo {
+                    key: key.clone(),
+                    name: st.name.clone(),
+                    current: st.installed_version.clone(),
+                    target,
+                    version: p.version,
+                })
+            });
+            match info {
+                Some(i) => w.do_apply(vec![i]).await,
+                None => w.do_install_existing(key).await,
+            }
+        }
+        Cmd::InstallExisting(key) => w.do_install_existing(key).await,
+        Cmd::InstallNew {
+            provider,
+            external_id,
+            name,
+            channel,
+        } => w.do_install_new(provider, external_id, name, channel).await,
+        Cmd::InstallUrl(url) => match parse_install_url(&w.ctx, &url).await {
+            Ok((provider, external_id, name)) => {
+                w.do_install_new(provider, external_id, name, None).await
+            }
+            Err(msg) => {
+                let _ = w.ev.send(Ev::Failed {
+                    key: "install-url".into(),
+                    msg: msg.clone(),
+                });
+                w.log(format!("bad install URL {url}: {msg}"));
+            }
+        },
+        Cmd::Uninstall(key) => w.do_uninstall(key).await,
+        Cmd::Search {
+            provider,
+            query,
+            page,
+        } => w.do_search(provider, query, page).await,
+        Cmd::Changelog { key } => w.do_changelog(key).await,
+        Cmd::ExportAddons(p) => w.do_export(p),
+        Cmd::ImportAddons(p) => w.do_import(p).await,
+        Cmd::SetAutoAll(on) => {
+            for a in w.store.addons.values_mut() {
+                a.auto_update = on;
+            }
+            w.save_state();
+            w.log(format!(
+                "auto-update {} for all addons",
+                if on { "enabled" } else { "disabled" }
+            ));
+        }
+        Cmd::SetFlags {
+            key,
+            auto,
+            ignored,
+            channel,
+        } => {
+            if let Some(st) = w.store.addons.get_mut(&key) {
+                if let Some(a) = auto {
+                    st.auto_update = a;
+                }
+                if let Some(i) = ignored {
+                    st.ignored = i;
+                }
+                if let Some(c) = channel {
+                    st.channel = c;
+                }
+            }
+            w.save_state();
+        }
+        Cmd::Override {
+            key,
+            provider,
+            external_id,
+        } => {
+            if let Some(mut st) = w.store.addons.remove(&key) {
+                st.provider = provider;
+                st.external_id = external_id.clone();
+                st.key = AddonState::key(provider, &external_id);
+                st.manual = true;
+                st.cached_remote = None;
+                w.store.upsert(st);
+                w.save_state();
+                w.log(format!(
+                    "source set to {}/{}",
+                    provider.label(),
+                    external_id
+                ));
+            }
+        }
+        Cmd::SaveConfig(new_cfg) => {
+            let path = AppConfig::config_path(&w.data_dir);
+            w.do_save_config(*new_cfg, &path);
+        }
+        Cmd::SaveUiConfig {
+            scale,
+            window_w,
+            window_h,
+        } => {
+            w.do_save_ui(scale, window_w, window_h);
+        }
+        Cmd::CheckAppUpdate => w.do_check_app_update(true).await,
+        Cmd::SelfUpdate => w.do_self_update(),
+    }
+    d
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1178,7 +1624,9 @@ fn stream_from_query(query: &str) -> Option<String> {
         let (k, v) = (kv.next()?, kv.next().unwrap_or(""));
         if k.eq_ignore_ascii_case("q") && !v.trim().is_empty() {
             let v = urlencoding(v);
-            if v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            if v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
                 return Some(v);
             }
         }
@@ -1210,7 +1658,10 @@ fn urlencoding(v: &str) -> String {
 }
 
 /// Parse a user-pasted install target into (provider, external_id, name).
-pub(crate) async fn parse_install_url(ctx: &AppCtx, raw: &str) -> Result<(ProviderKind, String, String), String> {
+pub(crate) async fn parse_install_url(
+    ctx: &AppCtx,
+    raw: &str,
+) -> Result<(ProviderKind, String, String), String> {
     let s = raw
         .trim()
         .trim_start_matches("http://")
@@ -1232,13 +1683,12 @@ pub(crate) async fn parse_install_url(ctx: &AppCtx, raw: &str) -> Result<(Provid
             let repo = segs[1];
             let mut id = format!("{owner}/{repo}");
             let mut name = repo.to_string();
-            let stream = stream_from_query(query)
-                .or_else(|| {
-                    segs.iter()
-                        .position(|x| *x == "tag")
-                        .and_then(|i| segs.get(i + 1))
-                        .and_then(|tag| tag.split_once('/').map(|(s, _)| s.to_string()))
-                });
+            let stream = stream_from_query(query).or_else(|| {
+                segs.iter()
+                    .position(|x| *x == "tag")
+                    .and_then(|i| segs.get(i + 1))
+                    .and_then(|tag| tag.split_once('/').map(|(s, _)| s.to_string()))
+            });
             if let Some(st) = stream {
                 id.push('~');
                 id.push_str(&st);
@@ -1282,7 +1732,12 @@ pub(crate) async fn parse_install_url(ctx: &AppCtx, raw: &str) -> Result<(Provid
         && lower.split('?').next().unwrap_or("").ends_with(".zip")
     {
         let file = raw.split('?').next().unwrap_or("addon.zip");
-        let name = file.rsplit('/').next().unwrap_or("addon").trim_end_matches(".zip").to_string();
+        let name = file
+            .rsplit('/')
+            .next()
+            .unwrap_or("addon")
+            .trim_end_matches(".zip")
+            .to_string();
         return Ok((ProviderKind::Zip, raw.trim().to_string(), name));
     }
 
@@ -1301,7 +1756,8 @@ pub(crate) async fn parse_install_url(ctx: &AppCtx, raw: &str) -> Result<(Provid
 
     // bare Tukui slug (elvui, tukui, ...)
     if s.len() >= 3
-        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     {
         return Ok((ProviderKind::Tukui, s.to_string(), s.to_string()));
     }
@@ -1314,7 +1770,10 @@ fn chrono_now() -> String {
 }
 
 /// CLI entry point into the GUI's URL parser.
-pub async fn parse_install_url_pub(ctx: &AppCtx, raw: &str) -> Result<(ProviderKind, String, String), String> {
+pub async fn parse_install_url_pub(
+    ctx: &AppCtx,
+    raw: &str,
+) -> Result<(ProviderKind, String, String), String> {
     parse_install_url(ctx, raw).await
 }
 
@@ -1326,21 +1785,43 @@ mod tests {
     async fn parses_install_targets_offline() {
         // github repo URLs & bare owner/repo
         let ctx = test_ctx();
-        let (p, id, _) = parse_install_url(&ctx, "https://github.com/BigWigsMods/BigWigs/releases").await.unwrap();
-        assert_eq!((p, id.as_str()), (ProviderKind::GitHub, "BigWigsMods/BigWigs"));
-        let (p, id, _) = parse_install_url(&ctx, "johnnystarr/some-addon").await.unwrap();
-        assert_eq!((p, id.as_str()), (ProviderKind::GitHub, "johnnystarr/some-addon"));
+        let (p, id, _) = parse_install_url(&ctx, "https://github.com/BigWigsMods/BigWigs/releases")
+            .await
+            .unwrap();
+        assert_eq!(
+            (p, id.as_str()),
+            (ProviderKind::GitHub, "BigWigsMods/BigWigs")
+        );
+        let (p, id, _) = parse_install_url(&ctx, "johnnystarr/some-addon")
+            .await
+            .unwrap();
+        assert_eq!(
+            (p, id.as_str()),
+            (ProviderKind::GitHub, "johnnystarr/some-addon")
+        );
         // direct zip
         let (p, id, _) =
-            parse_install_url(&ctx, "https://cdn.example.org/files/my-addon-1.2.3.zip?v=2").await.unwrap();
-        assert_eq!((p, id.as_str()), (ProviderKind::Zip, "https://cdn.example.org/files/my-addon-1.2.3.zip?v=2"));
+            parse_install_url(&ctx, "https://cdn.example.org/files/my-addon-1.2.3.zip?v=2")
+                .await
+                .unwrap();
+        assert_eq!(
+            (p, id.as_str()),
+            (
+                ProviderKind::Zip,
+                "https://cdn.example.org/files/my-addon-1.2.3.zip?v=2"
+            )
+        );
         // numeric curse id, bare tukui slug, wowinterface URL
         let (p, id, _) = parse_install_url(&ctx, "2382").await.unwrap();
         assert_eq!((p, id.as_str()), (ProviderKind::Curse, "2382"));
         let (p, id, _) = parse_install_url(&ctx, "elvui").await.unwrap();
         assert_eq!((p, id.as_str()), (ProviderKind::Tukui, "elvui"));
-        let (p, id, _) =
-            parse_install_url(&ctx, "https://www.wowinterface.com/downloads/info19508-Foo.html").await.unwrap();
+        let (p, id, _) = parse_install_url(
+            &ctx,
+            "https://www.wowinterface.com/downloads/info19508-Foo.html",
+        )
+        .await
+        .unwrap();
         assert_eq!((p, id.as_str()), (ProviderKind::WowInterface, "19508"));
         // nonsense rejected
         assert!(parse_install_url(&ctx, "?!??").await.is_err());
@@ -1348,5 +1829,72 @@ mod tests {
 
     fn test_ctx() -> AppCtx {
         AppCtx::new(std::sync::Arc::new(AppConfig::default()), "test")
+    }
+
+    #[test]
+    fn apply_ui_config_updates_only_the_ui_section() {
+        let mut cfg = AppConfig::default();
+        let before = cfg.clone();
+        assert!(
+            !apply_ui_config(&mut cfg, None, None, None),
+            "empty delta = no change"
+        );
+        assert_eq!(cfg, before);
+        assert!(apply_ui_config(
+            &mut cfg,
+            Some(1.25),
+            Some(900.0),
+            Some(600.0)
+        ));
+        assert_eq!(cfg.ui.scale, 1.25);
+        assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (900.0, 600.0));
+        assert_eq!(cfg.app, before.app);
+        // clamped exactly like the ini parser
+        assert!(apply_ui_config(
+            &mut cfg,
+            Some(9.0),
+            Some(-5.0),
+            Some(99000.0)
+        ));
+        assert_eq!(cfg.ui.scale, 2.5);
+        assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (600.0, 8000.0));
+        assert!(
+            !apply_ui_config(&mut cfg, Some(2.5), Some(600.0), Some(8000.0)),
+            "same values = no write"
+        );
+    }
+
+    #[test]
+    fn write_overrides_survive_window_autosave_roundtrip() {
+        // AF-IMP-1 race: the worker records addon intent, then the UI
+        // autosaves [ui]. The autosave must not clobber the addon sections:
+        // the worker applies the delta to ITS OWN current config (the UI no
+        // longer writes the ini at all).
+        let mut worker_cfg = AppConfig::default();
+        worker_cfg.addons.insert(
+            "curse:2382".into(),
+            addons_forever_core::config::AddonOverride {
+                auto_update: Some(true),
+                folders: vec!["BigWigs".into()],
+                ..Default::default()
+            },
+        );
+        assert!(apply_ui_config(
+            &mut worker_cfg,
+            None,
+            Some(1200.0),
+            Some(700.0)
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = addons_forever_core::config::AppConfig::config_path(tmp.path());
+        worker_cfg.save(&path).unwrap();
+        let reloaded = addons_forever_core::config::AppConfig::load(&path).unwrap();
+        let saved = reloaded
+            .addons
+            .get("curse:2382")
+            .expect("[addon ...] section survives the autosave");
+        assert_eq!(saved.folders, vec!["BigWigs".to_string()]);
+        assert_eq!(saved.auto_update, Some(true));
+        assert_eq!(reloaded.ui.window_w, 1200.0);
     }
 }

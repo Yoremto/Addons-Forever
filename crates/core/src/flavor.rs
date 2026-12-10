@@ -20,7 +20,6 @@ pub enum Flavor {
     Titan,
 }
 
-
 impl Flavor {
     pub const ALL: &'static [Flavor] = &[
         Flavor::Forever,
@@ -194,13 +193,18 @@ pub fn default_client_version(flavor: Flavor) -> String {
     .to_string()
 }
 
-/// `"1.60.1" -> Some(16001)`. Accepts `major.minor` (patch 0).
+/// `"1.60.1" -> Some(16001)`. Accepts `major.minor` (patch 0). None on a
+/// non-numeric part; AF-IMP-1: also None on overflow (a huge `game_version`
+/// from a hand-edited ini used to panic the u32 math in debug builds).
 pub fn version_to_interface(v: &str) -> Option<u32> {
     let mut parts = v.trim().split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
     let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
-    Some(major * 10000 + minor * 100 + patch)
+    major
+        .checked_mul(10000)?
+        .checked_add(minor.checked_mul(100)?)?
+        .checked_add(patch)
 }
 
 #[cfg(test)]
@@ -215,12 +219,48 @@ mod tests {
         assert_eq!(version_to_interface("12.1.5"), Some(120105));
         assert_eq!(version_to_interface("1.60"), Some(16000));
         assert_eq!(version_to_interface("garbage"), None);
+        // AF-IMP-1: a hostile `game_version` must never overflow the u32 math
+        assert_eq!(
+            version_to_interface("999999.99.99"),
+            None,
+            "major*10000 overflows"
+        );
+        assert_eq!(
+            version_to_interface("429496.72.96"),
+            None,
+            "sum overflows u32"
+        );
+        assert_eq!(
+            version_to_interface("429497.0.0"),
+            None,
+            "major*10000 overflows u32"
+        );
+        assert_eq!(
+            version_to_interface("99999999999.1.1"),
+            None,
+            "part exceeds u32"
+        );
+        assert_eq!(
+            version_to_interface("429496.72.95"),
+            Some(u32::MAX),
+            "exactly at the cap"
+        );
+        assert_eq!(
+            version_to_interface("429496.72.94"),
+            Some(4294967294),
+            "just under the cap"
+        );
     }
 
     #[test]
     fn flavor_roundtrip() {
         for f in Flavor::ALL {
-            assert_eq!(Flavor::parse(f.as_str()), Some(*f), "roundtrip {}", f.as_str());
+            assert_eq!(
+                Flavor::parse(f.as_str()),
+                Some(*f),
+                "roundtrip {}",
+                f.as_str()
+            );
         }
         assert_eq!(Flavor::parse("camelot"), Some(Flavor::Forever));
         assert_eq!(Flavor::Forever.curse_type_id(), 88568);

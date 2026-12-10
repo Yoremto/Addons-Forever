@@ -10,9 +10,7 @@ use futures::future::BoxFuture;
 use crate::error::Result;
 use crate::providers::Registry;
 use crate::store::{AddonState, PendingUpdate, StateStore};
-use crate::types::{
-    AppCtx, FileSelect, ProviderKind, RemoteFile, RemoteMeta,
-};
+use crate::types::{AppCtx, FileSelect, ProviderKind, RemoteFile, RemoteMeta};
 use crate::util::{version_cmp, version_is_newer, version_key};
 
 use super::install::{self, InstallProgress};
@@ -152,29 +150,45 @@ pub(crate) async fn check_updates_inner(
         let mut fresh = true;
         let metas: Vec<RemoteMeta> = if offline {
             fresh = false;
-            keys.iter().filter_map(|k| store.addons.get(k)?.cached_remote.clone()).collect()
+            keys.iter()
+                .filter_map(|k| store.addons.get(k)?.cached_remote.clone())
+                .collect()
         } else {
-            let ids: Vec<String> =
-                keys.iter().filter_map(|k| store.addons.get(k).map(|s| s.external_id.clone())).collect();
+            let ids: Vec<String> = keys
+                .iter()
+                .filter_map(|k| store.addons.get(k).map(|s| s.external_id.clone()))
+                .collect();
             match provider.meta(ctx, &ids).await {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::warn!(provider = kind.as_str(), "update check meta failed: {e}");
                     failed.push((kind.label().to_string(), e.to_string()));
                     fresh = false;
-                    keys.iter().filter_map(|k| store.addons.get(k)?.cached_remote.clone()).collect()
+                    keys.iter()
+                        .filter_map(|k| store.addons.get(k)?.cached_remote.clone())
+                        .collect()
                 }
             }
         };
-        let mut by_id: BTreeMap<String, RemoteMeta> =
-            metas.into_iter().map(|m| (m.external_id.clone(), m)).collect();
+        let mut by_id: BTreeMap<String, RemoteMeta> = metas
+            .into_iter()
+            .map(|m| (m.external_id.clone(), m))
+            .collect();
 
         for key in keys {
-            let label = store.addons.get(&key).map(|s| s.name.clone()).unwrap_or_else(|| key.clone());
+            let label = store
+                .addons
+                .get(&key)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| key.clone());
             done += 1;
             on_progress(&label, done, total);
-            let Some(state) = store.addons.get_mut(&key) else { continue };
-            let Some(meta) = by_id.remove(&state.external_id).or_else(|| state.cached_remote.clone())
+            let Some(state) = store.addons.get_mut(&key) else {
+                continue;
+            };
+            let Some(meta) = by_id
+                .remove(&state.external_id)
+                .or_else(|| state.cached_remote.clone())
             else {
                 continue; // provider doesn't know it and we have no cache
             };
@@ -186,14 +200,19 @@ pub(crate) async fn check_updates_inner(
             }
             state.last_checked = Some(now);
 
-            let sel = FileSelect { channel: state.channel, ..sel.clone() };
+            let sel = FileSelect {
+                channel: state.channel,
+                ..sel.clone()
+            };
             let Some(target) = provider.pick(&meta, &sel) else {
                 state.pending_update = None;
                 continue;
             };
             if update_needed(state, &target) {
-                state.pending_update =
-                    Some(PendingUpdate { file_id: target.file_id.clone(), version: target.version.clone() });
+                state.pending_update = Some(PendingUpdate {
+                    file_id: target.file_id.clone(),
+                    version: target.version.clone(),
+                });
                 updates.push(UpdateInfo {
                     key: key.clone(),
                     name: state.name.clone(),
@@ -208,7 +227,11 @@ pub(crate) async fn check_updates_inner(
     }
 
     store.last_check = Some(now);
-    Ok(CheckOutcome { updates, failed, offline })
+    Ok(CheckOutcome {
+        updates,
+        failed,
+        offline,
+    })
 }
 
 /// Check every managed addon (batched `meta()` per provider, respecting
@@ -240,7 +263,7 @@ pub async fn check_updates(
 /// in tests); on success the store state is updated, on failure the addon is
 /// recorded and the run continues.
 #[allow(clippy::type_complexity)] // the progress sink needs the inline dyn type:
-// a type alias with a named lifetime erases the higher-ranked FnMut(InstallProgress).
+                                  // a type alias with a named lifetime erases the higher-ranked FnMut(InstallProgress).
 pub(crate) async fn apply_updates_with(
     ctx: &AppCtx,
     store: &mut StateStore,
@@ -258,7 +281,9 @@ pub(crate) async fn apply_updates_with(
     let owned = store.folder_owners();
     for info in infos {
         let Some(state) = store.addons.get(&info.key) else {
-            summary.failed.push((info.key.clone(), "not found in store".into()));
+            summary
+                .failed
+                .push((info.key.clone(), "not found in store".into()));
             continue;
         };
         let meta = meta_stub_for(state);
@@ -267,9 +292,13 @@ pub(crate) async fn apply_updates_with(
             // progress events flow through a channel; the fetch future is polled
             // with a short timeout so events can be forwarded while downloading.
             let (tx, rx) = std::sync::mpsc::channel::<InstallProgress>();
-            let fut = fetch(state, info, Box::new(move |p| {
-                let _ = tx.send(p);
-            }));
+            let fut = fetch(
+                state,
+                info,
+                Box::new(move |p| {
+                    let _ = tx.send(p);
+                }),
+            );
             tokio::pin!(fut);
             let result = loop {
                 match tokio::time::timeout(std::time::Duration::from_millis(100), &mut fut).await {
@@ -287,13 +316,26 @@ pub(crate) async fn apply_updates_with(
             match result {
                 Ok(b) => b,
                 Err(e) => {
-                    summary.failed.push((info.key.clone(), format!("download: {e}")));
+                    summary
+                        .failed
+                        .push((info.key.clone(), format!("download: {e}")));
                     continue;
                 }
             }
         };
         let mut progress = |p: InstallProgress| on_progress(&info.key, &p);
-        match install::install_from_bytes(ctx, addons_dir, &meta, &info.target, bytes, &owned, &info.key, &mut progress).await {
+        match install::install_from_bytes(
+            ctx,
+            addons_dir,
+            &meta,
+            &info.target,
+            bytes,
+            &owned,
+            &info.key,
+            &mut progress,
+        )
+        .await
+        {
             Ok(outcome) => {
                 let old_folders = store
                     .addons
@@ -302,18 +344,28 @@ pub(crate) async fn apply_updates_with(
                     .unwrap_or_default();
                 if let Some(state) = store.addons.get_mut(&info.key) {
                     state.installed_file_id = Some(info.target.file_id.clone());
-                    state.installed_version =
-                        outcome.version.clone().or_else(|| Some(info.version.clone()));
+                    state.installed_version = outcome
+                        .version
+                        .clone()
+                        .or_else(|| Some(info.version.clone()));
                     state.folders = outcome.folders.clone();
                     state.pending_update = None;
                 }
                 // AF-08: folders the update dropped are removed (ownership map
                 // is the pre-update one, so foreign folders are left alone)
-                for r in install::cleanup_dropped_roots(addons_dir, &old_folders, &outcome.folders, &owned, &info.key) {
+                for r in install::cleanup_dropped_roots(
+                    addons_dir,
+                    &old_folders,
+                    &outcome.folders,
+                    &owned,
+                    &info.key,
+                ) {
                     tracing::info!("removed folder {r}, dropped by the update of {}", info.key);
                 }
                 summary.updated += 1;
-                summary.updated_keys.push((info.key.clone(), outcome.version.clone()));
+                summary
+                    .updated_keys
+                    .push((info.key.clone(), outcome.version.clone()));
             }
             Err(e) => summary.failed.push((info.key.clone(), e.to_string())),
         }
@@ -331,9 +383,14 @@ pub async fn apply_updates(
     addons_dir: &Path,
     on_progress: &mut (dyn FnMut(&str, &InstallProgress) + Send),
 ) -> Result<ApplySummary> {
+    // AF-IMP-1: this is the download path (`download_zip` below), so the
+    // offline checkbox must gate it here, exactly as `install::install` does.
+    // Without it, worker ApplyAll/auto-update and `cli update` reached the
+    // network with `network.offline` on.
+    ctx.ensure_online()?;
     let mut fetch = |state: &AddonState,
-                      info: &UpdateInfo,
-                      mut prog: Box<dyn FnMut(InstallProgress) + Send>|
+                     info: &UpdateInfo,
+                     mut prog: Box<dyn FnMut(InstallProgress) + Send>|
      -> BoxFuture<'static, Result<Vec<u8>>> {
         let ctx = ctx.clone();
         let meta = meta_stub_for(state);
@@ -354,7 +411,12 @@ pub async fn apply_updates(
 pub fn auto_update_targets(store: &StateStore, updates: &[UpdateInfo]) -> Vec<UpdateInfo> {
     updates
         .iter()
-        .filter(|u| store.addons.get(&u.key).is_some_and(|s| s.auto_update && !s.ignored))
+        .filter(|u| {
+            store
+                .addons
+                .get(&u.key)
+                .is_some_and(|s| s.auto_update && !s.ignored)
+        })
         .cloned()
         .collect()
 }
@@ -504,8 +566,11 @@ mod tests {
             let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
             let opts = SimpleFileOptions::default();
             z.start_file(format!("{name}/{name}.toc"), opts).unwrap();
-            z.write_all(format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\n").as_bytes())
-                .unwrap();
+            z.write_all(
+                format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\n")
+                    .as_bytes(),
+            )
+            .unwrap();
             z.finish().unwrap().into_inner()
         }
 
@@ -526,14 +591,20 @@ mod tests {
         let zip_bytes = build_zip("Test", "1.2.0");
         // fetch forwards two download-progress events, then returns the zip
         let mut fetch = move |_: &AddonState,
-                             _: &UpdateInfo,
-                             mut prog: Box<dyn FnMut(InstallProgress) + Send>|
-         -> BoxFuture<'static, Result<Vec<u8>>> {
+                              _: &UpdateInfo,
+                              mut prog: Box<dyn FnMut(InstallProgress) + Send>|
+              -> BoxFuture<'static, Result<Vec<u8>>> {
             let bytes = zip_bytes.clone();
             Box::pin(async move {
-                prog(InstallProgress::Downloading { bytes: 0, total: Some(100) });
+                prog(InstallProgress::Downloading {
+                    bytes: 0,
+                    total: Some(100),
+                });
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                prog(InstallProgress::Downloading { bytes: 100, total: Some(100) });
+                prog(InstallProgress::Downloading {
+                    bytes: 100,
+                    total: Some(100),
+                });
                 Ok(bytes)
             })
         };
@@ -548,10 +619,16 @@ mod tests {
         };
 
         let ctx = ctx();
-        let summary =
-            apply_updates_with(&ctx, &mut store, &infos, &addons, &mut on_progress, &mut fetch)
-                .await
-                .unwrap();
+        let summary = apply_updates_with(
+            &ctx,
+            &mut store,
+            &infos,
+            &addons,
+            &mut on_progress,
+            &mut fetch,
+        )
+        .await
+        .unwrap();
         assert_eq!(summary.updated, 1);
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&0), "start event forwarded: {seen:?}");
@@ -564,9 +641,15 @@ mod tests {
         st.installed_version = Some("1.60.28".into());
         // freshly ingested: no installed_file_id
         let mut f = file("f7", "1.60.28-forever", 10);
-        assert!(!update_needed(&st, &f), "1.60.28 vs 1.60.28-forever is the same version");
+        assert!(
+            !update_needed(&st, &f),
+            "1.60.28 vs 1.60.28-forever is the same version"
+        );
         f.version = "1.60.29-forever".into();
-        assert!(update_needed(&st, &f), "1.60.29-forever is newer than 1.60.28");
+        assert!(
+            update_needed(&st, &f),
+            "1.60.29-forever is newer than 1.60.28"
+        );
         // letter-suffix versions are real updates
         st.installed_version = Some("1.0.0c".into());
         f.version = "1.0.0d".into();
@@ -580,26 +663,59 @@ mod tests {
         let mut st = state(ProviderKind::Curse, "1", &["A"]);
         // never installed by us → update
         st.installed_file_id = None;
-        assert!(update_needed(&st, &file("f2", "1.0.1", 5)), "no install proof → update");
-        assert!(!update_needed(&st, &file("f2", "1.0.0", 5)), "ingested addon, same version → up to date");
+        assert!(
+            update_needed(&st, &file("f2", "1.0.1", 5)),
+            "no install proof → update"
+        );
+        assert!(
+            !update_needed(&st, &file("f2", "1.0.0", 5)),
+            "ingested addon, same version → up to date"
+        );
         // AF-16: provider lagging behind the user's install is not an update
-        assert!(!update_needed(&st, &file("f0", "0.9.0", 5)), "older version → no update (no install proof)");
+        assert!(
+            !update_needed(&st, &file("f0", "0.9.0", 5)),
+            "older version → no update (no install proof)"
+        );
         st.installed_file_id = Some("old-file".into());
         // same file id → no update
-        assert!(!update_needed(&st, &file("old-file", "9.9.9", 9)), "same file id → up to date");
+        assert!(
+            !update_needed(&st, &file("old-file", "9.9.9", 9)),
+            "same file id → up to date"
+        );
         // different id, newer version → update
-        assert!(update_needed(&st, &file("f2", "1.0.1", 5)), "newer version → update");
+        assert!(
+            update_needed(&st, &file("f2", "1.0.1", 5)),
+            "newer version → update"
+        );
         // different id, older/equal version → no update
-        assert!(!update_needed(&st, &file("f2", "1.0.0", 5)), "equal version → no update");
-        assert!(!update_needed(&st, &file("f0", "0.9.0", 5)), "older version → no update");
+        assert!(
+            !update_needed(&st, &file("f2", "1.0.0", 5)),
+            "equal version → no update"
+        );
+        assert!(
+            !update_needed(&st, &file("f0", "0.9.0", 5)),
+            "older version → no update"
+        );
         // incomparable versions: fall back to date
-        assert!(update_needed(&st, &file("f2", "nightly", 100)), "incomparable + dated → update");
-        assert!(!update_needed(&st, &file("f2", "nightly", 0)), "incomparable + undated → no update");
+        assert!(
+            update_needed(&st, &file("f2", "nightly", 100)),
+            "incomparable + dated → update"
+        );
+        assert!(
+            !update_needed(&st, &file("f2", "nightly", 0)),
+            "incomparable + undated → no update"
+        );
         st.installed_version = None;
-        assert!(update_needed(&st, &file("f2", "1.0.0", 5)), "version unknown + new file → update");
+        assert!(
+            update_needed(&st, &file("f2", "1.0.0", 5)),
+            "version unknown + new file → update"
+        );
         st.installed_version = Some("1.0.0".into());
         assert!(update_needed(&st, &file("f2", "1.1", 5)));
-        assert!(!update_needed(&st, &file("old-file", "1.1", 5)), "id match wins over version");
+        assert!(
+            !update_needed(&st, &file("old-file", "1.1", 5)),
+            "id match wins over version"
+        );
     }
 
     fn offline_cfg() -> std::sync::Arc<AppConfig> {
@@ -639,23 +755,25 @@ mod tests {
         };
         let gh = MetaProvider {
             kind: ProviderKind::GitHub,
-            metas: vec![meta_with(ProviderKind::GitHub, "o/r", vec![file("new", "2.0", 10)])],
+            metas: vec![meta_with(
+                ProviderKind::GitHub,
+                "o/r",
+                vec![file("new", "2.0", 10)],
+            )],
             calls: calls.clone(),
         };
-        let providers: BTreeMap<ProviderKind, &dyn Provider> =
-            [(ProviderKind::Curse, &curse as &dyn Provider), (ProviderKind::GitHub, &gh as &dyn Provider)]
-                .into_iter()
-                .collect();
+        let providers: BTreeMap<ProviderKind, &dyn Provider> = [
+            (ProviderKind::Curse, &curse as &dyn Provider),
+            (ProviderKind::GitHub, &gh as &dyn Provider),
+        ]
+        .into_iter()
+        .collect();
 
         let app = ctx();
         let mut progress = Vec::new();
-        let updates = check_updates_inner(
-            &app,
-            &mut store,
-            &providers,
-            &sel(),
-            &mut |n, d, t| progress.push((n.to_string(), d, t)),
-        )
+        let updates = check_updates_inner(&app, &mut store, &providers, &sel(), &mut |n, d, t| {
+            progress.push((n.to_string(), d, t))
+        })
         .await
         .unwrap();
         assert!(updates.is_clean() && updates.failed.is_empty());
@@ -671,10 +789,32 @@ mod tests {
         assert_eq!(s.pending_update.as_ref().unwrap().file_id, "new");
         assert!(s.cached_remote.is_some(), "meta cached");
         assert!(s.cached_at.is_some() && s.last_checked.is_some());
-        assert!(store.get(ProviderKind::GitHub, "o/r").unwrap().pending_update.is_none());
-        assert!(store.get(ProviderKind::Zip, "local:Junk").unwrap().last_checked.is_none(), "local skipped");
-        assert!(store.get(ProviderKind::Tukui, "aura").unwrap().last_checked.is_none(), "ignored skipped");
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "one meta() per provider with work");
+        assert!(store
+            .get(ProviderKind::GitHub, "o/r")
+            .unwrap()
+            .pending_update
+            .is_none());
+        assert!(
+            store
+                .get(ProviderKind::Zip, "local:Junk")
+                .unwrap()
+                .last_checked
+                .is_none(),
+            "local skipped"
+        );
+        assert!(
+            store
+                .get(ProviderKind::Tukui, "aura")
+                .unwrap()
+                .last_checked
+                .is_none(),
+            "ignored skipped"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one meta() per provider with work"
+        );
         assert!(store.last_check.is_some());
         assert_eq!(progress.len(), 2);
         assert_eq!(progress[1].2, 2, "total counts checked addons only");
@@ -683,20 +823,45 @@ mod tests {
         let mut app_off = ctx();
         app_off.cfg = offline_cfg();
         let calls2 = Arc::new(AtomicUsize::new(0));
-        let curse2 = MetaProvider { kind: ProviderKind::Curse, metas: vec![], calls: calls2.clone() };
-        let gh2 = MetaProvider { kind: ProviderKind::GitHub, metas: vec![], calls: calls2.clone() };
-        let providers2: BTreeMap<ProviderKind, &dyn Provider> =
-            [(ProviderKind::Curse, &curse2 as &dyn Provider), (ProviderKind::GitHub, &gh2 as &dyn Provider)]
-                .into_iter()
-                .collect();
+        let curse2 = MetaProvider {
+            kind: ProviderKind::Curse,
+            metas: vec![],
+            calls: calls2.clone(),
+        };
+        let gh2 = MetaProvider {
+            kind: ProviderKind::GitHub,
+            metas: vec![],
+            calls: calls2.clone(),
+        };
+        let providers2: BTreeMap<ProviderKind, &dyn Provider> = [
+            (ProviderKind::Curse, &curse2 as &dyn Provider),
+            (ProviderKind::GitHub, &gh2 as &dyn Provider),
+        ]
+        .into_iter()
+        .collect();
         // simulate: reset the curse state to outdated so the cache flags it again
-        store.get_mut(ProviderKind::Curse, "2382").unwrap().installed_file_id = Some("old-file".into());
+        store
+            .get_mut(ProviderKind::Curse, "2382")
+            .unwrap()
+            .installed_file_id = Some("old-file".into());
         let outcome_off =
-            check_updates_inner(&app_off, &mut store, &providers2, &sel(), &mut |_, _, _| {}).await.unwrap();
-        assert!(outcome_off.offline && !outcome_off.is_clean(), "offline is never a clean check");
+            check_updates_inner(&app_off, &mut store, &providers2, &sel(), &mut |_, _, _| {})
+                .await
+                .unwrap();
+        assert!(
+            outcome_off.offline && !outcome_off.is_clean(),
+            "offline is never a clean check"
+        );
         assert_eq!(outcome_off.updates.len(), 1);
-        assert_eq!(outcome_off.updates[0].target.file_id, "new", "offline uses cached_remote");
-        assert_eq!(calls2.load(Ordering::SeqCst), 0, "offline makes no network meta calls");
+        assert_eq!(
+            outcome_off.updates[0].target.file_id, "new",
+            "offline uses cached_remote"
+        );
+        assert_eq!(
+            calls2.load(Ordering::SeqCst),
+            0,
+            "offline makes no network meta calls"
+        );
     }
 
     #[test]
@@ -724,19 +889,102 @@ mod tests {
             target: file("f", "1.1", 1),
             version: "1.1".into(),
         };
-        let all = vec![upd("curse:on"), upd("curse:off"), upd("curse:ign"), upd("curse:missing")];
+        let all = vec![
+            upd("curse:on"),
+            upd("curse:off"),
+            upd("curse:ign"),
+            upd("curse:missing"),
+        ];
         let targets = auto_update_targets(&store, &all);
-        assert_eq!(targets.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), ["curse:on"]);
+        assert_eq!(
+            targets.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(),
+            ["curse:on"]
+        );
     }
 
     #[test]
     fn seconds_until_next_check_math() {
-        assert_eq!(seconds_until_next_check(None, 360), Duration::ZERO, "never checked → now");
+        assert_eq!(
+            seconds_until_next_check(None, 360),
+            Duration::ZERO,
+            "never checked → now"
+        );
         let now = chrono::Utc::now().timestamp();
-        assert_eq!(seconds_until_next_check(Some(now - 10_000), 60), Duration::ZERO, "overdue");
+        assert_eq!(
+            seconds_until_next_check(Some(now - 10_000), 60),
+            Duration::ZERO,
+            "overdue"
+        );
         let d = seconds_until_next_check(Some(now), 60);
-        assert!(d > Duration::from_secs(3540) && d <= Duration::from_secs(3600), "{d:?}");
-        assert_eq!(seconds_until_next_check(Some(now + 1000), 1), Duration::ZERO, "clock skew → now");
+        assert!(
+            d > Duration::from_secs(3540) && d <= Duration::from_secs(3600),
+            "{d:?}"
+        );
+        assert_eq!(
+            seconds_until_next_check(Some(now + 1000), 1),
+            Duration::ZERO,
+            "clock skew → now"
+        );
+    }
+
+    /// AF-IMP-1: `apply_updates` reaches the network through `download_zip`,
+    /// so it must respect the same `[network] offline` gate as `install`.
+    /// Offline: the offline error surfaces, no archive is fetched, no state
+    /// changes.
+    #[tokio::test]
+    async fn apply_updates_offline_gate_returns_offline_error_without_downloads() {
+        use crate::providers::Registry;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&addons).unwrap();
+        std::fs::create_dir_all(addons.join("Test")).unwrap();
+        std::fs::write(addons.join("Test").join("Test.toc"), b"## Version: 1.0.0\n").unwrap();
+
+        let mut store = StateStore::default();
+        store.upsert(state(ProviderKind::Curse, "1", &["Test"]));
+        let infos = vec![UpdateInfo {
+            key: "curse:1".into(),
+            name: "Test".into(),
+            current: Some("1.0.0".into()),
+            target: file("f2", "1.2.0", 100),
+            version: "1.2.0".into(),
+        }];
+
+        let mut app = ctx();
+        app.cfg = offline_cfg();
+        let reg = Registry::new(&app);
+        let res = apply_updates(
+            &app,
+            &mut store,
+            &reg,
+            &sel(),
+            &infos,
+            &addons,
+            &mut |_, _| {},
+        )
+        .await;
+        let err = res.expect_err("offline apply must be rejected");
+        assert!(
+            matches!(&err, Error::Provider { provider, .. } if provider == "offline"),
+            "{err}"
+        );
+        assert_eq!(
+            store
+                .get(ProviderKind::Curse, "1")
+                .unwrap()
+                .installed_file_id
+                .as_deref(),
+            Some("old-file"),
+            "offline apply must not touch install state"
+        );
+        let toc = std::fs::read_to_string(addons.join("Test").join("Test.toc")).unwrap();
+        assert!(toc.contains("1.0.0"), "nothing installed: {toc}");
+        // the download staging dir was never created (no fetch was attempted)
+        assert!(
+            !install::fa_tmp_dir(&addons).join("downloads").exists(),
+            "offline apply must not stage a download"
+        );
     }
 
     #[tokio::test]
@@ -749,8 +997,11 @@ mod tests {
             let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
             let opts = SimpleFileOptions::default();
             z.start_file(format!("{name}/{name}.toc"), opts).unwrap();
-            z.write_all(format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\n").as_bytes())
-                .unwrap();
+            z.write_all(
+                format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\n")
+                    .as_bytes(),
+            )
+            .unwrap();
             z.finish().unwrap().into_inner()
         }
 

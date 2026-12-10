@@ -9,9 +9,9 @@ use sha1::Sha1;
 
 use crate::error::{Error, Result};
 use crate::net;
+use crate::store::AddonState;
 use crate::toc;
 use crate::types::{AppCtx, ProviderKind, RemoteFile, RemoteMeta};
-use crate::store::AddonState;
 
 /// Hard cap for downloaded archives. Voice-pack addons (e.g. spoken's audio
 /// releases on CurseForge) legitimately ship archives of 0.5-2 GiB; the cap
@@ -58,18 +58,27 @@ pub fn fa_tmp_dir(addons_dir: &Path) -> PathBuf {
 }
 
 fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.to_string()))
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
 }
 
 /// Case-insensitive hex digest check.
-pub(crate) fn verify_hashes(bytes: &[u8], md5_hex: Option<&str>, sha1_hex: Option<&str>) -> Result<()> {
+pub(crate) fn verify_hashes(
+    bytes: &[u8],
+    md5_hex: Option<&str>,
+    sha1_hex: Option<&str>,
+) -> Result<()> {
     if let Some(want) = md5_hex.map(str::trim).filter(|s| !s.is_empty()) {
         use md5::Digest;
         let mut h = Md5::new();
         h.update(bytes);
         let got = format!("{:x}", h.finalize());
         if !got.eq_ignore_ascii_case(want) {
-            return Err(Error::provider("install", format!("md5 mismatch: expected {want}, got {got}")));
+            return Err(Error::provider(
+                "install",
+                format!("md5 mismatch: expected {want}, got {got}"),
+            ));
         }
     }
     if let Some(want) = sha1_hex.map(str::trim).filter(|s| !s.is_empty()) {
@@ -78,7 +87,10 @@ pub(crate) fn verify_hashes(bytes: &[u8], md5_hex: Option<&str>, sha1_hex: Optio
         h.update(bytes);
         let got = format!("{:x}", h.finalize());
         if !got.eq_ignore_ascii_case(want) {
-            return Err(Error::provider("install", format!("sha1 mismatch: expected {want}, got {got}")));
+            return Err(Error::provider(
+                "install",
+                format!("sha1 mismatch: expected {want}, got {got}"),
+            ));
         }
     }
     Ok(())
@@ -98,7 +110,11 @@ pub fn is_safe_folder_name(name: &str) -> bool {
 /// Shrink a zip entry/file name into a safe single folder-name component.
 fn sanitize_folder_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let mut s: String = base.trim().chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
+    let mut s: String = base
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .collect();
     if s.is_empty() || s.chars().all(|c| c == '.') {
         s = "addon".to_string();
     }
@@ -123,7 +139,9 @@ fn zip_stem(file_name: &str) -> String {
 }
 
 fn dir_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    p.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// Hard rejection of hostile raw entry names (before the zip crate's own
@@ -146,9 +164,11 @@ fn is_unsafe_entry_name(raw: &str) -> bool {
 /// paths), symlinks refused, sizes capped.
 fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(zip_err)?;
-    archive
-        .validate_header_consistency()
-        .map_err(|e| zip_err(format!("header/local entry mismatch (corrupt archive): {e}")))?;
+    archive.validate_header_consistency().map_err(|e| {
+        zip_err(format!(
+            "header/local entry mismatch (corrupt archive): {e}"
+        ))
+    })?;
     if let Some(total) = archive.decompressed_size() {
         if total > MAX_UNPACKED_TOTAL {
             return Err(zip_err("archive unpacks beyond the size limit"));
@@ -176,10 +196,14 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
             continue; // archive-root marker
         }
         if zf.size() > MAX_ENTRY_BYTES {
-            return Err(zip_err(format!("entry unpacks beyond the size limit: {raw_name}")));
+            return Err(zip_err(format!(
+                "entry unpacks beyond the size limit: {raw_name}"
+            )));
         }
         if zf.unix_mode().map(|m| m & 0o170_000) == Some(0o120_000) {
-            return Err(zip_err(format!("symlink entries are not allowed: {raw_name}")));
+            return Err(zip_err(format!(
+                "symlink entries are not allowed: {raw_name}"
+            )));
         }
         entries.push((i, rel, zf.is_dir()));
     }
@@ -192,7 +216,10 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
         // defense in depth: parent must resolve under the extraction root
         if !parent.canonicalize()?.starts_with(&dest) {
-            return Err(zip_err(format!("entry escapes the extraction root: {}", rel.display())));
+            return Err(zip_err(format!(
+                "entry escapes the extraction root: {}",
+                rel.display()
+            )));
         }
         if is_dir {
             std::fs::create_dir_all(&target)?;
@@ -205,7 +232,10 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
         let n = std::io::copy(&mut limited, &mut out)?;
         if n > MAX_ENTRY_BYTES {
             let _ = std::fs::remove_file(&target);
-            return Err(zip_err(format!("entry unpacks beyond the size limit: {}", rel.display())));
+            return Err(zip_err(format!(
+                "entry unpacks beyond the size limit: {}",
+                rel.display()
+            )));
         }
         out.flush()?;
     }
@@ -220,7 +250,11 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
 /// - Otherwise all top-level content becomes one root named after the zip.
 ///
 /// Returns `(src_dir, target_folder_name)` pairs.
-fn detect_roots(extract: &Path, zip_name: &str, flavor: crate::flavor::Flavor) -> Result<Vec<(PathBuf, String)>> {
+fn detect_roots(
+    extract: &Path,
+    zip_name: &str,
+    flavor: crate::flavor::Flavor,
+) -> Result<Vec<(PathBuf, String)>> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     for e in std::fs::read_dir(extract)? {
@@ -250,7 +284,10 @@ fn detect_roots(extract: &Path, zip_name: &str, flavor: crate::flavor::Flavor) -
         .filter(|d| toc::find_toc(d, &dir_name(d), flavor).is_some())
         .collect();
     if !named.is_empty() {
-        return Ok(named.into_iter().map(|d| (d.clone(), dir_name(d))).collect());
+        return Ok(named
+            .into_iter()
+            .map(|d| (d.clone(), dir_name(d)))
+            .collect());
     }
 
     // no recognizable addon dirs: pack everything into a root named after the zip
@@ -303,9 +340,7 @@ fn restore_backups(backup_dir: &Path, names: &[String], addons_dir: &Path) -> Ve
         let dst = addons_dir.join(name);
         let src = backup_dir.join(name);
         let _ = std::fs::remove_dir_all(&dst); // partial new install
-        if src.is_dir()
-            && std::fs::rename(&src, &dst).is_err()
-            && copy_dir_all(&src, &dst).is_err()
+        if src.is_dir() && std::fs::rename(&src, &dst).is_err() && copy_dir_all(&src, &dst).is_err()
         {
             failed.push(name.clone());
         }
@@ -316,7 +351,12 @@ fn restore_backups(backup_dir: &Path, names: &[String], addons_dir: &Path) -> Ve
 /// Backup-then-swap. Existing folders are moved (renamed when possible) into
 /// `backup_dir` first, so an interrupted swap never leaves a folder half
 /// deleted: the previous content is recoverable from the backup directory.
-fn do_swap(addons_dir: &Path, roots: &[(PathBuf, String)], names: &[String], backup_dir: &Path) -> Result<()> {
+fn do_swap(
+    addons_dir: &Path,
+    roots: &[(PathBuf, String)],
+    names: &[String],
+    backup_dir: &Path,
+) -> Result<()> {
     let mut backed_up: Vec<String> = Vec::new();
     for name in names {
         let existing = addons_dir.join(name);
@@ -377,7 +417,11 @@ fn snapshot_slug(key: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    if s.is_empty() { "unknown".into() } else { s }
+    if s.is_empty() {
+        "unknown".into()
+    } else {
+        s
+    }
 }
 
 /// Per-transaction backup snapshot dir: `backup/<addon key>/<millis>`.
@@ -401,8 +445,11 @@ pub(crate) async fn download_zip(
     std::fs::create_dir_all(&dl_dir)?;
     let zip_path = dl_dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
 
-    let headers: Vec<(String, String)> =
-        file.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let headers: Vec<(String, String)> = file
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     // zip-URL installs point at user-added hosts; authorize exactly those hosts.
     let mut extra_hosts: Vec<String> = Vec::new();
     if meta.provider == ProviderKind::Zip {
@@ -457,7 +504,17 @@ pub async fn install(
         on_progress(InstallProgress::Downloading { bytes, total });
     })
     .await?;
-    install_from_bytes(ctx, addons_dir, meta, file, bytes, owned, my_key, on_progress).await
+    install_from_bytes(
+        ctx,
+        addons_dir,
+        meta,
+        file,
+        bytes,
+        owned,
+        my_key,
+        on_progress,
+    )
+    .await
 }
 
 /// The network-free half of [`install`]: verify, extract, detect, apply.
@@ -493,14 +550,20 @@ pub(crate) async fn install_from_bytes(
     for n in &names {
         if !is_safe_folder_name(n) {
             let _ = std::fs::remove_dir_all(&extract);
-            return Err(Error::provider("install", format!("unsafe addon folder name: {n}")));
+            return Err(Error::provider(
+                "install",
+                format!("unsafe addon folder name: {n}"),
+            ));
         }
     }
     for (i, a) in names.iter().enumerate() {
         for b in &names[i + 1..] {
             if a.eq_ignore_ascii_case(b) {
                 let _ = std::fs::remove_dir_all(&extract);
-                return Err(Error::provider("install", format!("archive contains duplicate folders: {a}")));
+                return Err(Error::provider(
+                    "install",
+                    format!("archive contains duplicate folders: {a}"),
+                ));
             }
         }
     }
@@ -563,7 +626,12 @@ pub(crate) async fn install_from_bytes(
     }
 
     on_progress(InstallProgress::Done);
-    Ok(InstallOutcome { folders: names, version, interfaces, size_bytes })
+    Ok(InstallOutcome {
+        folders: names,
+        version,
+        interfaces,
+        size_bytes,
+    })
 }
 
 /// After a successful update, remove folders the old version owned and the
@@ -600,19 +668,37 @@ pub fn cleanup_dropped_roots(
     removed
 }
 
+/// Entries a single `dir_size` walk may visit before it gives up. A hostile
+/// AddOns folder can contain a symlink cycle; the bound makes that a truncated
+/// size, never a loop that outlives the scan.
+const DIR_SIZE_ENTRY_BUDGET: u64 = 200_000;
+
 /// Total size in bytes of a directory tree (missing/erroneous entries ignored).
+/// AF-IMP-1: the walk uses the `DirEntry` file type (no symlink-following
+/// `metadata()`) and skips symlinks, so a symlinked directory cannot form a
+/// cycle, and it stops at a fixed entry budget.
 pub fn dir_size(dir: &std::path::Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0u64;
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
+            visited += 1;
+            if visited > DIR_SIZE_ENTRY_BUDGET {
+                return total;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue; // never followed: cycles and escapes are impossible
+            }
             let p = e.path();
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else if meta.is_file() {
-                total += meta.len();
+            } else if ft.is_file() {
+                total += e.metadata().map(|m| m.len()).unwrap_or(0);
             }
         }
     }
@@ -721,7 +807,8 @@ mod tests {
     }
 
     fn toc_body(name: &str, version: &str) -> Vec<u8> {
-        format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\nCore.lua\n").into_bytes()
+        format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\nCore.lua\n")
+            .into_bytes()
     }
 
     #[tokio::test]
@@ -738,11 +825,25 @@ mod tests {
         let mut f1 = remote(&z1);
         f1.version = "1.2.0".into();
         let empty_owned = Default::default();
-        let out = install_from_bytes(&ctx, &addons, &meta(), &f1, z1.clone(), &empty_owned, "curse:1", &mut noop).await.unwrap();
+        let out = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f1,
+            z1.clone(),
+            &empty_owned,
+            "curse:1",
+            &mut noop,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.folders, vec!["Test".to_string()]);
         assert_eq!(out.version.as_deref(), Some("1.2.0"));
         assert_eq!(out.interfaces, vec![16001]);
-        assert_eq!(std::fs::read(addons.join("Test").join("Core.lua")).unwrap(), b"-- v1\n");
+        assert_eq!(
+            std::fs::read(addons.join("Test").join("Core.lua")).unwrap(),
+            b"-- v1\n"
+        );
         // the zip download scratch is gone; no stray extract dirs
         assert!(!fa_tmp_dir(&addons).join("downloads").join("x").exists());
 
@@ -754,9 +855,23 @@ mod tests {
         let mut f2 = remote(&z2);
         f2.version = "1.3.0".into();
         f2.file_id = "f-2".into();
-        let out2 = install_from_bytes(&ctx, &addons, &meta(), &f2, z2.clone(), &empty_owned, "curse:1", &mut noop).await.unwrap();
+        let out2 = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f2,
+            z2.clone(),
+            &empty_owned,
+            "curse:1",
+            &mut noop,
+        )
+        .await
+        .unwrap();
         assert_eq!(out2.version.as_deref(), Some("1.3.0"));
-        assert_eq!(std::fs::read(addons.join("Test").join("Core.lua")).unwrap(), b"-- v2\n");
+        assert_eq!(
+            std::fs::read(addons.join("Test").join("Core.lua")).unwrap(),
+            b"-- v2\n"
+        );
         let backups = fa_tmp_dir(&addons).join("backup").join("curse_1");
         assert!(backups.is_dir(), "per-addon backup snapshots were created");
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
@@ -767,9 +882,22 @@ mod tests {
         let mut fb = remote(&truncated); // hashes recomputed on truncated bytes
         fb.md5 = Some(hex_md5(&truncated));
         fb.sha1 = Some(hex_sha1(&truncated));
-        let err = install_from_bytes(&ctx, &addons, &meta(), &fb, truncated, &empty_owned, "curse:1", &mut noop).await;
+        let err = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &fb,
+            truncated,
+            &empty_owned,
+            "curse:1",
+            &mut noop,
+        )
+        .await;
         assert!(err.is_err(), "corrupt archive must fail: {err:?}");
-        assert_eq!(std::fs::read(addons.join("Test").join("Core.lua")).unwrap(), b"-- v2\n");
+        assert_eq!(
+            std::fs::read(addons.join("Test").join("Core.lua")).unwrap(),
+            b"-- v2\n"
+        );
     }
 
     #[tokio::test]
@@ -780,13 +908,33 @@ mod tests {
         let mut f = remote(&z);
         f.md5 = Some("00000000000000000000000000000000".into());
         let empty_owned = Default::default();
-        let err = install_from_bytes(&ctx, &addons, &meta(), &f, z.clone(), &empty_owned, "curse:1", &mut |_| {})
-            .await
-            .expect_err("md5 mismatch must fail");
+        let err = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f,
+            z.clone(),
+            &empty_owned,
+            "curse:1",
+            &mut |_| {},
+        )
+        .await
+        .expect_err("md5 mismatch must fail");
         assert!(err.to_string().contains("md5"));
         let mut f2 = remote(&z);
         f2.sha1 = Some("0000000000000000000000000000000000000000".into());
-        assert!(install_from_bytes(&ctx, &addons, &meta(), &f2, z, &empty_owned, "curse:1", &mut |_| {}).await.is_err());
+        assert!(install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f2,
+            z,
+            &empty_owned,
+            "curse:1",
+            &mut |_| {}
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read_dir(&addons).unwrap().count(), 0);
     }
 
@@ -794,13 +942,30 @@ mod tests {
     async fn malicious_entry_names_are_rejected() {
         let (_tmp, addons) = fixture();
         let ctx = ctx();
-        for bad in ["../evil.txt", "/etc/evil.txt", "C:/Windows/evil.txt", "a/../../evil.lua"] {
-            let z = build_zip(&[("Good/Good.toc", &toc_body("Good", "1")), (bad, b"x".as_slice())]);
+        for bad in [
+            "../evil.txt",
+            "/etc/evil.txt",
+            "C:/Windows/evil.txt",
+            "a/../../evil.lua",
+        ] {
+            let z = build_zip(&[
+                ("Good/Good.toc", &toc_body("Good", "1")),
+                (bad, b"x".as_slice()),
+            ]);
             let f = remote(&z);
             let empty_owned = Default::default();
-            let err = install_from_bytes(&ctx, &addons, &meta(), &f, z, &empty_owned, "curse:1", &mut |_| {})
-                .await
-                .expect_err(&format!("{bad} must be rejected"));
+            let err = install_from_bytes(
+                &ctx,
+                &addons,
+                &meta(),
+                &f,
+                z,
+                &empty_owned,
+                "curse:1",
+                &mut |_| {},
+            )
+            .await
+            .expect_err(&format!("{bad} must be rejected"));
             assert!(err.to_string().contains("unsafe"), "{bad}: {err}");
         }
         assert_eq!(std::fs::read_dir(&addons).unwrap().count(), 0);
@@ -814,21 +979,49 @@ mod tests {
         // multi-folder bundle (+ loose README): both toc dirs land, README dropped
         let z = build_zip(&[
             ("Bundle/Bundle.toc", &toc_body("Bundle", "2.0")),
-            ("Bundle_Libs/Bundle_Libs.toc", &toc_body("Bundle Libs", "2.0")),
+            (
+                "Bundle_Libs/Bundle_Libs.toc",
+                &toc_body("Bundle Libs", "2.0"),
+            ),
             ("README.md", b"readme".as_slice()),
         ]);
         let mut f = remote(&z);
         f.file_name = "bundle.zip".into();
         let empty_owned = Default::default();
-        let out = install_from_bytes(&ctx, &addons, &meta(), &f, z, &empty_owned, "curse:1", &mut |_| {}).await.unwrap();
+        let out = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f,
+            z,
+            &empty_owned,
+            "curse:1",
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(out.folders, vec!["Bundle", "Bundle_Libs"]);
         assert!(!addons.join("README.md").exists());
 
         // loose top-level files → root named after the zip
-        let z2 = build_zip(&[("Loose.toc", &toc_body("Loose", "0.1")), ("Loose.lua", b"--\n".as_slice())]);
+        let z2 = build_zip(&[
+            ("Loose.toc", &toc_body("Loose", "0.1")),
+            ("Loose.lua", b"--\n".as_slice()),
+        ]);
         let mut f2 = remote(&z2);
         f2.file_name = "loose-thing.zip".into();
-        let out2 = install_from_bytes(&ctx, &addons, &meta(), &f2, z2, &empty_owned, "curse:1", &mut |_| {}).await.unwrap();
+        let out2 = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f2,
+            z2,
+            &empty_owned,
+            "curse:1",
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(out2.folders, vec!["loose-thing".to_string()]);
         assert!(!addons.join("loose-thing").join("Loose.toc").is_dir());
         assert!(addons.join("loose-thing").join("Loose.toc").is_file());
@@ -863,8 +1056,14 @@ mod tests {
         let err = do_swap(&addons, &roots, &names, &backup).expect_err("swap must fail");
         // AF-07: restore failures are reported, success is silent
         assert!(!err.to_string().contains("ROLLBACK FAILED"), "{err}");
-        assert_eq!(std::fs::read(addons.join("A").join("a.txt")).unwrap(), b"old A");
-        assert_eq!(std::fs::read(addons.join("B").join("b.txt")).unwrap(), b"old B");
+        assert_eq!(
+            std::fs::read(addons.join("A").join("a.txt")).unwrap(),
+            b"old A"
+        );
+        assert_eq!(
+            std::fs::read(addons.join("B").join("b.txt")).unwrap(),
+            b"old B"
+        );
     }
 
     #[test]
@@ -930,8 +1129,16 @@ mod tests {
         assert_eq!(hex_md5(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(hex_sha1(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(hex_sha1(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert!(verify_hashes(b"abc", Some("900150983CD24FB0D6963F7D28E17F72"), None).is_ok(), "case-insensitive");
-        assert!(verify_hashes(b"abc", None, Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")).is_err());
+        assert!(
+            verify_hashes(b"abc", Some("900150983CD24FB0D6963F7D28E17F72"), None).is_ok(),
+            "case-insensitive"
+        );
+        assert!(verify_hashes(
+            b"abc",
+            None,
+            Some("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+        )
+        .is_err());
     }
 
     #[test]
@@ -953,31 +1160,52 @@ mod tests {
         let (_tmp, addons) = fixture();
         let ctx = ctx();
         std::fs::create_dir_all(addons.join("Victim")).unwrap();
-        std::fs::write(addons.join("Victim").join("v.toc"), toc_body("Victim", "9.9")).unwrap();
+        std::fs::write(
+            addons.join("Victim").join("v.toc"),
+            toc_body("Victim", "9.9"),
+        )
+        .unwrap();
 
         let owned: std::collections::BTreeMap<String, String> =
-            [("victim".to_string(), "curse:777".to_string())].into_iter().collect();
+            [("victim".to_string(), "curse:777".to_string())]
+                .into_iter()
+                .collect();
         let z = build_zip(&[
             ("Attacker/Attacker.toc", &toc_body("Attacker", "1.0")),
             ("Victim/Victim.toc", &toc_body("Victim", "1.0")),
         ]);
         let f = remote(&z);
-        let err = install_from_bytes(&ctx, &addons, &meta(), &f, z, &owned, "curse:1", &mut |_| {})
-            .await
-            .expect_err("foreign folder must be refused");
+        let err = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f,
+            z,
+            &owned,
+            "curse:1",
+            &mut |_| {},
+        )
+        .await
+        .expect_err("foreign folder must be refused");
         assert!(err.to_string().contains("owned by curse:777"), "{err}");
         assert_eq!(
             std::fs::read(addons.join("Victim").join("v.toc")).unwrap(),
             toc_body("Victim", "9.9")
         );
-        assert!(!addons.join("Attacker").exists(), "nothing installs on refusal");
+        assert!(
+            !addons.join("Attacker").exists(),
+            "nothing installs on refusal"
+        );
     }
 
     #[test]
     fn dropped_roots_cleanup_respects_ownership() {
         // AF-08: old-owned, new-dropped folders go away; foreign-owned stay.
         let (_tmp, addons) = fixture();
-        for (dir, content) in [("Old_Mod", b"mine".as_slice()), ("Shared_Libs", b"theirs".as_slice())] {
+        for (dir, content) in [
+            ("Old_Mod", b"mine".as_slice()),
+            ("Shared_Libs", b"theirs".as_slice()),
+        ] {
             std::fs::create_dir_all(addons.join(dir)).unwrap();
             std::fs::write(addons.join(dir).join("f.lua"), content).unwrap();
         }
@@ -987,12 +1215,19 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let old = vec!["Old_Mod".to_string(), "Shared_Libs".to_string(), "Gone".to_string()];
+        let old = vec![
+            "Old_Mod".to_string(),
+            "Shared_Libs".to_string(),
+            "Gone".to_string(),
+        ];
         let new = vec!["Main".to_string()];
         let removed = cleanup_dropped_roots(&addons, &old, &new, &owned, "curse:1");
         assert_eq!(removed, vec!["Old_Mod".to_string()]);
         assert!(!addons.join("Old_Mod").exists());
-        assert!(addons.join("Shared_Libs").exists(), "foreign folder untouched");
+        assert!(
+            addons.join("Shared_Libs").exists(),
+            "foreign folder untouched"
+        );
     }
 
     #[test]
@@ -1000,7 +1235,12 @@ mod tests {
         // AF-09: retention is per addon key; keep=0 drops all snapshots.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("backup");
-        for (key, ts) in [("curse:1", 10), ("curse:1", 20), ("curse:1", 30), ("github:a_b", 15)] {
+        for (key, ts) in [
+            ("curse:1", 10),
+            ("curse:1", 20),
+            ("curse:1", 30),
+            ("github:a_b", 15),
+        ] {
             std::fs::create_dir_all(root.join(snapshot_slug(key)).join(ts.to_string())).unwrap();
         }
         prune_backups(&root, "curse:1", 2).unwrap();
@@ -1009,7 +1249,10 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(c1.len(), 2);
-        assert!(root.join("github_a_b").join("15").exists(), "other keys untouched");
+        assert!(
+            root.join("github_a_b").join("15").exists(),
+            "other keys untouched"
+        );
         prune_backups(&root, "curse:1", 0).unwrap();
         assert_eq!(std::fs::read_dir(root.join("curse_1")).unwrap().count(), 0);
     }
@@ -1028,9 +1271,63 @@ mod tests {
         let bytes = z.finish().unwrap().into_inner();
         let f = remote(&bytes);
         let empty_owned = Default::default();
-        let err = install_from_bytes(&ctx, &addons, &meta(), &f, bytes, &empty_owned, "curse:1", &mut |_| {})
-            .await
-            .expect_err("entry cap must reject");
+        let err = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f,
+            bytes,
+            &empty_owned,
+            "curse:1",
+            &mut |_| {},
+        )
+        .await
+        .expect_err("entry cap must reject");
         assert!(err.to_string().contains("too many entries"), "{err}");
+    }
+
+    /// AF-IMP-1: `dir_size` must not spin forever on a self-referential
+    /// symlinked directory, and must not count symlinked trees at all.
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_survives_symlink_cycle_and_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("a.lua"), b"1234567").unwrap();
+        std::os::unix::fs::symlink(root.join("a.lua"), root.join("a-link.lua")).unwrap();
+        // self-referential directory: `loop/loopdir -> loop`
+        let cyc = root.join("loop");
+        std::fs::create_dir_all(&cyc).unwrap();
+        std::os::unix::fs::symlink(&cyc, cyc.join("loopdir")).unwrap();
+        // directory symlink pointing outside the tree
+        std::os::unix::fs::symlink(std::path::Path::new("/"), root.join("escape")).unwrap();
+
+        let bounded = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let in_tree = dir_size(&cyc);
+        assert_eq!(in_tree, 0, "symlinked dirs contribute nothing: {in_tree}");
+        assert!(
+            started.elapsed() < bounded,
+            "cyclic walk took {:?}",
+            started.elapsed()
+        );
+
+        let total = dir_size(root);
+        assert_eq!(total, 7, "only the real file is counted: {total}");
+        assert!(
+            started.elapsed() < bounded,
+            "walk took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn dir_size_counts_plain_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::write(root.join("toc.txt"), b"12345").unwrap();
+        std::fs::write(root.join("sub/deep/f.lua"), b"678").unwrap();
+        assert_eq!(dir_size(root), 8);
     }
 }
