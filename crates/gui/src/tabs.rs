@@ -168,7 +168,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         content[1] = content[1].max(
             est_text_w(
                 ui,
-                a.installed_version.as_deref().unwrap_or("-"),
+                &middle_ellipsis(
+                    a.installed_version.as_deref().unwrap_or("-"),
+                    VERSION_MAX_CHARS,
+                ),
                 true,
                 false,
             ) + pad,
@@ -184,7 +187,14 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     .map(|f| f.version.clone())
             })
             .unwrap_or_default();
-        content[2] = content[2].max(est_text_w(ui, &avail_v, true, true) + pad);
+        content[2] = content[2].max(
+            est_text_w(
+                ui,
+                &middle_ellipsis(&avail_v, VERSION_MAX_CHARS),
+                true,
+                true,
+            ) + pad,
+        );
         content[3] = content[3].max(est_text_w(ui, &fmt_size(a.size_bytes), true, false) + pad);
         content[4] = content[4].max(est_text_w(ui, a.provider.label(), true, false) + pad);
     }
@@ -412,13 +422,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                         ui.add(egui::Label::new(txt).truncate().selectable(false));
                     });
-                    let mut sub = a.folders.join(", ");
-                    if a.manual {
-                        if !sub.is_empty() {
-                            sub.push_str("  -  ");
-                        }
-                        sub.push_str("manual source");
-                    }
+                    // AF-UX3b spec 6: drop folder names that just repeat the
+                    // addon title (the dedupe rule; see [`sub_line`])
+                    let sub = sub_line(&a.folders, &a.name, a.manual);
                     if !sub.is_empty() {
                         let sub = cap_chars(&sub, 96);
                         ui.add(
@@ -431,11 +437,14 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
                 row.col(|ui| {
                     let v = a.installed_version.clone().unwrap_or_else(|| "-".into());
+                    // AF-UX3b spec 6: middle-ellipsis, never a hard wrap
+                    let v = middle_ellipsis(&v, VERSION_MAX_CHARS);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(v).small())
+                        egui::Label::new(egui::RichText::new(v.clone()).small())
                             .truncate()
                             .selectable(false),
-                    );
+                    )
+                    .on_hover_text(a.installed_version.clone().unwrap_or_default());
                 });
 
                 row.col(|ui| {
@@ -445,15 +454,17 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             .as_ref()
                             .map(|p| p.version.clone())
                             .unwrap_or_default();
+                        let shown = middle_ellipsis(&v, VERSION_MAX_CHARS);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(v)
+                                egui::RichText::new(shown)
                                     .color(tone(ui, Tone::Good))
                                     .small()
                                     .strong(),
                             )
                             .truncate(),
-                        );
+                        )
+                        .on_hover_text(v);
                     } else {
                         let latest = a
                             .cached_remote
@@ -461,9 +472,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             .and_then(|m| m.files.first())
                             .map(|f| f.version.clone())
                             .unwrap_or_default();
+                        let shown = middle_ellipsis(&latest, VERSION_MAX_CHARS);
                         ui.add(
-                            egui::Label::new(egui::RichText::new(latest).weak().small()).truncate(),
-                        );
+                            egui::Label::new(egui::RichText::new(shown).weak().small()).truncate(),
+                        )
+                        .on_hover_text(latest);
                     }
                 });
 
@@ -819,6 +832,12 @@ fn apply_boundary_drag(base: &mut [f32], min: &[f32], scale: f32, i: usize, dx: 
 }
 
 /// Header label with a *drawn* sort caret (works with every font).
+/// AF-UX3b spec 6 (make sorting visible):
+/// - hover affordance: the cell shows its frame + a pointer cursor on hover
+///   (idle cells stay transparent, so the header stays quiet);
+/// - active column: strong label, a caret AND an underline bar at the cell
+///   edge, so the sorted column reads at a glance;
+/// - the marker comes from the pure [`sort_indicator`].
 fn header_cell(
     ui: &mut egui::Ui,
     active_col: usize,
@@ -826,33 +845,41 @@ fn header_cell(
     col: usize,
     label: &str,
 ) -> egui::Response {
-    let active = active_col == col;
+    let active = sort_indicator(active_col, col, asc).is_some();
     let mut text = egui::RichText::new(label).weak();
     if active {
         text = text.strong();
     }
     let w = ui.available_width();
-    let resp = ui.add(
-        egui::Button::new(text)
-            .min_size(egui::vec2(w.max(40.0), 0.0))
-            .frame(false)
-            .small(),
-    );
-    if active {
+    let mut btn = egui::Button::new(text)
+        .min_size(egui::vec2(w.max(40.0), 0.0))
+        .small();
+    if !active {
+        // transparent when idle; egui's hovered widget fill provides the
+        // hover affordance automatically because the button keeps a frame
+        btn = btn
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE);
+    }
+    let resp = ui.add(btn);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if let Some(asc) = sort_indicator(active_col, col, asc) {
         let r = resp.rect;
         let cx = r.right() - 8.0;
         let cy = r.center().y;
         let pts = if asc {
             [
-                egui::pos2(cx - 4.0, cy + 2.5),
-                egui::pos2(cx + 4.0, cy + 2.5),
-                egui::pos2(cx, cy - 3.0),
+                egui::pos2(cx - 5.0, cy + 2.5),
+                egui::pos2(cx + 5.0, cy + 2.5),
+                egui::pos2(cx, cy - 3.5),
             ]
         } else {
             [
-                egui::pos2(cx - 4.0, cy - 2.5),
-                egui::pos2(cx + 4.0, cy - 2.5),
-                egui::pos2(cx, cy + 3.0),
+                egui::pos2(cx - 5.0, cy - 2.5),
+                egui::pos2(cx + 5.0, cy - 2.5),
+                egui::pos2(cx, cy + 3.5),
             ]
         };
         let color = ui.visuals().text_color();
@@ -861,6 +888,15 @@ fn header_cell(
             color,
             egui::Stroke::NONE,
         ));
+        // underline bar marks the active column across the whole header cell
+        let stroke = egui::Stroke::new(1.5, color);
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.min.x + 2.0, r.max.y - 1.0),
+                egui::pos2(r.max.x - 2.0, r.max.y - 1.0),
+            ],
+            stroke,
+        );
     }
     resp
 }
@@ -885,6 +921,68 @@ fn cap_chars(s: &str, n: usize) -> String {
     } else {
         let cut: String = s.chars().take(n - 1).collect();
         format!("{cut}\u{2026}")
+    }
+}
+
+/// AF-UX3b spec 6: longest version string shown in a cell. Long marketing
+/// versions (the BlizzThreatPlates case) middle-ellipsize to this budget so
+/// the Installed / Available columns keep a bounded content floor instead of
+/// one row pushing the table wider than the window.
+pub const VERSION_MAX_CHARS: usize = 22;
+
+/// AF-UX3b spec 6: middle ellipsis. Keeps the head and the tail of a long
+/// token joined by one ellipsis character: the head identifies the product
+/// line, the tail carries the build / suffix that distinguishes versions
+/// (a trailing "…" would hide it). The result is ONE line - never a hard
+/// wrap mid-token - and stays a sane width at any viewport.
+///
+/// `max_chars` counts characters of the RESULT (head + U+2026 + tail). A
+/// string that already fits is returned unchanged; degenerate budgets (< 3
+/// result chars, i.e. no room for head + U+2026 + tail) return the input
+/// and leave the column's own truncation to handle the viewport.
+pub fn middle_ellipsis(s: &str, max_chars: usize) -> String {
+    let n = s.chars().count();
+    if max_chars < 3 || n <= max_chars {
+        return s.to_string();
+    }
+    // tail keeps a third of the budget (rounded up): version suffixes
+    // (-r123, -Classic) are shorter than the product prefix they ride on
+    let tail_n = ((max_chars - 1) / 3).max(1);
+    let head_n = max_chars - 1 - tail_n;
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(n - tail_n).collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// AF-UX3b spec 6: the folder sub-line of an addon row. Folder names that
+/// are the addon name (case-insensitive - 5 of 7 rows in the reviewed
+/// screenshot showed the sub-line repeating the title) are dropped; a
+/// bundle's extra folders still show, and "manual source" is appended for
+/// hand-bound addons. Empty result = no sub-line rendered.
+pub fn sub_line(folders: &[String], name: &str, manual: bool) -> String {
+    let parts: Vec<&str> = folders
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.eq_ignore_ascii_case(name) && !f.trim().is_empty())
+        .collect();
+    let joined = parts.join(", ");
+    if !manual {
+        return joined;
+    }
+    if joined.is_empty() {
+        "manual source".to_string()
+    } else {
+        format!("{joined}  -  manual source")
+    }
+}
+
+/// AF-UX3b spec 6: the sort marker of a header cell. `Some(true)` ascending,
+/// `Some(false)` descending, `None` = this column is not the sort column.
+pub fn sort_indicator(active_col: usize, col: usize, asc: bool) -> Option<bool> {
+    if active_col == col {
+        Some(asc)
+    } else {
+        None
     }
 }
 
@@ -1889,7 +1987,6 @@ mod ux3a_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::{apply_boundary_drag, fit_widths};
-
     const SP: f32 = 8.0;
 
     fn sum(w: &[f32]) -> f32 {
@@ -1987,5 +2084,110 @@ mod layout_tests {
         apply_boundary_drag(&mut base, &min, 2.0, 0, -40.0);
         assert_eq!(base[0], 440.0);
         assert_eq!(base[1] + base[2], 60.0);
+    }
+}
+
+#[cfg(test)]
+mod af_ux3b_text_tests {
+    //! AF-UX3b spec 6: middle ellipsis, folder sub-line dedupe, sort marker.
+
+    use super::{middle_ellipsis, sort_indicator, sub_line, VERSION_MAX_CHARS};
+
+    #[test]
+    fn middle_ellipsis_keeps_head_and_tail_of_a_long_version() {
+        // the BlizzThreatPlates case: a long marketing version
+        let v = "1.60.28-Classic-BCC-v8.2.1-20240301-forever";
+        let e = middle_ellipsis(v, VERSION_MAX_CHARS);
+        assert!(e.chars().count() <= VERSION_MAX_CHARS, "over budget: {e}");
+        assert!(e.starts_with("1.60.28-"), "head lost: {e}");
+        assert!(e.ends_with("forever"), "tail lost: {e}");
+        assert!(e.contains('\u{2026}'), "no ellipsis: {e}");
+        // head + tail are both non-empty and the middle is exactly the dot
+        let parts: Vec<&str> = e.split('\u{2026}').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[0].is_empty() && !parts[1].is_empty());
+    }
+
+    #[test]
+    fn middle_ellipsis_never_hard_wraps_mid_token() {
+        let v = "8.9.4.247-product-tbc-classic-pack-2024";
+        let e = middle_ellipsis(v, 12);
+        assert!(
+            !e.contains('\n') && !e.contains('\r'),
+            "inserted a break: {e}"
+        );
+        // single "token": no spaces introduced, the ellipsis is the only cut
+        assert!(!e.contains(' '));
+        assert_eq!(e.chars().count(), 12);
+    }
+
+    #[test]
+    fn middle_ellipsis_is_sane_at_extreme_widths_and_short_inputs() {
+        assert_eq!(
+            middle_ellipsis("1.2.3", 22),
+            "1.2.3",
+            "short token unchanged"
+        );
+        assert_eq!(middle_ellipsis("123456789012", 12), "123456789012");
+        // degenerate budgets: return input (the column truncation owns that
+        // regime; we never mangle the token)
+        assert_eq!(middle_ellipsis("1.2.3", 0), "1.2.3");
+        assert_eq!(middle_ellipsis("1.2.3", 2), "1.2.3");
+        // extreme width: full string
+        let v = "1.0".repeat(100);
+        assert_eq!(middle_ellipsis(&v, 100_000), v);
+        // budget of 3: head 1 + ellipsis + tail 1
+        let e = middle_ellipsis("abcdefghij", 3);
+        assert_eq!(e, "a\u{2026}j");
+        // non-ASCII content is split on char boundaries (no panic)
+        let e = middle_ellipsis("версия-1.60.28-forever-классик", 10);
+        assert!(e.chars().count() <= 10);
+        assert!(
+            e.ends_with("классик".chars().last().unwrap().to_string().as_str())
+                || e.chars().count() == 10
+        );
+    }
+
+    #[test]
+    fn sub_line_dedupes_the_folder_that_equals_the_addon_name() {
+        // 5/7 rows of the reviewed screenshot: the only folder IS the name
+        let f = |s: &str| vec![s.to_string()];
+        assert_eq!(
+            sub_line(&f("BlizzThreatPlates"), "BlizzThreatPlates", false),
+            ""
+        );
+        // case-insensitive match
+        assert_eq!(
+            sub_line(&f("blizzthreatplates"), "BlizzThreatPlates", false),
+            ""
+        );
+        // bundle rows keep the extra folders
+        assert_eq!(
+            sub_line(&f("BigWigs"), "BigWigs Core", false),
+            "BigWigs".to_string()
+        );
+        assert_eq!(
+            sub_line(&["DBM-Core".to_string(), "DBM".to_string()], "DBM", false),
+            "DBM-Core"
+        );
+        // manual source survives the dedupe
+        assert_eq!(
+            sub_line(&f("BigWigs"), "BigWigs", true),
+            "manual source".to_string()
+        );
+        assert_eq!(
+            sub_line(&["A".to_string(), "B".to_string()], "B", true),
+            "A  -  manual source"
+        );
+        // empty folder list, not manual: no sub-line
+        assert_eq!(sub_line(&[], "X", false), "");
+    }
+
+    #[test]
+    fn sort_indicator_marks_exactly_the_active_column() {
+        assert_eq!(sort_indicator(1, 1, true), Some(true), "active asc");
+        assert_eq!(sort_indicator(1, 1, false), Some(false), "active desc");
+        assert_eq!(sort_indicator(1, 0, true), None, "inactive column");
+        assert_eq!(sort_indicator(0, 5, false), None);
     }
 }
