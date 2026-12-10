@@ -121,6 +121,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut cmds: Vec<Cmd> = Vec::new();
     let mut acts: Vec<Act> = Vec::new();
     let mut sort_req: Option<usize> = None;
+    // AF-UX3b spec 5: row badge / Trace button requests (applied after the
+    // table renders, same deferred-action pattern as the rest of the tab)
+    let mut trace_req: Option<(String, String)> = None;
+    let now = app.now_f();
     let (sort_col, sort_dir) = (app.sort_col, app.sort_dir);
     let busy = app.busy.clone();
 
@@ -135,6 +139,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // The Auto column is a fixed-width control column.
     const AUTO_W: f32 = 58.0;
     const ACTIONS_W: f32 = 305.0;
+    // AF-UX3b spec 5: width reserved in the Addon column for the row status
+    // badge (spinner / check / warning), measured on the small-bold glyph
+    const BADGE_W: f32 = 18.0;
     // floors (col 1..6): below these, labels start truncating
     const ADDONS_MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
     if app.addons_cols.is_empty() {
@@ -155,7 +162,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
     }
     for a in &rows {
-        content[0] = content[0].max(est_text_w(ui, &a.name, false, true) + pad);
+        // + BADGE_W: AF-UX3b spec 5 reserves the row badge slot so the name
+        // never shifts horizontally when a status badge appears
+        content[0] = content[0].max(est_text_w(ui, &a.name, false, true) + pad + BADGE_W);
         content[1] = content[1].max(
             est_text_w(
                 ui,
@@ -347,11 +356,62 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 });
 
                 row.col(|ui| {
-                    let mut txt = egui::RichText::new(a.name.clone()).strong();
-                    if a.ignored {
-                        txt = txt.strikethrough().weak();
-                    }
-                    ui.add(egui::Label::new(txt).truncate().selectable(false));
+                    // AF-UX3b spec 5: persistent per-row status badge.
+                    // Running and Done ride in front of the name; a failure
+                    // is a persistent icon (it does NOT self-dismiss, the
+                    // trace window is where it is acknowledged).
+                    use crate::rowstate::RowStatus;
+                    let badge = app.rows.badge(&a.key, now).cloned();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        match &badge {
+                            Some(RowStatus::Running { .. }) => {
+                                ui.spinner();
+                            }
+                            Some(RowStatus::Done { text, .. }) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("\u{2713}")
+                                            .color(tone(ui, Tone::Good))
+                                            .strong(),
+                                    )
+                                    .selectable(false),
+                                )
+                                .on_hover_text(text.clone());
+                            }
+                            Some(RowStatus::Failed { text, .. }) => {
+                                if ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new("\u{26a0}")
+                                                .color(tone(ui, Tone::Bad))
+                                                .strong(),
+                                        )
+                                        .selectable(false),
+                                    )
+                                    .on_hover_text(format!("{text}  -  open the trace"))
+                                    .interact(egui::Sense::click())
+                                    .clicked()
+                                {
+                                    trace_req = Some((a.key.clone(), a.name.clone()));
+                                }
+                            }
+                            None => {
+                                // reserved glyph slot: the name never shifts
+                                // when a badge appears (no layout jump)
+                                ui.label(
+                                    egui::RichText::new("\u{00a0}")
+                                        .small()
+                                        .color(egui::Color32::TRANSPARENT),
+                                );
+                            }
+                        }
+                        let mut txt = egui::RichText::new(a.name.clone()).strong();
+                        if a.ignored {
+                            txt = txt.strikethrough().weak();
+                        }
+                        ui.add(egui::Label::new(txt).truncate().selectable(false));
+                    });
                     let mut sub = a.folders.join(", ");
                     if a.manual {
                         if !sub.is_empty() {
@@ -454,6 +514,14 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         if ui.small_button("Log").on_hover_text("Changelog").clicked() {
                             cmds.push(Cmd::Changelog { key: a.key.clone() });
                         }
+                        // AF-UX3b spec 5: per-row trace, openable from the row
+                        if ui
+                            .small_button("Trace")
+                            .on_hover_text("Log lines for this addon")
+                            .clicked()
+                        {
+                            trace_req = Some((a.key.clone(), a.name.clone()));
+                        }
                         if let Some(url) = a.site_url.clone().or(a.repo_url.clone()) {
                             if ui
                                 .small_button("Web")
@@ -497,6 +565,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
     for c in cmds {
         app.send(c);
+    }
+    // AF-UX3b spec 5: open the per-row trace window
+    if let Some((key, name)) = trace_req {
+        app.trace_view = Some((key, name));
     }
     for act in acts {
         match act {

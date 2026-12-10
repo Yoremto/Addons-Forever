@@ -124,6 +124,14 @@ pub enum Ev {
         name: String,
         version: Option<String>,
     },
+    /// AF-UX3b spec 5: an apply batch ("Update all", "Update for selection",
+    /// single Update) finished. The UI surfaces this as a persistent status
+    /// bar banner, not only a log line.
+    ApplyDone {
+        total: usize,
+        updated: usize,
+        failed: usize,
+    },
     Failed {
         key: String,
         msg: String,
@@ -670,9 +678,21 @@ impl Worker {
                     s.updated,
                     s.failed.len()
                 ));
+                // AF-UX3b spec 5: completion surfaces in the UI (banner),
+                // not only the log.
+                let _ = ev.send(Ev::ApplyDone {
+                    total: infos.len(),
+                    updated: s.updated,
+                    failed: s.failed.len(),
+                });
             }
             Err(e) => {
                 self.log(format!("apply failed: {e}"));
+                let _ = ev.send(Ev::ApplyDone {
+                    total: infos.len(),
+                    updated: 0,
+                    failed: infos.len(),
+                });
                 let _ = ev.send(Ev::Failed {
                     key: String::new(),
                     msg: format!("Apply: {e}"),

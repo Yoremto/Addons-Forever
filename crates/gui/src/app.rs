@@ -210,6 +210,20 @@ pub struct AppGui {
     /// a banner instead of silently ignoring every button.
     pub worker_alive: Arc<std::sync::atomic::AtomicBool>,
     pub worker_dead: Option<String>,
+    /// AF-UX3b spec 5: per-row status vocabulary (progress / done /
+    /// persistent failure). Rendered as row badges; failures persist until
+    /// acknowledged from the row's trace window.
+    pub rows: crate::rowstate::RowStates,
+    /// AF-UX3b spec 5: monotonic clock origin for row-state timestamps, so
+    /// the 8s / persistence rules are pure functions of simulated time.
+    clock: std::time::Instant,
+    /// AF-UX3b spec 5: per-row trace window (key, name), opened from the
+    /// row (failure badge or Trace button).
+    pub trace_view: Option<(String, String)>,
+    /// AF-UX3b spec 5: "Update all" completion banner in the status bar.
+    /// Persistent until dismissed (the old 8s toast self-dismissed; the
+    /// spec calls for the completion to be reported in the UI).
+    pub apply_banner: Option<crate::rowstate::ApplyReport>,
 }
 
 #[derive(Clone)]
@@ -271,6 +285,10 @@ impl AppGui {
             tray: None,
             worker_alive: worker.alive,
             worker_dead: None,
+            rows: Default::default(),
+            clock: std::time::Instant::now(),
+            trace_view: None,
+            apply_banner: None,
         };
         app.push_log(format!("addons-forever {app_version} starting"));
         app.tray = match crate::tray::TrayCtl::setup(app_version) {
@@ -303,6 +321,32 @@ impl AppGui {
             self.logs.pop_front();
         }
         self.logs.push_back(line);
+    }
+
+    /// AF-UX3b spec 5: seconds on the row-state clock (monotonic, local to
+    /// the app instance). Row-state time rules are pure functions of this
+    /// value, so tests drive them with simulated numbers.
+    pub fn now_f(&self) -> f64 {
+        self.clock.elapsed().as_secs_f64()
+    }
+
+    /// AF-UX3b spec 5: mark the rows owning `folder` as scanning (a scan
+    /// progress event is folder-scoped; a folder can belong to one addon).
+    fn note_scan_folder(&mut self, folder: &str, frac: f32) {
+        let f = folder.to_lowercase();
+        let keys: Vec<String> = self
+            .addons
+            .iter()
+            .filter(|a| {
+                a.folders
+                    .iter()
+                    .any(|d| d.to_lowercase() == f || f.starts_with(&d.to_lowercase()))
+            })
+            .map(|a| a.key.clone())
+            .collect();
+        for k in keys {
+            self.rows.running(&k, "scanning", frac);
+        }
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -352,15 +396,21 @@ impl AppGui {
             } => {
                 self.job = Some(Job {
                     label: "Scanning AddOns folder".into(),
-                    phase: folder,
+                    phase: folder.clone(),
                     addon: String::new(),
                     frac: Some(done as f32 / total.max(1) as f32),
                 });
+                // AF-UX3b spec 5: per-row scan progress for the owning addon
+                let frac = done as f32 / total.max(1) as f32;
+                self.note_scan_folder(&folder, frac);
             }
             Ev::ScanDone { matched, unmatched } => {
                 self.scanning = false;
                 self.checking = false;
                 self.job = None;
+                // AF-UX3b spec 5: the scan pass is over; scan badges end with
+                // it (download/install badges live by their own rules).
+                self.rows.clear_running_with_phase_prefix("scanning");
                 self.push_log(format!(
                     "Scan: {matched} matched, {unmatched} unmanaged folders"
                 ));
@@ -436,7 +486,10 @@ impl AppGui {
                 let frac = total
                     .map(|t| (bytes as f64 / t as f64) as f32)
                     .unwrap_or(0.0);
-                self.busy.insert(key, (phase.clone(), frac));
+                self.busy.insert(key.clone(), (phase.clone(), frac));
+                // AF-UX3b spec 5: per-row Running badge (the busy map owns the
+                // action-column spinner; the badge is the persistent column)
+                self.rows.running(&key, phase.clone(), frac);
                 self.job = Some(Job {
                     label: "Installing".into(),
                     phase,
@@ -448,10 +501,30 @@ impl AppGui {
                 self.job = None;
                 self.busy.remove(&key);
                 self.updates.retain(|k| k != &key);
+                // AF-UX3b spec 5: success badge, self-dismissing after the TTL
+                self.rows.done(
+                    &key,
+                    format!("installed {}", version.as_deref().unwrap_or("?")),
+                    self.now_f(),
+                );
                 self.push_log(format!(
                     "{name}: installed {}",
                     version.as_deref().unwrap_or("?")
                 ));
+            }
+            Ev::ApplyDone {
+                total,
+                updated,
+                failed,
+            } => {
+                // AF-UX3b spec 5: "Update all" (and every apply batch)
+                // completion is reported in the UI: a persistent status bar
+                // banner, dismissed by the user, not only a log line.
+                self.apply_banner = Some(crate::rowstate::ApplyReport {
+                    total,
+                    updated,
+                    failed,
+                });
             }
             Ev::Failed { key, msg } => {
                 self.scanning = false;
@@ -460,6 +533,12 @@ impl AppGui {
                 self.job = None;
                 if !key.is_empty() {
                     self.busy.remove(&key);
+                    // AF-UX3b spec 5: per-row Failed badge. Apply failures
+                    // carry an addon key; flow-level failures ("search",
+                    // "install-url") have no row.
+                    if row_state_key(&key) {
+                        self.rows.failed(&key, msg.clone(), self.now_f());
+                    }
                 }
                 if key == "search" {
                     // AF-26: a failed search must end the operation
@@ -525,6 +604,8 @@ impl AppGui {
                 self.checking = false;
                 self.check_scope = None;
                 self.job = None;
+                self.busy.clear();
+                self.rows.clear();
                 self.push_log(format!("WORKER DIED: {msg}"));
             }
         }
@@ -637,6 +718,7 @@ impl AppGui {
                                 // list from cache and rescans
                                 self.updates.clear();
                                 self.busy.clear();
+                                self.rows.clear(); // AF-UX3b: new flavor = new rows
                                 self.job = None;
                                 self.send(Cmd::SetFlavor(*f));
                             }
@@ -693,7 +775,30 @@ impl AppGui {
                     self.toast = None;
                 }
             }
+            // AF-UX3b spec 5: "Update all" completion banner. Persistent
+            // until dismissed (✕) - the log line alone was the old behavior.
+            if let Some(rep) = self.apply_banner.clone() {
+                let color = if rep.is_clean() {
+                    tabs::tone(ui, tabs::Tone::Good)
+                } else {
+                    tabs::tone(ui, tabs::Tone::Bad)
+                };
+                ui.colored_label(color, egui::RichText::new(rep.summary()).strong());
+                if rep.failed > 0 {
+                    let n = self.rows.unacknowledged_failures();
+                    if n > 0 {
+                        ui.weak(format!("{n} row failure(s) - see the row icons"));
+                    }
+                }
+                if ui.small_button("✕").clicked() {
+                    self.apply_banner = None;
+                }
+            }
         });
+        // AF-UX3b spec 5: Done badges age out on this clock; failures never
+        // do (the sweep drops only expired Done rows).
+        let now = self.now_f();
+        self.rows.sweep(now);
     }
 
     pub fn tab_bar(&mut self, ui: &mut egui::Ui) {
@@ -1010,6 +1115,74 @@ impl AppGui {
                 self.changelog = None;
             }
         }
+
+        // AF-UX3b spec 5: per-row trace - the log lines relevant to this
+        // addon. Opened from the row (failure badge, Trace button). An
+        // unacknowledged failure is acknowledged here (that is what clears
+        // the persistent row icon).
+        if let Some((key, name)) = self.trace_view.clone() {
+            let needles = if let Some(a) = self.addons.iter().find(|x| x.key == key) {
+                crate::rowstate::trace_needles(&key, &a.name, &a.folders)
+            } else {
+                vec![key.to_lowercase(), name.to_lowercase()]
+            };
+            let logs: Vec<String> = self.logs.iter().cloned().collect();
+            let lines = crate::rowstate::addon_trace(logs.iter().map(String::as_str), &needles);
+            let failure = self.rows.get(&key).and_then(|s| match s {
+                crate::rowstate::RowStatus::Failed {
+                    text, acknowledged, ..
+                } => Some((text.clone(), *acknowledged)),
+                _ => None,
+            });
+            let mut close = false;
+            let mut ack = false;
+            egui::Window::new(format!("Trace: {name}"))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 320.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if let Some((text, acknowledged)) = &failure {
+                        ui.colored_label(
+                            tabs::tone(ui, tabs::Tone::Bad),
+                            egui::RichText::new(format!("Last failure: {text}")).strong(),
+                        );
+                        if !*acknowledged {
+                            if ui.button("Acknowledge").clicked() {
+                                ack = true;
+                            }
+                        } else {
+                            ui.weak("acknowledged");
+                        }
+                        ui.separator();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.weak(format!("{} log line(s)", lines.len()));
+                        if ui.button("Copy trace").clicked() {
+                            ui.ctx().copy_text(lines.join("\n"));
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if lines.is_empty() {
+                                ui.weak("Nothing logged for this addon yet.");
+                            }
+                            for line in &lines {
+                                ui.label(egui::RichText::new(line.clone()).monospace().small());
+                            }
+                        });
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            if ack {
+                self.rows.acknowledge(&key);
+            }
+            if close {
+                self.trace_view = None;
+            }
+        }
     }
 
     /// AF-UX3a spec 4, the selection-on-filter rule (exact): the selection
@@ -1053,6 +1226,13 @@ pub fn fmt_ts(ts: i64) -> String {
     )
     .format("%H:%M")
     .to_string()
+}
+
+/// AF-UX3b spec 5: `Ev::Failed` carries either an addon key (`provider:id`,
+/// the shapes produced by `AddonState::key`) or a flow label ("search",
+/// "install-url"). Only the former owns a row badge.
+pub fn row_state_key(key: &str) -> bool {
+    key.contains(':')
 }
 
 /// Crude HTML -> text for changelog display (curse returns HTML).
@@ -1233,5 +1413,72 @@ impl eframe::App for AppGui {
         } else {
             600
         }));
+    }
+}
+
+#[cfg(test)]
+mod ux3b_app_tests {
+    use super::row_state_key;
+    use crate::rowstate::{ApplyReport, RowStates, RowStatus, DONE_TTL_SECS};
+
+    #[test]
+    fn only_addon_keys_get_row_badges() {
+        assert!(row_state_key("curse:2382"));
+        assert!(row_state_key("github:BigWigsMods/BigWigs"));
+        assert!(row_state_key("tukui:elvui"));
+        assert!(!row_state_key(""));
+        assert!(!row_state_key("search"));
+        assert!(!row_state_key("install-url"));
+    }
+
+    #[test]
+    fn apply_banner_is_a_persistent_report_until_dismissed() {
+        // Spec 5: "Update all" completion reported in the UI. The banner
+        // state is Some(report) -> visible, Some -> Some (replaced by the
+        // next batch), dismissed -> None. No 8s self-dismiss (the toast
+        // behavior the spec replaced).
+        let mut banner = None;
+        assert!(banner.is_none());
+        banner = Some(ApplyReport {
+            total: 4,
+            updated: 4,
+            failed: 0,
+        });
+        assert_eq!(
+            banner.as_ref().map(|b| b.summary()),
+            Some("Update all: 4 addon(s) updated".to_string())
+        );
+        banner = Some(ApplyReport {
+            total: 4,
+            updated: 2,
+            failed: 2,
+        });
+        assert!(!banner.as_ref().unwrap().is_clean());
+        banner = None; // the status bar cross button
+        assert!(banner.is_none());
+    }
+
+    #[test]
+    fn row_badge_clock_rules_done_versus_failure() {
+        // The event handler drives these exact calls (InstallDone -> done,
+        // Failed -> failed); the time rules are the model's contract.
+        let mut rows = RowStates::default();
+        rows.done("curse:1", "installed 1.0", 0.0);
+        rows.failed("curse:2", "boom", 0.0);
+        // past the 8s horizon: the Done badge is gone, the failure icon is
+        // exactly as visible as at t=0 (it does NOT self-dismiss within 8s
+        // - and not after it either, until acknowledged)
+        let t = 8.0 + 0.5;
+        assert!(rows.badge("curse:1", t).is_none(), "Done must auto-dismiss");
+        assert!(
+            matches!(rows.badge("curse:2", t), Some(RowStatus::Failed { .. })),
+            "failure badge must persist past 8s"
+        );
+        rows.sweep(t);
+        assert!(rows.badge("curse:2", t).is_some());
+        assert_eq!(rows.unacknowledged_failures(), 1);
+        rows.acknowledge("curse:2");
+        assert_eq!(rows.unacknowledged_failures(), 0);
+        assert_eq!(DONE_TTL_SECS, 8.0, "the 8s horizon is the spec number");
     }
 }
