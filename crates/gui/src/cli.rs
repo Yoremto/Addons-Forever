@@ -545,7 +545,9 @@ async fn dispatch(
                     st.folders = outcome.folders;
                     st.size_bytes = outcome.size_bytes;
                     st.cached_remote = Some(meta);
-                    st.auto_update = e.auto_update;
+                    // AF-UX3a spec 3: imported addons follow the global
+                    // auto-update switch, not the manifest's per-addon flag.
+                    st.auto_update = cfg.updates.auto_update;
                     if let Some(ch) = addons_forever_core::types::Channel::from_key(&e.channel) {
                         st.channel = ch;
                     }
