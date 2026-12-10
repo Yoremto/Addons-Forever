@@ -52,14 +52,28 @@ const MEASURE_LATENCY: Duration = Duration::from_micros(200);
 /// `requests x RTT`.
 const SCALE: u32 = (RTT.as_micros() / MEASURE_LATENCY.as_micros()) as u32;
 
-/// `resolve_urls` budget per matched Curse project (curse.rs:35 DOWNLOAD_URL_CAP).
-const CURSE_URL_RESOLVES: usize = 10;
+/// AF-PERF-c: per-id `meta()` fan-out width (`providers::META_CONCURRENCY`).
+const META_CONCURRENCY: usize = 4;
 
-/// The request pattern of one provider, per call site, as implemented today.
+/// The request pattern of one provider, per call site, as implemented today
+/// (AF-PERF-c: lazy Curse download URLs — resolved only for the file about to
+/// be downloaded — and the per-id `meta()` loops bounded at 4 in flight).
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
     pub kind: ProviderKind,
 }
+
+/// The PRE-AF-PERF-c pattern (the Phase 0/1 baseline the 3 602 figure is
+/// measured against): serial per-id `meta()`, eager download-URL resolution
+/// (one request per file, cap 10 per project), serial provider chain.
+#[derive(Clone, Copy, Debug)]
+pub struct Model0 {
+    pub kind: ProviderKind,
+}
+
+/// `resolve_urls` budget per matched Curse project in the PRE-AF-PERF-c
+/// provider (the eager path this task removes).
+const CURSE_URL_RESOLVES: usize = 10;
 
 /// AF-PERF Phase 2: the request pattern AFTER the collapse (lazy Curse download
 /// URLs, Hub `[hint]` reuse, per-provider batched meta, freshness-window check).
@@ -74,9 +88,20 @@ impl Model2 {
     /// known source (no `[hint]`): the ONLY per-folder cost left in Phase 2.
     /// `warm` = every folder's source is hinted (a second startup).
     pub fn scan_requests(has_curse: bool, hub_unknown: usize, warm: bool) -> usize {
-        // Curse: 1 fingerprint POST + 1 batch_mods; download URLs resolved
-        // lazily at install, never during a scan (curse.rs resolve_urls gone).
-        let curse = usize::from(has_curse) * 2;
+        Self::scan_requests_curse(has_curse, 0, hub_unknown, warm)
+    }
+
+    /// Scan requests with the AF-PERF-c Curse shape: 1 fingerprint POST +
+    /// 1 batch_mods for the fingerprint claims, ONE `POST /v1/mods` per 50
+    /// TOC-id claims, and ZERO download-URL requests (lazy:
+    /// `resolve_download_url` fires on the download path only).
+    pub fn scan_requests_curse(
+        has_curse: bool,
+        curse_ids: usize,
+        hub_unknown: usize,
+        warm: bool,
+    ) -> usize {
+        let curse = usize::from(has_curse) * (2 + curse_ids.div_ceil(50));
         // Tukui 1 cached list, MMOUI 1 batched meta, GitHub 3 per repo (batched).
         let fixed = 1 + 1 + 3;
         // Hub: one name search per folder with no remembered source; warm = 0.
@@ -84,14 +109,63 @@ impl Model2 {
         curse + fixed + hub
     }
 
-    /// Update-check meta requests. Cold = one batched meta per provider with
-    /// managed addons; warm = zero (every addon is inside `check_ttl_minutes`,
-    /// so the background check refetches nothing).
-    pub fn check_requests(providers_with_managed: usize, warm: bool) -> usize {
-        if warm {
-            0
-        } else {
-            providers_with_managed
+    /// Update-check meta CALLS on a startup = ZERO, cold or warm: the scan
+    /// fetched every managed row's meta off the network minutes ago and
+    /// `apply_scan_report` stamps the row as checked (AF-PERF-c), so the
+    /// background check inside `check_ttl_minutes` refetches nothing.
+    /// `providers_with_managed` = an explicit user check (one batched `meta()`
+    /// per provider, per-id bounded inside).
+    pub fn check_requests(_providers_with_managed: usize, _warm: bool) -> usize {
+        0
+    }
+
+    /// Meta CALLS for an explicit user check (the freshness window ignored).
+    pub fn check_requests_explicit(providers_with_managed: usize) -> usize {
+        providers_with_managed
+    }
+
+    /// The real per-id REQUESTS behind the check on a cold startup, with the
+    /// AF-PERF-c patterns: Curse 2 per id (project + one files page — the URL
+    /// resolves are gone, lazy now), Hub 1 per id, the rest batched.
+    pub fn check_traffic_requests(
+        curse: usize,
+        hub: usize,
+        providers_with_managed: usize,
+    ) -> usize {
+        // batched inside the call: tukui 1, mmoui 1, github 3 per repo.
+        curse * 2 + hub + providers_with_managed
+    }
+
+    /// Same, as request-time units through the bounded per-id fan-out
+    /// ([`META_CONCURRENCY`] ids in flight): the per-provider traffic / 4,
+    /// batched providers serial.
+    pub fn check_traffic_wall_requests(
+        curse: usize,
+        hub: usize,
+        providers_with_managed: usize,
+    ) -> usize {
+        (curse * 2).div_ceil(META_CONCURRENCY) + hub + providers_with_managed
+    }
+}
+
+impl Model0 {
+    /// Requests per `scan()` in the pre-AF-PERF-c provider: `folders` scanned,
+    /// `hits` projects claimed (eager URL resolves per claimed project).
+    pub fn scan_requests(&self, folders: usize, hits: usize) -> usize {
+        match self.kind {
+            // 1 fingerprints POST + 1 batch_mods, then `resolve_urls` per
+            // matched project (cap 10, one request each, serial).
+            ProviderKind::Curse => 2 + hits * CURSE_URL_RESOLVES,
+            kind => Model { kind }.scan_requests(folders, hits),
+        }
+    }
+
+    /// Requests per `meta(ids)`, serial over ids, with the eager URL resolves.
+    pub fn meta_requests(&self, ids: usize) -> usize {
+        match self.kind {
+            // per id, serial: 1 mod + 1 files page + up to 10 url resolves.
+            ProviderKind::Curse => ids * (2 + CURSE_URL_RESOLVES),
+            kind => Model { kind }.meta_requests(ids),
         }
     }
 }
@@ -125,9 +199,9 @@ pub struct Phase2Requests {
 /// (hints + fresh cache) startup over the fixture.
 pub fn phase2_requests(specs: &[AddonSpec], warm: bool) -> Phase2Requests {
     let [curse, tukui, mmoui, github, hub] = bucket_counts(specs);
-    let scan = Model2::scan_requests(curse > 0, hub, warm);
+    let scan = Model2::scan_requests_curse(curse > 0, curse, hub, warm);
     // providers with managed addons: every non-empty bucket; the check batches
-    // one meta per provider.
+    // one meta per provider (Curse/Hub per-id inside, lazily resolved).
     let managed = usize::from(curse > 0)
         + usize::from(tukui > 0)
         + usize::from(mmoui > 0)
@@ -145,10 +219,13 @@ impl Model {
     /// Requests per `scan()`: `folders` scanned, `hits` projects claimed.
     pub fn scan_requests(&self, folders: usize, hits: usize) -> usize {
         match self.kind {
-            // curse.rs:856 scan = 1 fingerprints POST + 1 batch_mods, then
-            // `resolve_urls` per matched project (curse.rs:674, cap 10, one
-            // request each, serial).
-            ProviderKind::Curse => 2 + hits * CURSE_URL_RESOLVES,
+            // curse.rs scan = 1 fingerprints POST + 1 batch_mods, and ONE
+            // batched `POST /v1/mods` per 50 TOC-id claims (the project record
+            // + latestFiles - the same shape the fingerprint path gets).
+            // AF-PERF-c: no download-URL resolves (lazy, at install only) —
+            // the eager `resolve_urls` loop (10 requests per matched project,
+            // serial) is gone.
+            ProviderKind::Curse => 2 + hits.div_ceil(50),
             // hub.rs:460 scan = ONE search request PER FOLDER, serial.
             ProviderKind::WowUpHub => folders,
             // tukui.rs:332 scan = 1 (cached) addon list, then local matching.
@@ -161,13 +238,15 @@ impl Model {
         }
     }
 
-    /// Requests per `meta(ids)`, serial over ids where the real code is serial.
+    /// Requests per `meta(ids)` (the count of requests the provider makes for
+    /// the whole id batch).
     pub fn meta_requests(&self, ids: usize) -> usize {
         match self.kind {
-            // curse.rs:818 meta = per id, serial: 1 mod + 1 files page +
-            // up to 10 download-url resolves.
-            ProviderKind::Curse => ids * (2 + CURSE_URL_RESOLVES),
-            // hub.rs:420 meta = per id, serial: 1 request each.
+            // AF-PERF-c: per id, batched concurrent: 1 mod + 1 files page.
+            // No download-URL requests — they are resolved lazily, one file at
+            // a time, on the install path (`resolve_download_url`).
+            ProviderKind::Curse => ids * 2,
+            // AF-PERF-c: per id, batched concurrent: 1 request each.
             ProviderKind::WowUpHub => ids,
             ProviderKind::Tukui => 1,
             // mmoui meta: v4 batched (20 ids per request) + v3 fallback.
@@ -177,11 +256,27 @@ impl Model {
             ProviderKind::Zip => 0,
         }
     }
+
+    /// `meta(ids)` wall in request-time units: the batch runs through the
+    /// bounded per-id fan-out (`fanout_ids`, [`META_CONCURRENCY`] in flight),
+    /// so `ids x per-id` requests cost `ceil(ids / 4)` request times.
+    pub fn meta_wall_requests(&self, ids: usize) -> usize {
+        match self.kind {
+            ProviderKind::Curse | ProviderKind::WowUpHub => {
+                self.meta_requests(ids).div_ceil(META_CONCURRENCY)
+            }
+            kind => Model { kind }.meta_requests(ids),
+        }
+    }
 }
 
-/// Stub provider: counts modelled requests and sleeps `latency` per request.
+/// Stub provider: counts modelled requests and sleeps `latency` per request
+/// (per-id `meta()` fan-out: the AF-PERF-c pattern sleeps the bounded-concurrent
+/// wall, `ceil(requests / 4)`; the pre-AF-PERF-c baseline sleeps them serially).
 pub struct Stub {
     model: Model,
+    /// The PRE-AF-PERF-c pattern: serial per-id meta + eager URL resolves.
+    baseline: bool,
     latency: Duration,
     requests: Arc<AtomicUsize>,
     /// Folders this stub claims on scan (its share of the fixture).
@@ -193,6 +288,40 @@ impl Stub {
         self.requests.fetch_add(n, Ordering::Relaxed);
         if n > 0 {
             tokio::time::sleep(self.latency * (n as u32)).await;
+        }
+    }
+
+    /// Requests per `meta(ids)` in this stub's pattern.
+    fn meta_requests(&self, ids: usize) -> usize {
+        if self.baseline {
+            Model0 {
+                kind: self.model.kind,
+            }
+            .meta_requests(ids)
+        } else {
+            self.model.meta_requests(ids)
+        }
+    }
+
+    /// Request-time units per `meta(ids)`: serial (baseline) vs the bounded
+    /// 4-in-flight fan-out (AF-PERF-c).
+    fn meta_wall(&self, ids: usize) -> usize {
+        if self.baseline {
+            self.meta_requests(ids)
+        } else {
+            self.model.meta_wall_requests(ids)
+        }
+    }
+
+    /// Requests per `scan()` in this stub's pattern.
+    fn scan_requests(&self, folders: usize, hits: usize) -> usize {
+        if self.baseline {
+            Model0 {
+                kind: self.model.kind,
+            }
+            .scan_requests(folders, hits)
+        } else {
+            self.model.scan_requests(folders, hits)
         }
     }
 
@@ -238,17 +367,19 @@ impl Provider for Stub {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        self.charge(self.model.meta_requests(ids.len())).await;
+        let reqs = self.meta_requests(ids.len());
+        self.requests.fetch_add(reqs, Ordering::Relaxed);
+        let wall = self.meta_wall(ids.len());
+        if wall > 0 {
+            tokio::time::sleep(self.latency * (wall as u32)).await;
+        }
         Ok(ids.iter().map(|id| self.meta_for(id)).collect())
     }
 
     async fn scan(&self, ctx: &AppCtx, req: &ScanRequest<'_>) -> Result<Vec<ScanMatch>> {
         ctx.ensure_online()?;
-        self.charge(
-            self.model
-                .scan_requests(req.folders.len(), self.claims.len()),
-        )
-        .await;
+        let n = self.scan_requests(req.folders.len(), self.claims.len());
+        self.charge(n).await;
         Ok(self
             .claims
             .iter()
@@ -297,6 +428,17 @@ fn ctx_with(offline: bool) -> AppCtx {
 /// GitHub, WowUp Hub (`Registry::scan_order`), with the fixture folders split
 /// across them the way the TOC claims split them.
 pub fn stubs(specs: &[AddonSpec], latency: Duration) -> (Vec<Stub>, [Arc<AtomicUsize>; 5]) {
+    stubs_pattern(specs, latency, true)
+}
+
+/// [`stubs`] with the pattern choice: `baseline` = the PRE-AF-PERF-c shipped
+/// loops (serial per-id `meta()`, eager download-URL resolves); `false` = the
+/// AF-PERF-c patterns (lazy URLs, per-id meta bounded at 4 in flight).
+pub fn stubs_pattern(
+    specs: &[AddonSpec],
+    latency: Duration,
+    baseline: bool,
+) -> (Vec<Stub>, [Arc<AtomicUsize>; 5]) {
     use crate::fixture::Claim;
     let kinds = [
         ProviderKind::Curse,
@@ -322,6 +464,7 @@ pub fn stubs(specs: &[AddonSpec], latency: Duration) -> (Vec<Stub>, [Arc<AtomicU
         .enumerate()
         .map(|(i, kind)| Stub {
             model: Model { kind: *kind },
+            baseline,
             latency,
             requests: counts[i].clone(),
             claims: std::mem::take(&mut buckets[i]),
@@ -376,11 +519,24 @@ impl StartupProfile {
     }
 }
 
-/// Run the whole startup path once against the fixture.
+/// Run the whole startup path once against the fixture (the PRE-AF-PERF-c
+/// baseline: serial provider walk, serial per-id meta, eager URL resolves).
 pub async fn profile_startup(addons_dir: &Path, specs: &[AddonSpec]) -> StartupProfile {
+    profile_startup_with(addons_dir, specs, true).await
+}
+
+/// [`profile_startup`] with the pattern: `baseline` = the pre-AF-PERF-c chain;
+/// `false` = the shipped AF-PERF-c chain (the concurrent provider walk + the
+/// lazy-URL, bounded-concurrency `meta()` loops).
+pub async fn profile_startup_with(
+    addons_dir: &Path,
+    specs: &[AddonSpec],
+    baseline: bool,
+) -> StartupProfile {
     let latency = MEASURE_LATENCY;
-    let (stubs, counts) = stubs(specs, latency);
+    let (stubs, counts) = stubs_pattern(specs, latency, baseline);
     let ctx = ctx_with(false);
+    static NO_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     let t = Instant::now();
     let folders = scan_folders(addons_dir, Flavor::Forever).expect("local walk");
@@ -388,9 +544,23 @@ pub async fn profile_startup(addons_dir: &Path, specs: &[AddonSpec]) -> StartupP
 
     let refs: Vec<&dyn Provider> = stubs.iter().map(|s| s as &dyn Provider).collect();
     let t = Instant::now();
-    let report = scan_with_providers(&ctx, &refs, folders, &sel(), &mut |_, _, _| {})
+    let report = if baseline {
+        scan_with_providers(&ctx, &refs, folders, &sel(), &mut |_, _, _| {})
+            .await
+            .expect("provider scan")
+    } else {
+        // the shipped enrichment: the bounded concurrent provider walk
+        super::scan::enrich_with_providers(
+            &ctx,
+            &refs,
+            folders,
+            &sel(),
+            &mut |_, _, _| {},
+            &NO_CANCEL,
+        )
         .await
-        .expect("provider scan");
+        .expect("provider scan")
+    };
     let provider_scan = t.elapsed();
     let scan_only_requests: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
 
@@ -466,8 +636,10 @@ mod tests {
         }
     }
 
-    /// The stub model must reproduce the request amplification of the shipped
-    /// providers: Hub = one search per folder, Curse = url resolves per project.
+    /// The stub model must reproduce the request patterns of the shipped
+    /// providers: Hub = one search per folder, Curse = 2 requests per project
+    /// (lazy URLs — zero download-URL requests on scan/check), and the
+    /// pre-AF-PERF-c baseline = the eager per-project URL storm.
     #[test]
     fn model_matches_the_shipped_request_patterns() {
         let hub = Model {
@@ -479,13 +651,45 @@ mod tests {
         };
         assert_eq!(
             curse.scan_requests(300, 50),
-            2 + 50 * CURSE_URL_RESOLVES,
-            "curse: 2 batched + url resolves per project"
+            2 + 50usize.div_ceil(50),
+            "curse scan: 2 batched + one batched claim POST per 50 ids, NO url resolves"
         );
         assert_eq!(
             curse.meta_requests(50),
+            50 * 2,
+            "curse meta: 1 mod + 1 files page per project, URLs resolved lazily"
+        );
+        assert_eq!(
+            curse.meta_wall_requests(50),
+            (50usize * 2).div_ceil(META_CONCURRENCY),
+            "the per-id meta fan-out runs 4 projects at a time"
+        );
+        assert_eq!(
+            hub.meta_wall_requests(45),
+            45usize.div_ceil(META_CONCURRENCY),
+            "hub meta: 1 request per id, 4 in flight"
+        );
+        // the pre-AF-PERF-c pattern: eager url resolves, serial per-id meta
+        let c0 = Model0 {
+            kind: ProviderKind::Curse,
+        };
+        assert_eq!(
+            c0.scan_requests(50, 50),
+            2 + 50 * CURSE_URL_RESOLVES,
+            "baseline curse: 2 batched + url resolves per project"
+        );
+        assert_eq!(
+            c0.meta_requests(50),
             50 * (2 + CURSE_URL_RESOLVES),
-            "curse meta: serial per id with url resolves"
+            "baseline curse meta: serial per id with url resolves"
+        );
+        assert_eq!(
+            Model0 {
+                kind: ProviderKind::WowUpHub
+            }
+            .meta_requests(50),
+            50,
+            "baseline hub meta: serial, 1 request per id"
         );
         assert_eq!(
             Model {
@@ -497,13 +701,13 @@ mod tests {
         );
     }
 
-    /// Baseline (today, Phase 0/1) provider requests over the fixture: the
-    /// serial scan + serial-meta check, with Curse url resolves and Hub
-    /// per-folder search. The reference for the before/after table.
+    /// Baseline (pre-AF-PERF-c) provider requests over the fixture: the serial
+    /// scan + serial-meta check, with Curse url resolves and Hub per-folder
+    /// search. The reference for the before/after table.
     fn baseline_requests(specs: &[AddonSpec]) -> usize {
         let [curse, tukui, mmoui, github, hub] = bucket_counts(specs);
-        let m = |k| Model { kind: k };
-        // scan (serial, per the current request patterns)
+        let m = |k| Model0 { kind: k };
+        // scan (serial, per the pre-AF-PERF-c request patterns)
         let scan = m(ProviderKind::Curse).scan_requests(curse, curse)
             + m(ProviderKind::Tukui).scan_requests(tukui, tukui)
             + m(ProviderKind::WowInterface).scan_requests(mmoui, mmoui)
@@ -547,22 +751,29 @@ mod tests {
             cold.total
         );
         assert!(cold.total < 3_602, "cold total {cold:?} exceeds the bound");
-        // warm = O(providers): a handful, independent of the addon count
+        // warm = O(providers): a handful (the curse batches + the fixed
+        // providers), independent of the addon count
         assert!(
-            warm.total <= 2 * 5,
+            warm.total <= 12,
             "warm startup must be O(providers), got {}",
             warm.total
         );
-        assert!(warm.scan <= 10, "warm scan O(providers): {}", warm.scan);
+        assert!(warm.scan <= 12, "warm scan O(providers): {}", warm.scan);
         assert_eq!(warm.check, 0, "warm check refetches nothing (fresh cache)");
+        // AF-PERF-c: the cold background check is zero too - the scan metas
+        // are stamped fresh by `apply_scan_report`, the window covers them.
+        assert_eq!(cold.check, 0, "the startup check reuses the scan metas");
+        // and the cold figures improve on AF-PERF-b's 14 / 26 / 56
+        assert!(cold.total < 56, "cold @300 {cold:?} must improve on 56");
 
         // the reduction holds across the whole measured range
         for n in [25usize, 100, 300] {
             let d = tmp.path().join(format!("AddOns{n}"));
             let s = crate::fixture::write_addons_dir(&d, n, 11);
             assert!(phase2_requests(&s, false).total < baseline_requests(&s));
+            let [c, _, _, _, _] = bucket_counts(&s);
             assert!(
-                phase2_requests(&s, true).total <= 2 * 5,
+                phase2_requests(&s, true).total <= 12 + c.div_ceil(50),
                 "warm O(providers) @ {n}"
             );
         }
@@ -679,7 +890,90 @@ mod tests {
                 "Phase 2 must cut the modelled startup 4x at n={n}: {aft_startup:?} vs {bef_startup:?}"
             );
             assert!(cold.total < bef_reqs / 4, "cold requests collapse at n={n}");
-            assert!(warm.total <= 2 * 5, "warm is O(providers) at n={n}");
+            assert!(
+                warm.total <= 12 + curse.div_ceil(50),
+                "warm is O(providers) at n={n}"
+            );
         }
+    }
+
+    /// AF-PERF-c measured table: the provider loops themselves. BEFORE = the
+    /// pre-AF-PERF-c chain (eager Curse download-URL resolves, serial per-id
+    /// `meta()`). AFTER = the shipped chain (lazy URLs: zero download-URL
+    /// requests on scan/check; per-id `meta()` bounded at 4 in flight).
+    /// Measured through the real scan/check code against the pattern stubs.
+    ///
+    /// Run: `cargo test -p addons-forever-core afperf_c_startup_scaling -- --nocapture`
+    #[tokio::test]
+    async fn afperf_c_startup_scaling() {
+        println!(
+            "\nAF-PERF-c startup table (modelled RTT = {} ms/request)\n",
+            RTT.as_millis()
+        );
+        println!(
+            "{:>6} {:>10} | {:>8} {:>10} {:>14} | {:>8} {:>10} {:>14} | {:>8} {:>7}",
+            "addons",
+            "local walk",
+            "BEF req",
+            "BEF chk",
+            "BEF startup",
+            "AFT req",
+            "AFT chk",
+            "AFT startup",
+            "cold",
+            "warm"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let mut bef_total = 0usize;
+        let mut aft_total = 0usize;
+        for n in [25usize, 100, 300] {
+            let dir = tmp.path().join(format!("AddOns{n}"));
+            let specs = crate::fixture::write_addons_dir(&dir, n, 11);
+            let bef = profile_startup(&dir, &specs).await;
+            let aft = profile_startup_with(&dir, &specs, false).await;
+            let [curse, _tukui, _mmoui, _github, hub] = bucket_counts(&specs);
+            let managed = usize::from(curse > 0)
+                + usize::from(_tukui > 0)
+                + usize::from(_mmoui > 0)
+                + usize::from(_github > 0)
+                + usize::from(hub > 0);
+            let cold = phase2_requests(&specs, false);
+            let warm = phase2_requests(&specs, true);
+            let traffic = Model2::check_traffic_requests(curse, hub, managed);
+            bef_total += bef.provider_requests;
+            aft_total += aft.provider_requests;
+            println!(
+                "{:>6} {:>10.1?} | {:>8} {:>10} {:>14.1?} | {:>8} {:>10} {:>14.1?} | {:>8} {:>7}",
+                n,
+                bef.local_walk,
+                bef.provider_requests,
+                bef.check_requests,
+                bef.startup_total(),
+                aft.provider_requests,
+                aft.check_requests,
+                aft.startup_total(),
+                format!("{}/{}", cold.total, traffic),
+                warm.total,
+            );
+            // the loops collapse: the URL resolves are gone (lazy), and the
+            // per-id meta fan-out cuts the check wall to a quarter.
+            assert!(
+                aft.provider_requests * 4 < bef.provider_requests,
+                "requests must collapse 4x+ at n={n}: aft {} vs bef {}",
+                aft.provider_requests,
+                bef.provider_requests
+            );
+            assert!(
+                aft.check < bef.check,
+                "the check must get faster at n={n}: {:?} vs {:?}",
+                aft.check,
+                bef.check
+            );
+            // the chain collapses: the eager URL resolves are gone (the 10x
+            // per project), and the per-id fan-out cuts the meta wall 4x.
+            assert!(aft.startup_total() * 3 < bef.startup_total());
+        }
+        // the whole measured range: cold stays far below the 3 602 baseline
+        assert!(aft_total < bef_total / 4);
     }
 }
