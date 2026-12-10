@@ -115,12 +115,19 @@ impl CheckOutcome {
 
 /// Check for updates with the provider map injected (testable core of
 /// [`check_updates`]).
+///
+/// `fresh_within` (AF-PERF Phase 2): when `Some(seconds)` and online, an addon
+/// whose `last_checked` is inside that window is NOT re-fetched: its cached
+/// metadata is reused and its timestamps left untouched, so a repeated startup
+/// on an unchanged install issues `O(providers)` requests, not `O(addons)`.
+/// `None` (an explicit user Check / CheckKeys) always re-fetches everything.
 pub(crate) async fn check_updates_inner(
     ctx: &AppCtx,
     store: &mut StateStore,
     providers: &BTreeMap<ProviderKind, &dyn crate::types::Provider>,
     sel: &FileSelect,
     scope: Option<&std::collections::BTreeSet<String>>,
+    fresh_within: Option<i64>,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<CheckOutcome> {
     let now = now_unix();
@@ -150,15 +157,35 @@ pub(crate) async fn check_updates_inner(
             done += keys.len();
             continue;
         };
-        // one batched meta() per provider; offline → cache only
-        let mut fresh = true;
-        let metas: Vec<RemoteMeta> = if offline {
+        // AF-PERF Phase 2: split the group into addons that need a fetch and
+        // addons already fresh (a background check on an unchanged install
+        // reaches zero requests per provider it has nothing to refresh).
+        let is_fresh = |k: &str| -> bool {
+            !offline
+                && fresh_within.is_some_and(|w| {
+                    store
+                        .addons
+                        .get(k)
+                        .and_then(|s| s.last_checked)
+                        .is_some_and(|t| now - t <= w)
+                })
+        };
+        let need: Vec<String> = keys.iter().filter(|k| !is_fresh(k)).cloned().collect();
+        let skip: std::collections::HashSet<String> =
+            keys.iter().filter(|k| is_fresh(k)).cloned().collect();
+
+        // one batched meta() per provider, only over the addons that need it;
+        // offline (or nothing to fetch) → cache only
+        let mut fresh = !need.is_empty(); // metas below came from the network?
+        let metas: Vec<RemoteMeta> = if need.is_empty() {
+            Vec::new()
+        } else if offline {
             fresh = false;
-            keys.iter()
+            need.iter()
                 .filter_map(|k| store.addons.get(k)?.cached_remote.clone())
                 .collect()
         } else {
-            let ids: Vec<String> = keys
+            let ids: Vec<String> = need
                 .iter()
                 .filter_map(|k| store.addons.get(k).map(|s| s.external_id.clone()))
                 .collect();
@@ -168,7 +195,7 @@ pub(crate) async fn check_updates_inner(
                     tracing::warn!(provider = kind.as_str(), "update check meta failed: {e}");
                     failed.push((kind.label().to_string(), e.to_string()));
                     fresh = false;
-                    keys.iter()
+                    need.iter()
                         .filter_map(|k| store.addons.get(k)?.cached_remote.clone())
                         .collect()
                 }
@@ -196,13 +223,17 @@ pub(crate) async fn check_updates_inner(
             else {
                 continue; // provider doesn't know it and we have no cache
             };
+            let key_fresh = skip.contains(&key);
             state.cached_remote = Some(meta.clone());
             // AF-18: cache-sourced metadata keeps its original fetch time;
-            // only a fresh remote answer stamps cached_at
+            // only a fresh remote answer stamps cached_at. A cache-reuse
+            // (fresh-window) hit keeps both cached_at and last_checked as-is.
             if fresh {
                 state.cached_at = Some(now);
             }
-            state.last_checked = Some(now);
+            if !key_fresh {
+                state.last_checked = Some(now);
+            }
 
             let sel = FileSelect {
                 channel: state.channel,
@@ -261,6 +292,22 @@ pub async fn check_updates_scoped(
     scope: Option<&std::collections::BTreeSet<String>>,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<CheckOutcome> {
+    check_updates_fresh(ctx, store, reg, sel, scope, None, on_progress).await
+}
+
+/// AF-PERF Phase 2: like [`check_updates_scoped`] with a freshness window (see
+/// [`check_updates_inner`]). `fresh_within = Some(seconds)` is used by the
+/// background (startup / periodic) check; explicit user checks use
+/// [`check_updates_scoped`] (which passes `None`).
+pub async fn check_updates_fresh(
+    ctx: &AppCtx,
+    store: &mut StateStore,
+    reg: &Registry,
+    sel: &FileSelect,
+    scope: Option<&std::collections::BTreeSet<String>>,
+    fresh_within: Option<i64>,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+) -> Result<CheckOutcome> {
     let providers: BTreeMap<ProviderKind, &dyn crate::types::Provider> = [
         ProviderKind::Curse,
         ProviderKind::GitHub,
@@ -272,7 +319,16 @@ pub async fn check_updates_scoped(
     .into_iter()
     .map(|k| (k, reg.get(k)))
     .collect();
-    check_updates_inner(ctx, store, &providers, sel, scope, on_progress).await
+    check_updates_inner(
+        ctx,
+        store,
+        &providers,
+        sel,
+        scope,
+        fresh_within,
+        on_progress,
+    )
+    .await
 }
 
 /// Apply updates sequentially (concurrency 1: no zip storms). `fetch` stages
@@ -805,6 +861,7 @@ mod tests {
             &providers,
             &sel(),
             None,
+            None,
             &mut |n, d, t| progress.push((n.to_string(), d, t)),
         )
         .await
@@ -883,6 +940,7 @@ mod tests {
             &providers2,
             &sel(),
             None,
+            None,
             &mut |_, _, _| {},
         )
         .await
@@ -901,6 +959,97 @@ mod tests {
             0,
             "offline makes no network meta calls"
         );
+    }
+
+    /// AF-PERF Phase 2: a background check with a freshness window skips
+    /// re-fetching addons checked inside it (zero provider requests on an
+    /// unchanged install); an explicit check (None window) refetches.
+    #[tokio::test]
+    async fn fresh_window_skips_refetch_background_refetches_explicit() {
+        let mut store = StateStore::default();
+        // one curse addon, freshly checked, cache holds a newer file
+        let mut st = state(ProviderKind::Curse, "2382", &["BigWigs"]);
+        st.installed_file_id = Some("old-file".into());
+        st.cached_remote = Some(meta_with(
+            ProviderKind::Curse,
+            "2382",
+            vec![file("new", "1.2.0", 100), file("old-file", "1.0.0", 50)],
+        ));
+        st.cached_at = Some(now_unix());
+        st.last_checked = Some(now_unix());
+        store.upsert(st);
+
+        // background (window = 600 s): the addon is fresh → zero meta() calls
+        let calls_bg = Arc::new(AtomicUsize::new(0));
+        let bg = MetaProvider {
+            kind: ProviderKind::Curse,
+            metas: vec![meta_with(
+                ProviderKind::Curse,
+                "2382",
+                vec![file("new", "1.2.0", 100), file("old-file", "1.0.0", 50)],
+            )],
+            calls: calls_bg.clone(),
+        };
+        let providers_bg: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::Curse, &bg as &dyn Provider)]
+                .into_iter()
+                .collect();
+        let out_bg = check_updates_inner(
+            &ctx(),
+            &mut store,
+            &providers_bg,
+            &sel(),
+            None,
+            Some(600),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls_bg.load(Ordering::SeqCst),
+            0,
+            "a fresh addon is not re-fetched on a background check"
+        );
+        assert_eq!(out_bg.updates.len(), 1, "the cached update is reported");
+        assert_eq!(out_bg.updates[0].target.file_id, "new");
+        // and last_checked is untouched (it is not "just checked" by a skip)
+        assert_eq!(
+            store.get(ProviderKind::Curse, "2382").unwrap().cached_at,
+            Some(now_unix())
+        );
+
+        // explicit user check (None window): refetch, one meta() call
+        let calls_x = Arc::new(AtomicUsize::new(0));
+        let x = MetaProvider {
+            kind: ProviderKind::Curse,
+            metas: vec![meta_with(
+                ProviderKind::Curse,
+                "2382",
+                vec![file("new2", "1.3.0", 200), file("old-file", "1.0.0", 50)],
+            )],
+            calls: calls_x.clone(),
+        };
+        let providers_x: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::Curse, &x as &dyn Provider)]
+                .into_iter()
+                .collect();
+        let out_x = check_updates_inner(
+            &ctx(),
+            &mut store,
+            &providers_x,
+            &sel(),
+            None,
+            None,
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls_x.load(Ordering::SeqCst),
+            1,
+            "an explicit check refetches"
+        );
+        assert_eq!(out_x.updates[0].target.file_id, "new2");
     }
 
     #[test]
