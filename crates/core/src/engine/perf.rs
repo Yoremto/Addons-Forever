@@ -324,9 +324,17 @@ pub async fn profile_startup(addons_dir: &Path, specs: &[AddonSpec]) -> StartupP
     for s in stubs.iter() {
         map.insert(s.model.kind, s);
     }
-    let outcome = check_updates_inner(&ctx, &mut store, &map, &sel(), None, &mut |_, _, _| {})
-        .await
-        .expect("update check");
+    let outcome = check_updates_inner(
+        &ctx,
+        &mut store,
+        &map,
+        &sel(),
+        None,
+        None,
+        &mut |_, _, _| {},
+    )
+    .await
+    .expect("update check");
     let check = t.elapsed();
 
     assert!(
