@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod icon;
+mod rowstate;
 mod selfupdate;
 mod single;
 mod tabs;
