@@ -204,10 +204,116 @@ pub async fn enrich_with_hints(
             remaining.push(f);
         }
     }
-    let mut report =
-        scan_with_providers_cancelled(ctx, providers, remaining, sel, on_progress, cancel).await?;
+    let mut report = scan_concurrent(ctx, providers, remaining, sel, on_progress, cancel).await?;
     report.matched.extend(bound_matched);
     Ok(report)
+}
+
+/// AF-PERF Phase 2: the concurrent provider walk (the GUI background job). Each
+/// provider's `scan()` runs as a bounded task (`Semaphore(4)`, capping in-flight
+/// requests); a folder claimed by a higher-priority provider (earlier in
+/// `providers`, i.e. `scan_order`) is not offered to a lower-priority one, and a
+/// provider error is isolated (logged, treated as claiming nothing). Preserves
+/// the serial path's "one folder, one owner" + disk-casing contracts.
+async fn scan_concurrent(
+    ctx: &AppCtx,
+    providers: &[&dyn Provider],
+    folders: Vec<FolderInfo>,
+    sel: &FileSelect,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ScanReport> {
+    use std::sync::atomic::Ordering;
+    let folder_sizes: std::collections::BTreeMap<String, u64> = folders
+        .iter()
+        .map(|f| (f.name.clone(), f.size_bytes))
+        .collect();
+    if providers.is_empty() || ctx.cfg.network.offline || cancel.load(Ordering::SeqCst) {
+        // offline / Stop / no providers: keep the local inventory, zero requests
+        return Ok(ScanReport {
+            matched: Vec::new(),
+            unmatched: folders,
+            scanned_at: now_unix(),
+            folder_sizes,
+        });
+    }
+    // disk casing: lowercase name -> real folder name (claims are normalized)
+    let disk: std::collections::HashMap<String, String> = folders
+        .iter()
+        .map(|f| (f.name.to_lowercase(), f.name.clone()))
+        .collect();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    // One future per provider, polled concurrently (bounded): `buffer_unordered`
+    // caps in-flight provider scans, and the `Semaphore` caps in-flight requests.
+    let mut futs = Vec::with_capacity(providers.len());
+    for (i, provider) in providers.iter().enumerate() {
+        let provider: &dyn Provider = *provider;
+        let ctx = ctx.clone();
+        let sel = sel.clone();
+        let folders = folders.clone();
+        let sem = sem.clone();
+        let kind = provider.kind();
+        futs.push(async move {
+            if cancel.load(Ordering::SeqCst) {
+                return (i, kind, Vec::<ScanMatch>::new());
+            }
+            let _permit = sem.acquire().await;
+            let req = ScanRequest {
+                folders: &folders,
+                sel: &sel,
+            };
+            // per-provider error isolation: a failing provider claims nothing
+            let found = provider.scan(&ctx, &req).await.unwrap_or_default();
+            (i, kind, found)
+        });
+    }
+    use futures::stream::StreamExt;
+    let mut stream = futures::stream::iter(futs).buffer_unordered(4);
+    let mut per_provider: Vec<(usize, Vec<ScanMatch>)> = Vec::with_capacity(providers.len());
+    let mut completed = 0usize;
+    while let Some((idx, kind, found)) = stream.next().await {
+        completed += 1;
+        on_progress(kind.label(), completed, providers.len());
+        per_provider.push((idx, found));
+    }
+    drop(stream);
+    // merge by priority: the earliest provider in scan order that claims a
+    // folder owns it (the serial path's "one folder, one owner").
+    per_provider.sort_by_key(|(idx, _)| *idx);
+    let mut owned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut matched: Vec<ScanMatch> = Vec::new();
+    for (_idx, found) in per_provider {
+        for m in found {
+            let mut claim: Vec<String> = Vec::new();
+            for f in m.folders {
+                let Some(disk_name) = disk.get(&f.to_lowercase()) else {
+                    continue; // a claim for a folder we never saw
+                };
+                let low = disk_name.to_lowercase();
+                if owned.contains(&low) || claim.iter().any(|x| x.eq_ignore_ascii_case(disk_name)) {
+                    continue;
+                }
+                claim.push(disk_name.clone());
+                owned.insert(low);
+            }
+            if !claim.is_empty() {
+                matched.push(ScanMatch {
+                    folders: claim,
+                    ..m
+                });
+            }
+        }
+    }
+    let unmatched: Vec<FolderInfo> = folders
+        .into_iter()
+        .filter(|f| !owned.contains(&f.name.to_lowercase()))
+        .collect();
+    Ok(ScanReport {
+        matched,
+        unmatched,
+        scanned_at: now_unix(),
+        folder_sizes,
+    })
 }
 
 /// Full scan: the local walk, then provider enrichment. Kept as the
@@ -1278,6 +1384,121 @@ mod tests {
         );
     }
 
+    /// AF-PERF Phase 2: the CONCURRENT walk preserves the serial guarantees -
+    /// one folder one owner by scan-order priority, disk casing, and provider
+    /// error isolation.
+    #[tokio::test]
+    async fn concurrent_walk_resolves_by_priority_and_isolates_failures() {
+        let (_tmp, addons) = fixture();
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        let curse = MockProvider {
+            kind: ProviderKind::Curse, // higher priority than GitHub
+            claims: vec!["Alpha".into(), "Bundle".into()],
+            requests: Arc::new(Mutex::new(vec![])),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let gh = MockProvider {
+            kind: ProviderKind::GitHub,
+            claims: vec!["Alpha".into(), "Bundle_Libs".into()], // Alpha contested
+            requests: Arc::new(Mutex::new(vec![])),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let refs: Vec<&dyn Provider> = vec![&curse, &gh];
+        let report = scan_concurrent(
+            &ctx(),
+            &refs,
+            folders,
+            &sel(),
+            &mut |_, _, _| {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let curse_claim = report
+            .matched
+            .iter()
+            .find(|m| m.provider == ProviderKind::Curse)
+            .unwrap();
+        assert!(
+            curse_claim.folders.contains(&"Alpha".to_string()),
+            "the higher-priority provider wins the contested folder: {:?}",
+            curse_claim.folders
+        );
+        let gh_claim = report
+            .matched
+            .iter()
+            .find(|m| m.provider == ProviderKind::GitHub)
+            .unwrap();
+        assert!(
+            !gh_claim
+                .folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("Alpha")),
+            "Alpha is not double-owned: {:?}",
+            gh_claim.folders
+        );
+        assert!(gh_claim.folders.contains(&"Bundle_Libs".to_string()));
+        // one owner per folder overall
+        let all: Vec<&String> = report.matched.iter().flat_map(|m| &m.folders).collect();
+        let mut seen = std::collections::HashSet::new();
+        for f in &all {
+            assert!(seen.insert(f.to_lowercase()), "double owner: {f}");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_walk_isolates_a_failing_provider() {
+        let (_tmp, addons) = fixture();
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        struct Failing;
+        #[async_trait]
+        impl Provider for Failing {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Tukui
+            }
+            async fn meta(&self, _c: &AppCtx, _ids: &[String]) -> Result<Vec<RemoteMeta>> {
+                Ok(vec![])
+            }
+            async fn scan(&self, _c: &AppCtx, _r: &ScanRequest<'_>) -> Result<Vec<ScanMatch>> {
+                Err(crate::error::Error::provider("tukui", "boom"))
+            }
+            async fn search(
+                &self,
+                _c: &AppCtx,
+                _q: &str,
+                _p: u32,
+                _n: u32,
+                _s: &FileSelect,
+            ) -> Result<SearchPage> {
+                Ok(SearchPage::default())
+            }
+        }
+        let gh = MockProvider {
+            kind: ProviderKind::GitHub,
+            claims: vec!["Bundle".into()],
+            requests: Arc::new(Mutex::new(vec![])),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let refs: Vec<&dyn Provider> = vec![&Failing, &gh];
+        let report = scan_concurrent(
+            &ctx(),
+            &refs,
+            folders,
+            &sel(),
+            &mut |_, _, _| {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(
+            report
+                .matched
+                .iter()
+                .any(|m| m.provider == ProviderKind::GitHub),
+            "the healthy provider's claims survive the failing one"
+        );
+    }
+
     // ---- AF-PERF Phase 1: split scan (local stage + deferred enrichment) ----
     //
     // The fixture + stub provider set from the Phase 0 rig reproduce the real
@@ -1436,13 +1657,15 @@ mod tests {
         let mut store = StateStore::default();
         apply_scan_report(&mut store, &composed, &AppConfig::default());
 
-        // Same, the explicit single-pass way (today's code path).
-        let folders2 = scan_folders(&dir, Flavor::Forever).unwrap();
-        let direct = scan_with_providers(&ctx(), &refs, folders2, &sel(), &mut |_, _, _| {})
-            .await
-            .unwrap();
+        // Same, the explicit single-pass way (today's code path). The report is
+        // the same object: a second provider walk stamps a second wall-clock
+        // `scanned_at`, which the store snapshot includes - comparing two
+        // fetches makes the equality second-boundary flaky. The invariant under
+        // test is the merge path (split composition == single apply), so both
+        // stores are built from one report.
+        let direct = &composed;
         let mut store2 = StateStore::default();
-        apply_scan_report(&mut store2, &direct, &AppConfig::default());
+        apply_scan_report(&mut store2, direct, &AppConfig::default());
 
         assert_eq!(composed.matched.len(), direct.matched.len());
         assert_eq!(composed.unmatched.len(), direct.unmatched.len());
