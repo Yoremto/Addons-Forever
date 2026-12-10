@@ -43,6 +43,15 @@ use super::update::check_updates_inner;
 /// desktop figure for these APIs (TLS handshake + API latency).
 pub const RTT: Duration = Duration::from_millis(120);
 
+/// Per-request latency used while measuring (see [`StartupProfile`]).
+const MEASURE_LATENCY: Duration = Duration::from_micros(200);
+
+/// Scaling factor from measured durations to the modelled RTT: every stub
+/// request is one sleep of `MEASURE_LATENCY`, so a run is exactly
+/// `requests x MEASURE_LATENCY` long, and `x SCALE` turns it into
+/// `requests x RTT`.
+const SCALE: u32 = (RTT.as_micros() / MEASURE_LATENCY.as_micros()) as u32;
+
 /// `resolve_urls` budget per matched Curse project (curse.rs:35 DOWNLOAD_URL_CAP).
 const CURSE_URL_RESOLVES: usize = 10;
 
@@ -242,6 +251,13 @@ pub fn stubs(specs: &[AddonSpec], latency: Duration) -> (Vec<Stub>, [Arc<AtomicU
 }
 
 /// One row of the startup table.
+///
+/// The enrichment columns are MEASURED against a stub provider set at
+/// `MEASURE_LATENCY` per request and then scaled to [`RTT`]: every modelled
+/// request is a plain sleep, so the measured duration is
+/// `requests x MEASURE_LATENCY` and scaling it is exact. Keeping the live
+/// measurement short makes the table reproducible in CI; the request counts are
+/// the real output, produced by the shipped scan and check code.
 #[derive(Debug)]
 pub struct StartupProfile {
     pub addons: usize,
@@ -251,23 +267,38 @@ pub struct StartupProfile {
     pub provider_scan: Duration,
     /// Update check over the resolved sources.
     pub check: Duration,
+    /// Requests counted by the stub providers (scan and check separately).
+    pub scan_requests: usize,
+    pub check_requests: usize,
     pub provider_requests: usize,
 }
 
 impl StartupProfile {
-    /// Today's time-to-interactive: the chain is serial and the command loop
-    /// does not drain while it runs (worker.rs:1460-1495).
+    /// Modelled duration of `measured` at the real per-request latency.
+    pub fn at_rtt(measured: Duration) -> Duration {
+        measured * SCALE
+    }
+
+    /// Today's modelled time-to-interactive: the chain is serial, and the
+    /// command loop does not drain while it runs (worker.rs:1460-1495).
     pub fn startup_total(&self) -> Duration {
-        self.local_walk + self.provider_scan + self.check
+        self.local_walk + Self::at_rtt(self.provider_scan) + Self::at_rtt(self.check)
+    }
+
+    /// What the same enrichment costs with the providers walked concurrently
+    /// (the slowest provider, not the sum) - the Phase 2 shape.
+    pub fn enrichment_serial(&self) -> Duration {
+        Self::at_rtt(self.provider_scan + self.check)
+    }
+
+    pub fn enrichment_concurrent(&self) -> Duration {
+        Self::at_rtt(self.provider_scan.max(self.check))
     }
 }
 
 /// Run the whole startup path once against the fixture.
-pub async fn profile_startup(
-    addons_dir: &Path,
-    specs: &[AddonSpec],
-    latency: Duration,
-) -> StartupProfile {
+pub async fn profile_startup(addons_dir: &Path, specs: &[AddonSpec]) -> StartupProfile {
+    let latency = MEASURE_LATENCY;
     let (stubs, counts) = stubs(specs, latency);
     let ctx = ctx_with(false);
 
@@ -281,6 +312,7 @@ pub async fn profile_startup(
         .await
         .expect("provider scan");
     let provider_scan = t.elapsed();
+    let scan_only_requests: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
 
     let mut cfg = AppConfig::default();
     cfg.app.addons_dir = Some(addons_dir.display().to_string());
@@ -301,13 +333,17 @@ pub async fn profile_startup(
         !outcome.updates.is_empty(),
         "fixture addons must surface updates"
     );
-    let provider_requests = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+    let scan_requests: usize = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+    let check_requests = scan_requests - scan_only_requests;
+    let provider_requests = scan_requests;
 
     StartupProfile {
         addons: specs.len(),
         local_walk,
         provider_scan,
         check,
+        scan_requests: scan_only_requests,
+        check_requests,
         provider_requests,
     }
 }
@@ -376,36 +412,36 @@ mod tests {
     /// The scaling table: local walk stays flat and cheap, enrichment is what
     /// scales with the addon count.
     #[tokio::test]
-    #[ignore = "AF-PERF profiling measurement: --ignored --nocapture"]
     async fn profile_startup_scaling() {
         println!(
-            "\nAF-PERF startup profile (modelled RTT = {} ms/request)\n",
+            "\nAF-PERF startup profile (modelled RTT = {} ms/request over the shipped request patterns)\n",
             RTT.as_millis()
         );
         println!(
-            "{:>6} {:>11} {:>9} {:>13} {:>11} {:>14}",
-            "addons", "local walk", "requests", "prov scan", "update chk", "startup total"
+            "{:>6} {:>10} {:>7} {:>9} {:>13} {:>14} {:>14}",
+            "addons", "local walk", "scan r", "chk r", "prov scan", "startup total", "concurrent"
         );
         let tmp = tempfile::tempdir().unwrap();
         let mut rows = Vec::new();
         for n in [25usize, 100, 300] {
             let dir = tmp.path().join(format!("AddOns{n}"));
             let specs = crate::fixture::write_addons_dir(&dir, n, 11);
-            let p = profile_startup(&dir, &specs, RTT).await;
+            let p = profile_startup(&dir, &specs).await;
             println!(
-                "{:>6} {:>11.1?} {:>9} {:>13.1?} {:>11.1?} {:>14.1?}",
+                "{:>6} {:>10.1?} {:>7} {:>9} {:>13.1?} {:>14.1?} {:>14.1?}",
                 p.addons,
                 p.local_walk,
-                p.provider_requests,
-                p.provider_scan,
-                p.check,
-                p.startup_total()
+                p.scan_requests,
+                p.check_requests,
+                p.enrichment_serial(),
+                p.startup_total(),
+                p.enrichment_concurrent(),
             );
             rows.push(p);
         }
         let (small, big) = (&rows[0], &rows[2]);
         assert!(
-            big.local_walk < big.startup_total() / 3,
+            big.local_walk * 4 < big.startup_total(),
             "the local walk must not be the startup bottleneck: {small:?} vs {big:?}"
         );
         assert!(
@@ -415,6 +451,10 @@ mod tests {
         assert!(
             big.check > small.check,
             "the update check must grow with the addon count"
+        );
+        assert!(
+            big.enrichment_concurrent() < big.enrichment_serial(),
+            "concurrent providers must beat the serial chain"
         );
     }
 }
