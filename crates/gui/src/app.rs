@@ -687,8 +687,11 @@ impl AppGui {
             }
 
             ui.add_space(6.0);
+            // AF-UX3b spec 7: adaptive filter width (fixed 240 clipped at
+            // narrow window sizes)
+            let fw = tabs::filter_field_w(ui.available_width() - 100.0);
             ui.add_sized(
-                [240.0, 30.0],
+                [fw, 30.0],
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("filter addons...")
                     .margin(egui::Margin::symmetric(8, 8)),
