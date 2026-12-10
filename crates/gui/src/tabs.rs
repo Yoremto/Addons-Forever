@@ -191,6 +191,63 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     );
     let mut drag = [0.0f32; 6];
 
+    // AF-UX3a spec 4: bulk toolbar. The row reserves TOOLBAR_H above the
+    // table at ALL times (stable table position, no layout jump); the bulk
+    // actions on the selection appear only at 1+ selected addons and are
+    // absent at zero selection. Auto-update is NOT a bulk action (it is
+    // global, spec 3).
+    let sel_keys: Vec<String> = app.selection.iter().cloned().collect();
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), toolbar_reserve_h(sel_keys.len())),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            if !toolbar_visible(sel_keys.len()) {
+                return;
+            }
+            ui.strong(format!("{} selected", sel_keys.len()));
+            if ui
+                .button("Check updates for selection")
+                .on_hover_text("Check for updates of the selected addons only")
+                .clicked()
+            {
+                app.checking = true;
+                app.check_scope = Some(sel_keys.clone());
+                cmds.push(Cmd::CheckKeys(sel_keys.clone()));
+            }
+            let upd = selection_update_keys(&sel_keys, &updates);
+            if ui
+                .add_enabled(
+                    !upd.is_empty(),
+                    egui::Button::new(format!("Update for selection ({})", upd.len())),
+                )
+                .on_hover_text(if upd.is_empty() {
+                    "No selected addon has an available update"
+                } else {
+                    "Install the available updates of the selected addons"
+                })
+                .clicked()
+            {
+                for k in upd {
+                    cmds.push(Cmd::ApplyKey(k));
+                }
+            }
+            if ui
+                .button(format!("Remove ({})", sel_keys.len()))
+                .on_hover_text("Uninstall the selected addons (asks for confirmation)")
+                .clicked()
+            {
+                crate::app::open_remove_dialog(
+                    &mut app.remove_dialog,
+                    crate::app::RemoveDialog::bulk(&app.selection, &rows),
+                );
+            }
+            if ui.button("Clear selection").clicked() {
+                app.selection.clear();
+            }
+        },
+    );
+    ui.add_space(2.0);
+
     TableBuilder::new(ui)
         .striped(true)
         .id_salt("addons-table")
@@ -460,6 +517,34 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             app.sort_dir = col != 0; // newest version first, name A-Z
         }
     }
+}
+
+/// AF-UX3a spec 4: bulk toolbar height. The toolbar ALWAYS reserves this
+/// height above the table, selected rows or not, so a table row never jumps
+/// when the selection changes.
+pub const TOOLBAR_H: f32 = 34.0;
+
+/// AF-UX3a spec 4: toolbar visibility predicate - hidden at zero selection,
+/// visible at 1+ selected addons.
+pub fn toolbar_visible(n_selected: usize) -> bool {
+    n_selected > 0
+}
+
+/// AF-UX3a spec 4: reserved toolbar height - constant, independent of the
+/// selection count (stable table row position, no layout jump).
+pub fn toolbar_reserve_h(n_selected: usize) -> f32 {
+    let _ = n_selected;
+    TOOLBAR_H
+}
+
+/// AF-UX3a spec 4: "Update for selection" acts on the selected addons that
+/// have an available update.
+pub fn selection_update_keys(selected: &[String], updates: &[String]) -> Vec<String> {
+    selected
+        .iter()
+        .filter(|k| updates.contains(k))
+        .cloned()
+        .collect()
 }
 
 /// AF-UX3a spec 2: toggle one row's membership in the selection set.
@@ -1502,7 +1587,10 @@ mod ux3a_tests {
     //! toolbar visibility. Plain #[test]s on the extracted logic, like
     //! [`layout_tests`].
 
-    use super::{apply_select_all, header_check_state, toggle_selection};
+    use super::{
+        apply_select_all, header_check_state, selection_update_keys, toggle_selection,
+        toolbar_reserve_h, toolbar_visible,
+    };
     use crate::app::{
         cancel_remove_dialog, confirm_remove_dialog, open_remove_dialog, RemoveDialog,
     };
@@ -1580,6 +1668,47 @@ mod ux3a_tests {
             "select-all over no visible rows selects nothing"
         );
         assert_eq!(header_check_state(0, 0), Some(false));
+    }
+
+    // ---- bulk toolbar (spec 4) ----
+
+    #[test]
+    fn toolbar_hidden_at_zero_selection_visible_at_one_plus() {
+        assert!(!toolbar_visible(0), "no toolbar at zero selection");
+        assert!(toolbar_visible(1));
+        assert!(toolbar_visible(50));
+    }
+
+    #[test]
+    fn toolbar_row_position_is_stable() {
+        // The reserved height above the table is identical at zero, one and
+        // many selection: the table never jumps when the selection changes.
+        assert_eq!(toolbar_reserve_h(0), toolbar_reserve_h(1));
+        assert_eq!(toolbar_reserve_h(1), toolbar_reserve_h(12));
+        assert!(toolbar_reserve_h(0) > 0.0);
+    }
+
+    #[test]
+    fn update_for_selection_targets_only_selected_with_updates() {
+        let sel = ["k1".to_string(), "k3".to_string()];
+        let upd = ["k3".to_string(), "k9".to_string()];
+        assert_eq!(
+            selection_update_keys(&sel, &upd),
+            vec!["k3".to_string()],
+            "acts on exactly the selected addons that have an update"
+        );
+        assert!(selection_update_keys(&sel, &[]).is_empty());
+    }
+
+    #[test]
+    fn bulk_remove_dialog_and_clear_follow_the_selection() {
+        let addons = vec![addon_state("curse:1", "One"), addon_state("curse:2", "Two")];
+        let s = sel(&["curse:1", "curse:2"]);
+        assert_eq!(RemoveDialog::bulk(&s, &addons).targets.len(), 2);
+        // Clear selection empties it (toolbar hides again at zero)
+        let mut s2 = s.clone();
+        s2.clear();
+        assert!(!toolbar_visible(s2.len()));
     }
 
     // ---- dialog state machine (spec 1) ----

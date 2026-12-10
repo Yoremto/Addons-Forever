@@ -120,6 +120,7 @@ pub(crate) async fn check_updates_inner(
     store: &mut StateStore,
     providers: &BTreeMap<ProviderKind, &dyn crate::types::Provider>,
     sel: &FileSelect,
+    scope: Option<&std::collections::BTreeSet<String>>,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<CheckOutcome> {
     let now = now_unix();
@@ -134,6 +135,9 @@ pub(crate) async fn check_updates_inner(
         }
         if st.ignored {
             continue;
+        }
+        if scope.is_some_and(|s| !s.contains(&st.key)) {
+            continue; // AF-UX3a: check only the requested selection
         }
         groups.entry(st.provider).or_default().push(st.key.clone());
     }
@@ -244,6 +248,19 @@ pub async fn check_updates(
     sel: &FileSelect,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<CheckOutcome> {
+    check_updates_scoped(ctx, store, reg, sel, None, on_progress).await
+}
+
+/// AF-UX3a spec 4: check only the addons named in `scope` (the selection).
+/// `None` scope = every managed addon.
+pub async fn check_updates_scoped(
+    ctx: &AppCtx,
+    store: &mut StateStore,
+    reg: &Registry,
+    sel: &FileSelect,
+    scope: Option<&std::collections::BTreeSet<String>>,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+) -> Result<CheckOutcome> {
     let providers: BTreeMap<ProviderKind, &dyn crate::types::Provider> = [
         ProviderKind::Curse,
         ProviderKind::GitHub,
@@ -255,7 +272,7 @@ pub async fn check_updates(
     .into_iter()
     .map(|k| (k, reg.get(k)))
     .collect();
-    check_updates_inner(ctx, store, &providers, sel, on_progress).await
+    check_updates_inner(ctx, store, &providers, sel, scope, on_progress).await
 }
 
 /// Apply updates sequentially (concurrency 1: no zip storms). `fetch` stages
@@ -782,9 +799,14 @@ mod tests {
 
         let app = ctx();
         let mut progress = Vec::new();
-        let updates = check_updates_inner(&app, &mut store, &providers, &sel(), &mut |n, d, t| {
-            progress.push((n.to_string(), d, t))
-        })
+        let updates = check_updates_inner(
+            &app,
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            &mut |n, d, t| progress.push((n.to_string(), d, t)),
+        )
         .await
         .unwrap();
         assert!(updates.is_clean() && updates.failed.is_empty());
@@ -855,10 +877,16 @@ mod tests {
             .get_mut(ProviderKind::Curse, "2382")
             .unwrap()
             .installed_file_id = Some("old-file".into());
-        let outcome_off =
-            check_updates_inner(&app_off, &mut store, &providers2, &sel(), &mut |_, _, _| {})
-                .await
-                .unwrap();
+        let outcome_off = check_updates_inner(
+            &app_off,
+            &mut store,
+            &providers2,
+            &sel(),
+            None,
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
         assert!(
             outcome_off.offline && !outcome_off.is_clean(),
             "offline is never a clean check"
