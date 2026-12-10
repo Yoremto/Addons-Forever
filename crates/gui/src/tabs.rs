@@ -653,6 +653,18 @@ pub fn toolbar_reserve_h_at(panel_w: f32) -> f32 {
     toolbar_reserve_h(0) * toolbar_wrap_rows(panel_w) as f32
 }
 
+/// AF-PERF Phase 3: the top bar's enrichment progress label. Bounded width so
+/// the Stop button next to it stays inside the panel at the minimum window size
+/// (AF-UX3b spec 7 fill contract).
+pub fn enrich_progress_text(done: usize, total: usize) -> String {
+    format!("Enriching {} / {}", done.min(total), total)
+}
+
+/// AF-PERF Phase 3: reserved width of the enrichment cluster (progress label +
+/// Stop button) added to the top bar while a background job runs. The label is
+/// capped by `enrich_progress_text`, so this is a fixed, testable figure.
+pub const ENRICH_CLUSTER_W: f32 = 210.0;
+
 /// AF-UX3b spec 7: width of the top bar's filter field. It was a fixed
 /// 240px; at narrow window widths the row's right-aligned cluster (flavor
 /// combo, [offline]) pushed the filter out of the panel, so it disappeared
@@ -2294,7 +2306,10 @@ mod af_ux3b_resize_matrix_tests {
     //!     the panel;
     //!   - the top-bar filter field keeps a sane width at every size.
 
-    use super::{filter_field_w, fit_widths, toolbar_reserve_h_at, toolbar_wrap_rows, MIN_VIS};
+    use super::{
+        enrich_progress_text, filter_field_w, fit_widths, toolbar_reserve_h_at, toolbar_wrap_rows,
+        ENRICH_CLUSTER_W, MIN_VIS,
+    };
 
     const SP: f32 = 8.0;
     const PANEL_MARGIN: f32 = 8.0; // CentralPanel default margin per side
@@ -2415,7 +2430,6 @@ mod af_ux3b_resize_matrix_tests {
         assert_eq!(toolbar_wrap_rows(320.0), 3);
         assert_eq!(toolbar_wrap_rows(200.0), 3);
     }
-
     #[test]
     fn resize_matrix_top_bar_filter_stays_inside_the_panel() {
         for &w in WIDTHS.iter() {
@@ -2426,6 +2440,30 @@ mod af_ux3b_resize_matrix_tests {
             assert!((80.0..=240.0).contains(&fw), "filter width {fw} at w={w}");
             assert!(fw <= w, "filter wider than the window at w={w}");
         }
+    }
+
+    /// AF-PERF Phase 3: with the enrichment cluster (progress + Stop) present,
+    /// the top bar still respects the AF-UX3b spec 7 fill contract at every
+    /// size, including the minimum window - the Stop button stays inside.
+    #[test]
+    fn resize_matrix_enrichment_cluster_fits_the_top_bar() {
+        for &w in WIDTHS.iter().filter(|w| **w >= MIN_WINDOW_W) {
+            let avail_after_buttons = (w - 2.0 * PANEL_MARGIN - 430.0 - ENRICH_CLUSTER_W).max(0.0);
+            let fw = filter_field_w(avail_after_buttons);
+            assert!((80.0..=240.0).contains(&fw), "filter width {fw} at w={w}");
+            let total = 430.0 + ENRICH_CLUSTER_W + fw + 2.0 * PANEL_MARGIN;
+            assert!(
+                total <= w + 0.5,
+                "enrichment top bar overhangs at w={w}: {total}"
+            );
+        }
+        // the label is bounded, so the cluster reserve is a real constant
+        assert_eq!(enrich_progress_text(12, 300), "Enriching 12 / 300");
+        assert_eq!(
+            enrich_progress_text(400, 300),
+            "Enriching 300 / 300",
+            "done is capped to total"
+        );
     }
 
     #[test]

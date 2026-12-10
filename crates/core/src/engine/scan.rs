@@ -132,6 +132,26 @@ pub async fn enrich(
     scan_with_providers(ctx, &providers, folders, sel, on_progress).await
 }
 
+/// AF-PERF Phase 2: a cancellation flag that is never set, so the synchronous
+/// (CLI / test) scan path shares the cancellable provider walk unchanged.
+static CANCEL_NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// AF-PERF Phase 2: enrichment with the provider set and a cancellation flag
+/// supplied by the caller. The GUI's background job passes the real registry
+/// plus a Stop flag; tests pass stub providers. Cancellation is cooperative:
+/// the walk stops cleanly at the next provider boundary, returning the
+/// partial report (so a Stop settles the rows it already resolved).
+pub async fn enrich_with_providers(
+    ctx: &AppCtx,
+    providers: &[&dyn Provider],
+    folders: Vec<FolderInfo>,
+    sel: &FileSelect,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ScanReport> {
+    scan_with_providers_cancelled(ctx, providers, folders, sel, on_progress, cancel).await
+}
+
 /// Full scan: the local walk, then provider enrichment. Kept as the
 /// composition of the two stages so the CLI and every existing caller are
 /// unchanged; the GUI startup path drives the stages separately so it can
@@ -154,6 +174,18 @@ pub(crate) async fn scan_with_providers(
     sel: &FileSelect,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<ScanReport> {
+    scan_with_providers_cancelled(ctx, providers, folders, sel, on_progress, &CANCEL_NEVER).await
+}
+
+async fn scan_with_providers_cancelled(
+    ctx: &AppCtx,
+    providers: &[&dyn Provider],
+    folders: Vec<FolderInfo>,
+    sel: &FileSelect,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ScanReport> {
+    use std::sync::atomic::Ordering;
     let total = folders.len();
     let folder_sizes: std::collections::BTreeMap<String, u64> = folders
         .iter()
@@ -168,6 +200,10 @@ pub(crate) async fn scan_with_providers(
         }
         if ctx.cfg.network.offline {
             // offline mode: keep the local inventory, make zero requests
+            break;
+        }
+        // AF-PERF Phase 2: cooperative Stop - settle what is resolved so far.
+        if cancel.load(Ordering::SeqCst) {
             break;
         }
         let req = ScanRequest {

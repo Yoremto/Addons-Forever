@@ -85,6 +85,26 @@ pub enum Cmd {
         gen: u64,
         report: Box<scan::ScanReport>,
     },
+    /// AF-PERF Phase 2: result of a background provider enrichment. `gen`
+    /// gates it: a newer user command supersedes the result, which is dropped.
+    EnrichFinished {
+        gen: u64,
+        report: Box<scan::ScanReport>,
+        /// The local-walk folder list, kept so the check job can be chained and
+        /// a Stop can settle every row (one folder, one owner is re-applied).
+        folders: Vec<addons_forever_core::types::FolderInfo>,
+    },
+    /// AF-PERF Phase 2: result of a background update check. `gen` gates it;
+    /// `store` carries the checked state (cached metadata + pending updates) to
+    /// merge back when no user command superseded the job.
+    CheckFinished {
+        gen: u64,
+        outcome: Box<update::CheckOutcome>,
+        store: Box<StateStore>,
+    },
+    /// AF-PERF Phase 2: a Stop control - cancel in-flight enrichment/check,
+    /// leave the local list intact, and settle the rows to idle (not a failure).
+    Stop,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +121,30 @@ pub enum Ev {
     ScanDone {
         matched: usize,
         unmatched: usize,
+    },
+    /// AF-PERF Phase 3: provider enrichment progress (the network half of the
+    /// scan). Carries the provider label and resolved/total folders so the
+    /// header shows `Enriching addons... 12/300` and rows settle to
+    /// Running{resolving}. Distinct from `ScanProgress` (the local walk) so the
+    /// user-initiated Scan flow is unchanged.
+    EnrichProgress {
+        phase: String,
+        done: usize,
+        total: usize,
+    },
+    /// AF-PERF Phase 3: enrichment settled (or cancelled). `resolved` is the
+    /// number of folders a provider claimed, `unresolved` the unmanaged rows
+    /// that remain; the header reports the final counts.
+    EnrichDone {
+        resolved: usize,
+        unresolved: usize,
+    },
+    /// AF-PERF Phase 3: one addon's enrichment/check ended in a provider
+    /// failure. Persistent per-row `Failed` carrying the provider's error text
+    /// (visible in the row trace); never a self-dismissing indicator.
+    RowFailed {
+        key: String,
+        msg: String,
     },
     CheckProgress {
         name: String,
@@ -314,7 +358,34 @@ struct Worker {
     store: StateStore,
     /// Bumped on every scan start / flavor switch: running scans carry the
     /// generation they started with and are dropped when it goes stale.
+    /// AF-PERF Phase 2: every user command that supersedes background work
+    /// bumps it, so enrichment and check jobs are dropped on newer intent.
     gen: u64,
+    /// AF-PERF Phase 2: cooperative Stop. `Cmd::Stop` flips the current flag;
+    /// the running enrichment/check polls it at provider boundaries. Each new
+    /// job installs a fresh flag so a Stop cannot cancel a later job.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// AF-PERF Phase 2: the running background job counter (enrichment and
+    /// check), so the command loop knows when to launch a chained job.
+    jobs_running: usize,
+    /// AF-PERF Phase 2: folders the local walk listed, kept for the check job
+    /// (per-folder name hints) and to settle rows on a Stop.
+    pending_folders: Vec<addons_forever_core::types::FolderInfo>,
+    /// AF-PERF Phase 2: a startup check was scheduled; launch it once the
+    /// provider-enrichment job finishes (so the check sees resolved sources).
+    startup_check_armed: bool,
+    /// AF-PERF Phase 2: the next `CheckFinished` (a startup/periodic background
+    /// check) should auto-apply the updates it finds, honouring the global
+    /// switch. Consumed exactly once.
+    pending_check_auto_apply: bool,
+    /// AF-PERF Phase 2: the next `CheckFinished` was triggered by "Update all":
+    /// apply every update (not only the auto-update-allowed subset).
+    apply_all_pending: Option<()>,
+    /// AF-PERF Phase 2 (test seam): stub providers injected by the startup
+    /// harness so the acceptance test can drive a SLOW enrichment headlessly.
+    /// Empty in production, where the real `Registry` is used.
+    #[cfg(test)]
+    test_providers: Vec<Arc<dyn addons_forever_core::types::Provider>>,
     /// Scanned lists per flavor for this session: switching flavors shows the
     /// known state instantly, then the rescan refreshes it.
     flavor_cache: std::collections::HashMap<addons_forever_core::flavor::Flavor, Vec<AddonState>>,
@@ -476,10 +547,23 @@ impl Worker {
     }
 
     async fn do_scan(&mut self) {
+        // AF-PERF Phase 1: render the list from local data first, then enrich.
+        // AF-PERF Phase 2: enrichment is a background job, so the command loop
+        // keeps running (user commands are never queued behind the chain).
+        let Some(folders) = self.local_scan().await else {
+            return;
+        };
+        self.spawn_enrichment(folders);
+    }
+
+    /// AF-PERF Phase 1: the local walk - enumerate folders, commit them as
+    /// renderable rows, and persist. Synchronous (it is the fast, disk-only
+    /// half). Returns the folders for the enrichment job, or `None` when there
+    /// is no AddOns directory (a terminal `ScanDone` is emitted).
+    async fn local_scan(&mut self) -> Option<Vec<addons_forever_core::types::FolderInfo>> {
         // AF-24: a direct scan is its own generation: results that race a
-        // later config/flavor change are dropped, not committed
+        // later config/flavor change are dropped, not committed.
         self.gen += 1;
-        let my_gen = self.gen;
         let Some(dir) = self.addons_dir() else {
             let set = self
                 .cfg
@@ -499,23 +583,10 @@ impl Worker {
                 matched: 0,
                 unmatched: 0,
             });
-            return;
+            return None;
         };
-        let ev = self.ev.clone();
-        let sel = self.sel(self.cfg.updates.channel);
         self.log(format!("scanning {}", dir.display()));
-        let mut progress = |folder: &str, done: usize, total: usize| {
-            let _ = ev.send(Ev::ScanProgress {
-                folder: folder.to_string(),
-                done,
-                total,
-            });
-        };
-        // AF-PERF Phase 1: render the list from local data first, then enrich.
-        // The local walk is the only step the list needs; committing it and
-        // emitting state before the provider pass means rows appear at the
-        // local-walk time, not at chain end.
-        let walk = scan::scan_local_walk(&dir, sel.flavor);
+        let walk = scan::scan_local_walk(&dir, self.cfg.app.flavor);
         let folders = match tokio::time::timeout(std::time::Duration::from_secs(120), walk).await {
             Ok(Ok(f)) => f,
             Ok(Err(e)) => {
@@ -524,7 +595,7 @@ impl Worker {
                     key: String::new(),
                     msg: format!("Scan: {e}"),
                 });
-                return;
+                return None;
             }
             Err(_) => {
                 self.log("scan timed out");
@@ -532,131 +603,117 @@ impl Worker {
                     key: String::new(),
                     msg: "Scan timed out after 120s (folder unreadable)".into(),
                 });
-                return;
+                return None;
             }
         };
-        if my_gen != self.gen {
-            self.log("scan superseded by a newer one; result dropped");
-            return;
-        }
+        let local_count = folders.len();
         scan::apply_scan_report(
             &mut self.store,
             &scan::local_report(folders.clone()),
             &self.cfg,
         );
         self.save_state();
-        let local_rows = self.store.addons.len();
         self.log(format!(
-            "{local_rows} addons listed from disk; resolving sources"
+            "{local_count} addons listed from disk; resolving sources in the background"
         ));
-        // AF-PERF Phase 1: enrichment pending, exposed as the job/phase string
-        // the GUI has today (the real progress UI is Phase 3).
-        let _ = self.ev.send(Ev::ScanProgress {
-            folder: "resolving addon sources".into(),
-            done: 0,
-            total: 1,
-        });
-        let fut = scan::enrich(&self.ctx, folders, &sel, &mut progress);
-        match tokio::time::timeout(std::time::Duration::from_secs(120), fut).await {
-            Ok(Ok(report)) => {
-                if my_gen != self.gen {
-                    self.log("scan superseded by a newer one; result dropped");
-                    return;
-                }
-                let matched = report.matched.len();
-                let unmatched = report.unmatched.len();
-                scan::apply_scan_report(&mut self.store, &report, &self.cfg);
-                self.save_state();
-                self.log(format!(
-                    "scan done: {matched} matched, {unmatched} unmanaged"
-                ));
-                // common mistake: pointing the app at the game install root
-                // (which has an Interface folder) instead of Interface\AddOns
-                if matched == 0 && dir.join("Interface").is_dir() && (unmatched <= 2) {
-                    self.log(format!(
-                        "hint: {} contains an Interface folder, so it looks like a game install root; the addons live in {}/AddOns",
-                        dir.display(),
-                        dir.join("Interface").display()
-                    ));
-                }
-                let _ = self.ev.send(Ev::ScanDone { matched, unmatched });
-            }
-            Ok(Err(e)) => {
-                self.log(format!("scan failed: {e}"));
-                let _ = self.ev.send(Ev::Failed {
-                    key: String::new(),
-                    msg: format!("Scan: {e}"),
-                });
-            }
-            Err(_) => {
-                self.log("scan timed out");
-                let _ = self.ev.send(Ev::Failed {
-                    key: String::new(),
-                    msg: "Scan timed out after 120s (folder unreadable or provider unreachable)"
-                        .into(),
-                });
-            }
-        }
+        Some(folders)
     }
 
-    async fn do_check(&mut self) -> update::CheckOutcome {
-        self.do_check_scoped(None).await
-    }
-
-    /// AF-UX3a spec 4: `scope` = Some(keys) checks only the selected addons
-    /// (bulk toolbar); the offline gate and cache semantics are unchanged.
-    async fn do_check_scoped(&mut self, scope: Option<&Vec<String>>) -> update::CheckOutcome {
-        let reg = Registry::new(&self.ctx);
+    /// AF-PERF Phase 2: launch provider enrichment as a generation-guarded,
+    /// cancellable background job. Bumps `gen` (supersedes prior jobs), installs
+    /// a fresh Stop flag, and emits `EnrichProgress` per provider.
+    fn spawn_enrichment(&mut self, folders: Vec<addons_forever_core::types::FolderInfo>) {
+        self.gen += 1;
+        let gen = self.gen;
+        self.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let ctx = self.ctx.clone();
         let sel = self.sel(self.cfg.updates.channel);
         let ev = self.ev.clone();
-        let scope_set = scope.map(|s| {
-            s.iter()
-                .cloned()
-                .collect::<std::collections::BTreeSet<String>>()
+        let tx = self.cmd_tx.clone();
+        self.jobs_running += 1;
+        self.pending_folders = folders.clone();
+        #[cfg(test)]
+        let providers_in = (!self.test_providers.is_empty()).then(|| self.test_providers.clone());
+        #[cfg(not(test))]
+        let providers_in: Option<Vec<Arc<dyn addons_forever_core::types::Provider>>> = None;
+        tokio::spawn(run_enrich(
+            ctx,
+            folders,
+            sel,
+            ev,
+            tx,
+            gen,
+            cancel,
+            providers_in,
+        ));
+    }
+
+    /// AF-PERF Phase 2: launch an update check as a generation-guarded,
+    /// cancellable background job. `fresh = Some(seconds)` reuses cached
+    /// metadata inside the window (a background check); `None` refetches
+    /// (an explicit user Check / CheckKeys).
+    fn spawn_check(
+        &mut self,
+        scope: Option<std::collections::BTreeSet<String>>,
+        fresh: Option<i64>,
+    ) {
+        self.gen += 1;
+        let gen = self.gen;
+        self.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let ctx = self.ctx.clone();
+        let store = self.store.clone();
+        let sel = self.sel(self.cfg.updates.channel);
+        let ev = self.ev.clone();
+        let tx = self.cmd_tx.clone();
+        self.jobs_running += 1;
+        #[cfg(test)]
+        let providers_in = (!self.test_providers.is_empty()).then(|| self.test_providers.clone());
+        #[cfg(not(test))]
+        let providers_in: Option<Vec<Arc<dyn addons_forever_core::types::Provider>>> = None;
+        tokio::spawn(run_check(
+            ctx,
+            store,
+            sel,
+            scope,
+            fresh,
+            ev,
+            tx,
+            gen,
+            cancel,
+            providers_in,
+        ));
+    }
+
+    /// AF-PERF Phase 2: cancel the running enrichment/check. The command loop
+    /// stays responsive; the in-flight job sees the flag at its next provider
+    /// boundary and its (partial) result is dropped by the generation guard.
+    /// Rows settle to idle - a Stop is not a failure - and the local list is
+    /// left exactly as the user sees it.
+    fn stop_background_jobs(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.cancel.store(true, Ordering::SeqCst);
+        self.gen += 1; // any result the jobs send back is now stale
+        self.jobs_running = 0;
+        self.startup_check_armed = false;
+        self.pending_check_auto_apply = false;
+        self.apply_all_pending = None;
+        self.log("stopped: sources resolve where they stopped; list unchanged");
+        let resolved = self
+            .store
+            .addons
+            .values()
+            .filter(|a| {
+                !(a.provider == addons_forever_core::types::ProviderKind::Zip
+                    && a.external_id.starts_with("local:"))
+            })
+            .count();
+        let _ = self.ev.send(Ev::EnrichDone {
+            resolved,
+            unresolved: self.store.addons.len().saturating_sub(resolved),
         });
-        let outcome = match update::check_updates_scoped(
-            &self.ctx,
-            &mut self.store,
-            &reg,
-            &sel,
-            scope_set.as_ref(),
-            &mut |name, done, total| {
-                let _ = ev.send(Ev::CheckProgress {
-                    name: name.to_string(),
-                    done,
-                    total,
-                });
-            },
-        )
-        .await
-        {
-            Ok(o) => o,
-            Err(e) => {
-                self.log(format!("check failed: {e}"));
-                let _ = self.ev.send(Ev::Failed {
-                    key: String::new(),
-                    msg: format!("Check: {e}"),
-                });
-                return Default::default();
-            }
-        };
-        self.save_state();
-        if !outcome.updates.is_empty() {
-            self.log(format!("{} update(s) available", outcome.updates.len()));
-        }
-        // AF-18: partial failures must never read as a complete success
-        for (label, msg) in &outcome.failed {
-            self.log(format!("check: {label} failed: {msg} (cached data used)"));
-        }
-        if outcome.offline {
-            self.log("check: offline mode, evaluated from cache only");
-        }
-        let _ = self.ev.send(Ev::CheckDone {
-            updates: outcome.updates.clone(),
-            failed: outcome.failed.clone(),
-            offline: outcome.offline,
-        });
-        outcome
+        self.emit_state();
     }
 
     async fn do_apply(&mut self, infos: Vec<UpdateInfo>) {
@@ -1371,6 +1428,159 @@ impl Worker {
     }
 }
 
+/// AF-PERF Phase 2: the enrichment background job. Provider source resolution
+/// over the local-walk folders, generation-guarded and cancellable. Emits
+/// `EnrichProgress` per provider (the header `x/N`); the result returns through
+/// `Cmd::EnrichFinished` and is dropped by the command loop when superseded.
+#[allow(clippy::too_many_arguments)]
+async fn run_enrich(
+    ctx: AppCtx,
+    folders: Vec<addons_forever_core::types::FolderInfo>,
+    sel: FileSelect,
+    ev: mpsc::UnboundedSender<Ev>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    gen: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    providers_in: Option<Vec<Arc<dyn addons_forever_core::types::Provider>>>,
+) {
+    use addons_forever_core::types::Provider;
+    let total = folders.len();
+    let folders_for_payload = folders.clone();
+    let mut progress = {
+        let ev = ev.clone();
+        move |label: &str, done: usize, total: usize| {
+            let _ = ev.send(Ev::EnrichProgress {
+                phase: label.to_string(),
+                done,
+                total,
+            });
+        }
+    };
+    let fut = async {
+        if let Some(provs) = providers_in.as_ref() {
+            let refs: Vec<&dyn Provider> = provs.iter().map(|p| p.as_ref()).collect();
+            scan::enrich_with_providers(&ctx, &refs, folders, &sel, &mut progress, &cancel).await
+        } else {
+            let reg = Registry::new(&ctx);
+            let refs: Vec<&dyn Provider> =
+                Registry::scan_order().iter().map(|k| reg.get(*k)).collect();
+            scan::enrich_with_providers(&ctx, &refs, folders, &sel, &mut progress, &cancel).await
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(180), fut).await {
+        Ok(Ok(report)) => {
+            let _ = tx.send(Cmd::EnrichFinished {
+                gen,
+                report: Box::new(report),
+                folders: folders_for_payload,
+            });
+        }
+        Ok(Err(e)) => {
+            let _ = ev.send(Ev::Failed {
+                key: String::new(),
+                msg: format!("Scan: {e}"),
+            });
+        }
+        Err(_) => {
+            let _ = ev.send(Ev::EnrichProgress {
+                phase: "timed out".into(),
+                done: total,
+                total,
+            });
+        }
+    }
+}
+
+/// AF-PERF Phase 2: the update-check background job. Runs the (freshness-aware,
+/// cancellable) check against a cloned store and returns the checked state via
+/// `Cmd::CheckFinished`; the command loop merges it when no user command
+/// superseded the job.
+#[allow(clippy::too_many_arguments)]
+async fn run_check(
+    ctx: AppCtx,
+    mut store: StateStore,
+    sel: FileSelect,
+    scope: Option<std::collections::BTreeSet<String>>,
+    fresh: Option<i64>,
+    ev: mpsc::UnboundedSender<Ev>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    gen: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    providers_in: Option<Vec<Arc<dyn addons_forever_core::types::Provider>>>,
+) {
+    use addons_forever_core::types::{Provider, ProviderKind};
+    let mut progress = {
+        let ev = ev.clone();
+        move |name: &str, done: usize, total: usize| {
+            let _ = ev.send(Ev::CheckProgress {
+                name: name.to_string(),
+                done,
+                total,
+            });
+        }
+    };
+    let fut = async {
+        let reg;
+        let providers: std::collections::BTreeMap<ProviderKind, &dyn Provider> =
+            if let Some(provs) = providers_in.as_ref() {
+                provs.iter().map(|p| (p.kind(), p.as_ref())).collect()
+            } else {
+                reg = Registry::new(&ctx);
+                [
+                    ProviderKind::Curse,
+                    ProviderKind::GitHub,
+                    ProviderKind::Tukui,
+                    ProviderKind::WowInterface,
+                    ProviderKind::WowUpHub,
+                    ProviderKind::Zip,
+                ]
+                .into_iter()
+                .map(|k| (k, reg.get(k)))
+                .collect()
+            };
+        update::check_updates_inner_cancelled(
+            &ctx,
+            &mut store,
+            &providers,
+            &sel,
+            scope.as_ref(),
+            fresh,
+            &mut progress,
+            &cancel,
+        )
+        .await
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(300), fut).await {
+        Ok(Ok(outcome)) => {
+            // AF-PERF Phase 3: persistent per-row failures carrying the
+            // provider's error text (visible in the row trace).
+            for (key, msg) in &outcome.failed_keys {
+                let _ = ev.send(Ev::RowFailed {
+                    key: key.clone(),
+                    msg: msg.clone(),
+                });
+            }
+            let _ = tx.send(Cmd::CheckFinished {
+                gen,
+                outcome: Box::new(outcome),
+                store: Box::new(store),
+            });
+        }
+        Ok(Err(e)) => {
+            let _ = ev.send(Ev::Failed {
+                key: String::new(),
+                msg: format!("Check: {e}"),
+            });
+        }
+        Err(_) => {
+            let _ = ev.send(Ev::Failed {
+                key: String::new(),
+                msg: "Check timed out after 300s".into(),
+            });
+        }
+    }
+}
+
 /// AF-UX3a spec 3: the one-time log line recorded when a legacy ini carries
 /// per-addon auto-update flags and they collapse into the global setting.
 fn auto_update_migration_log_line(m: &AutoUpdateMigration) -> String {
@@ -1452,6 +1662,36 @@ async fn run(
     app_version: &'static str,
     migration: Option<AutoUpdateMigration>,
 ) {
+    #[cfg(test)]
+    run_inner(
+        cmd_tx,
+        cmd_rx,
+        ev,
+        cfg,
+        data_dir,
+        app_version,
+        migration,
+        Vec::new(),
+    )
+    .await;
+    #[cfg(not(test))]
+    run_inner(cmd_tx, cmd_rx, ev, cfg, data_dir, app_version, migration).await;
+}
+
+/// AF-PERF Phase 2 (test seam): `providers` injects stub providers into the
+/// Worker's background jobs so the startup harness can drive a SLOW enrichment
+/// headlessly. Production passes an empty vec and builds the real registry.
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    ev: &mpsc::UnboundedSender<Ev>,
+    cfg: Arc<AppConfig>,
+    data_dir: PathBuf,
+    app_version: &'static str,
+    migration: Option<AutoUpdateMigration>,
+    #[cfg(test)] providers: Vec<Arc<dyn addons_forever_core::types::Provider>>,
+) {
     // Fold legacy state.json/egui-ui.toml/logs into the ini, then delete them.
     let mut cfg = (*cfg).clone();
     if StateStore::migrate_into_cfg(&data_dir, &mut cfg) {
@@ -1472,6 +1712,14 @@ async fn run(
         data_dir: data_dir.clone(),
         store,
         gen: 0,
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        jobs_running: 0,
+        pending_folders: Vec::new(),
+        startup_check_armed: false,
+        pending_check_auto_apply: false,
+        apply_all_pending: None,
+        #[cfg(test)]
+        test_providers: providers,
         flavor_cache: std::collections::HashMap::new(),
         _watcher: None,
         watcher_tx,
@@ -1502,47 +1750,39 @@ async fn run(
     }
     w.emit_state();
 
-    // startup jobs
+    // AF-PERF Phase 2: the command loop starts immediately. The provider scan
+    // and update check are background jobs, launched here, that the loop
+    // interleaves with user commands. `drain_startup` and its special cases are
+    // gone - user commands always dispatch at once.
     let mut last_check: i64 = 0;
     let cfg0 = w.cfg.clone();
-    let mut startup_check_done = false;
-    let mut superseded = false;
+    let ttl = freshness_window_secs(&cfg0);
     if cfg0.app.addons_dir.is_some() || cfg0.app.auto_detect {
         if cfg0.ui.scan_on_start {
-            w.do_scan().await;
+            // Fast, local list render, then the slow provider pass in the
+            // background. The startup check is armed to launch when enrichment
+            // settles, so it sees resolved sources.
+            if let Some(folders) = w.local_scan().await {
+                w.startup_check_armed = cfg0.updates.check_on_startup;
+                w.spawn_enrichment(folders);
+            }
         } else {
             w.log("startup scan disabled ([ui] scan_on_start = false)");
-        }
-        // AF-IMP-1: the startup chain (scan -> check -> apply) is long, and
-        // the command loop is not draining while it runs. Between the steps,
-        // process what the UI queued: a Rescan/SetFlavor there is newer user
-        // intent and supersedes the rest of the chain (it rescans on its own).
-        superseded = drain_startup(&mut w, cmd_rx, &mut last_check).await;
-        if !superseded && cfg0.updates.check_on_startup {
-            let outcome = w.do_check().await;
-            if cfg0.updates.auto_update {
-                let targets = update::auto_update_targets(&w.store, &outcome.updates);
-                if !targets.is_empty() {
-                    w.log(format!("auto-update: {} addon(s)", targets.len()));
-                    w.do_apply(targets).await;
-                }
+            if cfg0.updates.check_on_startup {
+                w.spawn_check(None, ttl);
+                last_check = now_unix();
             }
-            // AF-11: a startup check counts as a completed check, so the
-            // periodic scheduler is armed without needing a manual Check
-            startup_check_done = true;
-            superseded = drain_startup(&mut w, cmd_rx, &mut last_check).await;
         }
     } else {
         w.log("AddOns folder not configured. Open Settings.");
     }
-    if !superseded {
-        w.do_check_app_update(false).await;
-    }
+    // App-update check: one request, fast-failing; it announces (and optionally
+    // installs on Windows) without blocking the loop for the addon enrichment.
+    w.do_check_app_update(false).await;
 
-    // AF-11: arm the periodic cycle from the startup check (a run check set
-    // `last_check` before, which is why auto-update only ever worked after a
-    // manual Check). A check dispatched during the startup drain already set it.
-    if startup_check_done && last_check == 0 {
+    // AF-11: arm the periodic cycle from the startup check so auto-update
+    // schedules without needing a manual Check.
+    if w.startup_check_armed && last_check == 0 {
         last_check = now_unix();
     }
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -1572,9 +1812,10 @@ async fn run(
                     && now_unix() - last_check >= (c.updates.interval_minutes as i64) * 60
                 {
                     w.log("scheduled update check");
-                    let outcome = w.do_check().await;
-                    let targets = update::auto_update_targets(&w.store, &outcome.updates);
-                    w.do_apply(targets).await;
+                    // AF-PERF Phase 2: the periodic check reuses the same
+                    // job machinery (spawned, generation-guarded, cancellable).
+                    w.pending_check_auto_apply = true;
+                    w.spawn_check(None, freshness_window_secs(&c));
                     last_check = now_unix();
                 }
             }
@@ -1582,48 +1823,31 @@ async fn run(
     }
 }
 
+/// AF-PERF Phase 2: the `[updates] check_ttl_minutes` window in seconds for a
+/// background check; 0 disables freshness reuse (an explicit refetch).
+fn freshness_window_secs(cfg: &AppConfig) -> Option<i64> {
+    let s = cfg.updates.check_ttl_minutes as i64 * 60;
+    (s > 0).then_some(s)
+}
+
 /// Outcome of one dispatched command.
 #[derive(Default)]
 struct Dispatch {
     stop: bool,
-    /// AF-IMP-1: a queued Rescan / SetFlavor handled between startup steps:
-    /// it carries its own rescan, so the startup chain must not continue.
-    supersede_startup: bool,
 }
 
-/// AF-IMP-1: process commands that queued up while the startup chain ran.
-/// Returns true when one of them superseded the chain.
-async fn drain_startup(
-    w: &mut Worker,
-    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
-    last_check: &mut i64,
-) -> bool {
-    let mut superseded = false;
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        let d = dispatch(w, cmd, last_check).await;
-        superseded |= d.supersede_startup;
-        if d.stop {
-            break;
-        }
-    }
-    if superseded {
-        w.log("startup steps after a user action were skipped");
-    }
-    superseded
-}
-
-/// One command, one effect. Shared by the command loop and the startup drain
-/// (AF-IMP-1) so queued intents are handled identically in both paths.
+/// One command, one effect, run on the command loop. AF-PERF Phase 2: the
+/// enrichment and check commands are spawned background jobs, so a user command
+/// always dispatches at once; the generation guard (not a startup drain) is what
+/// drops a superseded background result.
 async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
-    let mut d = Dispatch::default();
+    let d = Dispatch::default();
     match cmd {
         Cmd::Rescan => {
-            w.start_scan();
-            d.supersede_startup = true;
+            w.do_scan().await;
         }
         Cmd::SetFlavor(f) => {
             w.do_set_flavor(f).await;
-            d.supersede_startup = true;
         }
         Cmd::ScanFinished { gen, report } => {
             if gen != w.gen {
@@ -1639,18 +1863,107 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                 let _ = w.ev.send(Ev::ScanDone { matched, unmatched });
             }
         }
+        Cmd::EnrichFinished {
+            gen,
+            report,
+            folders,
+        } => {
+            w.jobs_running = w.jobs_running.saturating_sub(1);
+            if gen != w.gen {
+                w.log("enrichment superseded, result discarded");
+                // A user command took priority: settle the header/rows now (the
+                // superseded result is dropped, not applied).
+                let _ = w.ev.send(Ev::EnrichDone {
+                    resolved: 0,
+                    unresolved: 0,
+                });
+            } else {
+                w.pending_folders = folders.clone();
+                scan::apply_scan_report(&mut w.store, &report, &w.cfg);
+                w.save_state();
+                let resolved = report.matched.len();
+                let unresolved = report.unmatched.len();
+                w.log(format!(
+                    "sources resolved: {resolved} matched, {unresolved} unmanaged"
+                ));
+                let _ = w.ev.send(Ev::EnrichDone {
+                    resolved,
+                    unresolved,
+                });
+                // AF-PERF Phase 2: chain the startup check now that sources are
+                // resolved, so the check reflects the enriched store.
+                if w.startup_check_armed {
+                    w.startup_check_armed = false;
+                    let auto = w.cfg.updates.auto_update;
+                    w.spawn_check(None, freshness_window_secs(&w.cfg));
+                    *last_check = now_unix();
+                    w.pending_check_auto_apply = auto;
+                }
+                // keep the folders alive for a Stop that arrives later
+                let _ = folders;
+            }
+        }
+        Cmd::CheckFinished {
+            gen,
+            outcome,
+            store,
+        } => {
+            w.jobs_running = w.jobs_running.saturating_sub(1);
+            let apply_all = w.apply_all_pending.take().is_some();
+            let auto_apply = std::mem::take(&mut w.pending_check_auto_apply);
+            if gen != w.gen {
+                w.log("check superseded, result discarded");
+            } else {
+                // No user command bumped gen, so the store is unchanged since
+                // the job cloned it: the checked state (cached metadata,
+                // pending updates, last_check) merges back wholesale.
+                w.store = *store;
+                w.save_state();
+                if !outcome.updates.is_empty() {
+                    w.log(format!("{} update(s) available", outcome.updates.len()));
+                }
+                for (label, msg) in &outcome.failed {
+                    w.log(format!("check: {label} failed: {msg} (cached data used)"));
+                }
+                if outcome.offline {
+                    w.log("check: offline mode, evaluated from cache only");
+                }
+                let _ = w.ev.send(Ev::CheckDone {
+                    updates: outcome.updates.clone(),
+                    failed: outcome.failed.clone(),
+                    offline: outcome.offline,
+                });
+                // AF-PERF Phase 2: auto-update (startup/periodic) and "Update
+                // all" apply on arrival, so no check path blocks the loop.
+                let targets = if apply_all {
+                    outcome.updates.clone()
+                } else if auto_apply {
+                    update::auto_update_targets(&w.store, &outcome.updates)
+                } else {
+                    Vec::new()
+                };
+                if !targets.is_empty() {
+                    if auto_apply && !apply_all {
+                        w.log(format!("auto-update: {} addon(s)", targets.len()));
+                    }
+                    w.do_apply(targets).await;
+                }
+                *last_check = now_unix();
+            }
+        }
         Cmd::Check => {
-            w.do_check().await;
+            w.spawn_check(None, None); // explicit: refetch, ignore the window
             *last_check = now_unix();
         }
         Cmd::CheckKeys(keys) => {
-            w.do_check_scoped(Some(&keys)).await;
+            let scope = keys.into_iter().collect::<std::collections::BTreeSet<_>>();
+            w.spawn_check(Some(scope), None);
             *last_check = now_unix();
         }
         Cmd::ApplyAll => {
-            let outcome = w.do_check().await;
-            w.do_apply(outcome.updates).await;
-            *last_check = now_unix(); // AF-11: any completed check arms the scheduler
+            w.apply_all_pending = Some(());
+            w.spawn_check(None, None);
+            *last_check = now_unix();
         }
         Cmd::ApplyKey(key) => {
             let info = w.store.addons.get(&key).and_then(|st| {
@@ -1755,6 +2068,12 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
         }
         Cmd::CheckAppUpdate => w.do_check_app_update(true).await,
         Cmd::SelfUpdate => w.do_self_update(),
+        Cmd::Stop => {
+            // AF-PERF Phase 2: cancel the running enrichment/check, leave the
+            // local list intact, and settle every row to idle - a Stop is a
+            // user choice, not a failure.
+            w.stop_background_jobs();
+        }
     }
     d
 }
@@ -2207,7 +2526,7 @@ mod startup_profile {
     use addons_forever_core::fixture;
     use addons_forever_core::flavor::Flavor;
 
-    use super::{run, Cmd, Ev};
+    use super::{run_inner, Cmd, Ev};
 
     struct Harness {
         cmd_tx: mpsc::UnboundedSender<Cmd>,
@@ -2234,6 +2553,52 @@ mod startup_profile {
         file_bytes: usize,
         check_on_startup: bool,
         offline: bool,
+    ) -> Harness {
+        boot_with_providers(
+            addons,
+            files,
+            file_bytes,
+            check_on_startup,
+            offline,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// AF-PERF Phase 2: boot with STUB providers injected (slow, modelled
+    /// requests, zero sockets) so the enrichment job is genuinely in flight
+    /// while a user command arrives. The acceptance test's test seam.
+    async fn boot_stubs(
+        addons: usize,
+        files: usize,
+        file_bytes: usize,
+        latency: Duration,
+    ) -> (Harness, [Arc<std::sync::atomic::AtomicUsize>; 5]) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let addons_dir = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let specs = fixture::write_addons_dir_opts(&addons_dir, addons, 11, files, file_bytes);
+        let (stubs, counts) = addons_forever_core::engine::perf::stubs(&specs, latency);
+        let providers: Vec<Arc<dyn addons_forever_core::types::Provider>> = stubs
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn addons_forever_core::types::Provider>)
+            .collect();
+        let h = boot_with_providers(addons, files, file_bytes, false, false, providers).await;
+        // `_tmp` for boot_stubs is owned by the harness we built inside; the
+        // specs are materialised twice (once here, once inside), so return the
+        // harness (its own tmpdir) and the request counters.
+        (h, counts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn boot_with_providers(
+        addons: usize,
+        files: usize,
+        file_bytes: usize,
+        check_on_startup: bool,
+        offline: bool,
+        providers: Vec<Arc<dyn addons_forever_core::types::Provider>>,
     ) -> Harness {
         let tmp = tempfile::tempdir().expect("tempdir");
         let data_dir = tmp.path().join("data");
@@ -2266,7 +2631,7 @@ mod startup_profile {
                     .enable_all()
                     .build()
                     .expect("profile runtime");
-                rt.block_on(run(
+                rt.block_on(run_inner(
                     worker_tx,
                     &mut cmd_rx,
                     &ev_tx,
@@ -2274,6 +2639,7 @@ mod startup_profile {
                     addons_dir_parent,
                     "profile",
                     None,
+                    providers,
                 ));
             })
             .expect("spawn profile worker");
@@ -2333,6 +2699,14 @@ mod startup_profile {
                         Ev::ScanDone { .. } => {
                             out.t_scan_done = Some(at);
                         }
+                        // AF-PERF Phase 2: the provider pass is now a background
+                        // job; EnrichDone is the scan-settled signal (ScanDone
+                        // remains the flavor-switch / rescan path signal).
+                        Ev::EnrichDone { .. } => {
+                            if out.t_scan_done.is_none() {
+                                out.t_scan_done = Some(at);
+                            }
+                        }
                         Ev::CheckDone { .. } => {
                             out.t_check_done = Some(at);
                         }
@@ -2391,17 +2765,26 @@ mod startup_profile {
         );
     }
 
-    /// Phase 2 target: a user command sent during the startup chain is
-    /// processed immediately, not queued behind the chain.
+    /// AF-PERF Phase 2 acceptance: a user command sent the moment the list is
+    /// visible is answered PROMPTLY, while a SLOW background enrichment is still
+    /// in flight. The command loop runs before enrichment, so the command is not
+    /// queued behind the chain. (AF-PERF Phase 2 target, test seam: stub
+    /// providers injected via `boot_stubs`, zero sockets.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "AF-PERF Phase 2 target: user action > background enrichment"]
     async fn user_action_is_not_queued_behind_the_startup_chain() {
-        let mut h = boot(60, 20, 16_000, false).await;
+        // 60 addons, enrichment ~1-2 s (latency per modelled request), so the
+        // provider pass is genuinely running when the user acts.
+        let (mut h, _counts) = boot_stubs(40, 20, 16_000, Duration::from_millis(30)).await;
         let probe = Cmd::CheckKeys(vec!["zip:local:AdvancedLocks".into()]);
-        let t = timeline(&mut h, Some(probe), Duration::from_secs(120)).await;
+        let t = tokio::time::timeout(
+            Duration::from_secs(60),
+            timeline(&mut h, Some(probe), Duration::from_secs(55)),
+        )
+        .await
+        .expect("startup settles");
         let list = t.t_list.expect("rows arrive");
         let ack = t.t_user_cmd.expect("user command answered");
-        let done = t.t_scan_done.expect("scan settles");
+        let done = t.t_scan_done.expect("enrichment settles");
         assert!(
             ack < done,
             "the user action must not wait for the startup chain: ack {ack:?} vs chain end {done:?}"
@@ -2409,6 +2792,48 @@ mod startup_profile {
         assert!(
             ack.as_secs_f64() < list.as_secs_f64() + 5.0,
             "the user action is answered promptly after it is sent: ack {ack:?}, list {list:?}"
+        );
+    }
+
+    /// AF-PERF Phase 2 acceptance: cancellation. Stop mid-enrichment -> no
+    /// further provider requests, and the store settles (the local list is
+    /// intact, the header reports a settled state, not a failure).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_cancels_enrichment_and_leaves_the_list_intact() {
+        use std::sync::atomic::Ordering;
+        let (mut h, counts) = boot_stubs(40, 20, 16_000, Duration::from_millis(30)).await;
+        // let enrichment get going, then Stop.
+        let t0 = Instant::now();
+        let mut settled = false;
+        let mut saw_stop = false;
+        while t0.elapsed() < Duration::from_secs(30) {
+            tokio::select! {
+                ev = h.ev_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    match ev {
+                        Ev::EnrichProgress { .. } if !saw_stop => {
+                            h.cmd_tx.send(Cmd::Stop).unwrap();
+                            saw_stop = true;
+                        }
+                        Ev::EnrichDone { .. } if saw_stop => settled = true,
+                        _ => {}
+                    }
+                }
+            }
+            if settled {
+                break;
+            }
+        }
+        assert!(saw_stop, "enrichment produced visible progress to stop");
+        assert!(settled, "Stop settles the enrichment (EnrichDone)");
+        // after Stop, no further requests are made
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after: Vec<usize> = counts.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let later: Vec<usize> = counts.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+        assert_eq!(
+            after, later,
+            "no requests after Stop: {after:?} vs {later:?}"
         );
     }
 
