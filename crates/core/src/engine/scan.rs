@@ -294,9 +294,11 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
                     .and_then(|o| o.channel)
                     .or_else(|| old.map(|o| o.channel))
                     .unwrap_or(cfg.updates.channel),
-                auto_update: ov
-                    .and_then(|o| o.auto_update)
-                    .or_else(|| old.map(|o| o.auto_update))
+                // AF-UX3a: auto-update follows the single global switch; the
+                // legacy per-addon override is gone, existing rows keep the
+                // value the worker syncs.
+                auto_update: old
+                    .map(|o| o.auto_update)
                     .unwrap_or(cfg.updates.auto_update),
                 ignored: ov
                     .and_then(|o| o.ignored)
