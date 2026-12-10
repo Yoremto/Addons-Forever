@@ -211,9 +211,16 @@ pub fn tag_in_stream(tag: &str, stream: &str) -> bool {
     if tag.eq_ignore_ascii_case(stream) {
         return true;
     }
-    if tag.len() > stream.len() && tag[..stream.len()].eq_ignore_ascii_case(stream) {
+    if tag.len() > stream.len()
+        && tag.as_bytes()[..stream.len()].eq_ignore_ascii_case(stream.as_bytes())
+    {
         // segment-aligned prefix: `quests-audio/v2.5.0`, `quests-audio-acted/v1`
-        return matches!(tag.as_bytes().get(stream.len()), Some(b'/') | Some(b'-') | Some(b':') | Some(b'.'));
+        // (AF-IMP-1: byte-slice compare, never a `str` index: a non-ASCII byte
+        // at the stream-length boundary would panic a char-boundary slice)
+        return matches!(
+            tag.as_bytes().get(stream.len()),
+            Some(b'/') | Some(b'-') | Some(b':') | Some(b'.')
+        );
     }
     // loose fallback: the stream is one hyphen/slash/dot-delimited token
     tag.to_ascii_lowercase()
@@ -471,7 +478,10 @@ async fn gh_send(ctx: &AppCtx, url: &str, accept: &str) -> Result<reqwest::Respo
     // to asset download hosts
     let to_api = reqwest::Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.github.com")))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.eq_ignore_ascii_case("api.github.com"))
+        })
         .unwrap_or(false);
     let token = ctx.cfg.network.github_token.trim();
     if !token.is_empty() && to_api {
@@ -577,7 +587,9 @@ impl Provider for GitHubProvider {
                 }
             };
             let rels: Vec<GhRelease> = match &stream {
-                None => match gh_json(ctx, &format!("{API}/repos/{repo_id}/releases?per_page=10")).await {
+                None => match gh_json(ctx, &format!("{API}/repos/{repo_id}/releases?per_page=10"))
+                    .await
+                {
                     Ok(r) => r,
                     Err(e) => {
                         if is_rate_limit(&e) {
@@ -766,6 +778,23 @@ mod tests {
              ]}"#,
         )
         .unwrap()
+    }
+
+    /// AF-IMP-1: mid-UTF8 tag prefixes must not panic. `stream.len()` is a
+    /// byte count; slicing `tag` at it can land inside a multi-byte character.
+    #[test]
+    fn tag_in_stream_hostile_multibyte_prefixes() {
+        // 2-byte char at the boundary: `é` is [0xC3, 0xA9]
+        assert!(!tag_in_stream("é2.5.0", "e2"));
+        assert!(!tag_in_stream("é/x1", "e"));
+        assert!(!tag_in_stream("日本語v1", "en"));
+        assert!(!tag_in_stream("quests-audio/v2.5.0", "quests-audio-"));
+        // the ASCII behaviour is unchanged
+        assert!(tag_in_stream("quests-audio/v2.5.0", "quests-audio"));
+        assert!(tag_in_stream("QUESTS-AUDIO-1.2", "quests-audio"));
+        assert!(!tag_in_stream("quests-audioxyz", "quests-audio"));
+        assert!(!tag_in_stream("", "x"));
+        assert!(!tag_in_stream("x", ""));
     }
 
     #[test]
@@ -1111,14 +1140,20 @@ mod tests {
         assert_eq!(meta.external_id, "rusty-key/spoken-wow~quests-audio");
         let f = crate::types::pick_generic(&meta, &crate::types::FileSelect::from_cfg(&c.cfg))
             .expect("audio zip is untagged, installable");
-        assert_eq!(f.file_name, "SpokenQuestsAudioAll-2.5.0.zip", "files: {:?}", meta.files.iter().map(|x| &x.file_name).collect::<Vec<_>>());
+        assert_eq!(
+            f.file_name,
+            "SpokenQuestsAudioAll-2.5.0.zip",
+            "files: {:?}",
+            meta.files.iter().map(|x| &x.file_name).collect::<Vec<_>>()
+        );
         // core stream sees the core zip, not audio
         let metas = g
             .meta(&c, &["rusty-key/spoken-wow~spoken".to_string()])
             .await
             .expect("core meta");
         let meta = metas.into_iter().next().expect("one meta");
-        let f = crate::types::pick_generic(&meta, &crate::types::FileSelect::from_cfg(&c.cfg)).expect("core zip");
+        let f = crate::types::pick_generic(&meta, &crate::types::FileSelect::from_cfg(&c.cfg))
+            .expect("core zip");
         assert!(f.file_name.starts_with("Spoken-"), "got {}", f.file_name);
     }
 
@@ -1148,5 +1183,5 @@ mod tests {
         }
     }
 
-// ad-hoc debug: appended to github.rs tests by script
+    // ad-hoc debug: appended to github.rs tests by script
 }

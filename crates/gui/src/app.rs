@@ -126,7 +126,8 @@ pub struct AppGui {
     pub scanning: bool,
     pub checking: bool,
     pub window_size: Option<egui::Vec2>,
-    size_save: u32,
+    /// AF-IMP-1: window-size autosave throttle (was: every 120th frame).
+    last_size_save: Option<std::time::Instant>,
     /// Proportional column widths (base units) for the addon table.
     pub addons_cols: Vec<f32>,
     /// Proportional column widths (base units) for the discover table.
@@ -135,6 +136,11 @@ pub struct AppGui {
     window_title: String,
 
     pub tray: Option<crate::tray::TrayCtl>,
+    /// AF-IMP-1: worker liveness. `worker_dead` carries the banner text; the
+    /// flag is the worker thread's own exit signal, so a crashed worker shows
+    /// a banner instead of silently ignoring every button.
+    pub worker_alive: Arc<std::sync::atomic::AtomicBool>,
+    pub worker_dead: Option<String>,
 }
 
 #[derive(Clone)]
@@ -188,10 +194,12 @@ impl AppGui {
             scanning: false,
             checking: false,
             window_size: None,
-            size_save: 0,
+            last_size_save: None,
             addons_cols: Vec::new(),
             discover_cols: Vec::new(),
             tray: None,
+            worker_alive: worker.alive,
+            worker_dead: None,
         };
         app.push_log(format!("addons-forever {app_version} starting"));
         app.tray = match crate::tray::TrayCtl::setup(app_version) {
@@ -206,7 +214,10 @@ impl AppGui {
 
     pub fn send(&self, cmd: Cmd) {
         if self.tx.send(cmd).is_err() {
-            self.toast("worker not running".to_string());
+            // AF-IMP-1: a closed command channel means the worker is gone.
+            // The old path was a `toast()`, which is a tracing::warn nobody
+            // sees: the buttons went silent.
+            tracing::warn!("command channel closed (worker gone)");
         }
     }
 
@@ -236,6 +247,19 @@ impl AppGui {
         if n > 0 {
             ctx.request_repaint();
         }
+        // AF-IMP-1: liveness. A worker thread that died without emitting an
+        // event (startup runtime failure, spawn failure) is caught here: its
+        // flag flips to false when the thread unwinds out of the loop.
+        if self.worker_dead.is_none()
+            && !self.worker_alive.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.worker_dead = Some("the background worker is not running".to_string());
+            self.scanning = false;
+            self.checking = false;
+            self.job = None;
+            self.push_log("WORKER DIED: the background worker is not running");
+            ctx.request_repaint();
+        }
     }
 
     fn handle_event(&mut self, ev: Ev) {
@@ -245,11 +269,16 @@ impl AppGui {
                 addons.sort_by(|a, b| {
                     let pa = !self.updates.contains(&a.key);
                     let pb = !self.updates.contains(&b.key);
-                    pb.cmp(&pa).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    pb.cmp(&pa)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 });
                 self.addons = addons;
             }
-            Ev::ScanProgress { folder, done, total } => {
+            Ev::ScanProgress {
+                folder,
+                done,
+                total,
+            } => {
                 self.job = Some(Job {
                     label: "Scanning AddOns folder".into(),
                     phase: folder,
@@ -261,7 +290,9 @@ impl AppGui {
                 self.scanning = false;
                 self.checking = false;
                 self.job = None;
-                self.push_log(format!("Scan: {matched} matched, {unmatched} unmanaged folders"));
+                self.push_log(format!(
+                    "Scan: {matched} matched, {unmatched} unmanaged folders"
+                ));
             }
             Ev::CheckProgress { name, done, total } => {
                 self.job = Some(Job {
@@ -271,7 +302,11 @@ impl AppGui {
                     frac: Some(done as f32 / total.max(1) as f32),
                 });
             }
-            Ev::CheckDone { updates, failed, offline } => {
+            Ev::CheckDone {
+                updates,
+                failed,
+                offline,
+            } => {
                 self.scanning = false;
                 self.checking = false;
                 self.job = None;
@@ -283,7 +318,11 @@ impl AppGui {
                 if offline {
                     self.push_log("Check: offline mode, results are cache-only");
                 } else if !failed.is_empty() {
-                    let labels = failed.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ");
+                    let labels = failed
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     self.push_log(format!(
                         "Check: {} source(s) failed ({labels}); showing cached data",
                         failed.len()
@@ -294,8 +333,16 @@ impl AppGui {
                     self.push_log(format!("Updates available: {}", updates.len()));
                 }
             }
-            Ev::InstallProgress { key, name, phase, bytes, total } => {
-                let frac = total.map(|t| (bytes as f64 / t as f64) as f32).unwrap_or(0.0);
+            Ev::InstallProgress {
+                key,
+                name,
+                phase,
+                bytes,
+                total,
+            } => {
+                let frac = total
+                    .map(|t| (bytes as f64 / t as f64) as f32)
+                    .unwrap_or(0.0);
                 self.busy.insert(key, (phase.clone(), frac));
                 self.job = Some(Job {
                     label: "Installing".into(),
@@ -308,7 +355,10 @@ impl AppGui {
                 self.job = None;
                 self.busy.remove(&key);
                 self.updates.retain(|k| k != &key);
-                self.push_log(format!("{name}: installed {}", version.as_deref().unwrap_or("?")));
+                self.push_log(format!(
+                    "{name}: installed {}",
+                    version.as_deref().unwrap_or("?")
+                ));
             }
             Ev::Failed { key, msg } => {
                 self.scanning = false;
@@ -324,7 +374,13 @@ impl AppGui {
                 self.toast = Some((msg.clone(), std::time::Instant::now()));
                 self.push_log(format!("FAILED {key}: {msg}"));
             }
-            Ev::SearchDone { provider: _, query, page, items, total } => {
+            Ev::SearchDone {
+                provider: _,
+                query,
+                page,
+                items,
+                total,
+            } => {
                 self.discover.searching = false;
                 self.discover.query = query;
                 self.discover.page = page;
@@ -333,7 +389,11 @@ impl AppGui {
             }
             Ev::ChangelogDone { key, title, text } => {
                 let _ = key;
-                self.changelog = Some(ChangelogView { title, text: strip_html(&text), open: true });
+                self.changelog = Some(ChangelogView {
+                    title,
+                    text: strip_html(&text),
+                    open: true,
+                });
             }
             Ev::DepsFound { addon, deps } => {
                 self.dep_dialog = Some(DepDialog {
@@ -365,7 +425,32 @@ impl AppGui {
                 self.self_update_available = Some(version.clone());
                 self.push_log(format!("app update available: {version} (see Settings)"));
             }
+            Ev::WorkerDied { msg } => {
+                self.worker_dead = Some(msg.clone());
+                self.scanning = false;
+                self.checking = false;
+                self.job = None;
+                self.push_log(format!("WORKER DIED: {msg}"));
+            }
         }
+    }
+
+    /// AF-IMP-1: visible banner while the worker is gone (crash, startup
+    /// failure). Silent buttons read as "the app is just slow"; this is a
+    /// hard, persistent message.
+    pub fn worker_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(msg) = self.worker_dead.clone() else {
+            return;
+        };
+        egui::Panel::top("worker-dead").show(ui, |ui| {
+            ui.colored_label(
+                tabs::tone(ui, tabs::Tone::Bad),
+                egui::RichText::new(format!(
+                    "! {msg} - Scan / Check / Update will do nothing; restart the app."
+                ))
+                .strong(),
+            );
+        });
     }
 
     pub fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -378,7 +463,10 @@ impl AppGui {
             let scanning = self.scanning;
             let scan_lbl = if scanning { "Scanning\u{2026}" } else { "Scan" };
             if ui
-                .add_enabled(!scanning, egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, 30.0)))
+                .add_enabled(
+                    !scanning,
+                    egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, 30.0)),
+                )
                 .on_hover_text("Re-scan the AddOns folder")
                 .clicked()
             {
@@ -386,9 +474,16 @@ impl AppGui {
                 cmds.push(Cmd::Rescan);
             }
             let checking = self.checking;
-            let chk_lbl = if checking { "Checking\u{2026}" } else { "Check updates" };
+            let chk_lbl = if checking {
+                "Checking\u{2026}"
+            } else {
+                "Check updates"
+            };
             if ui
-                .add_enabled(!checking, egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, 30.0)))
+                .add_enabled(
+                    !checking,
+                    egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, 30.0)),
+                )
                 .on_hover_text("Check for addon updates")
                 .clicked()
             {
@@ -399,9 +494,16 @@ impl AppGui {
                 ui.spinner();
             }
             let n = self.updates.len();
-            let label = if n > 0 { format!("Update all ({n})") } else { "Update all".into() };
+            let label = if n > 0 {
+                format!("Update all ({n})")
+            } else {
+                "Update all".into()
+            };
             if ui
-                .add_enabled(n > 0, egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)))
+                .add_enabled(
+                    n > 0,
+                    egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)),
+                )
                 .on_hover_text("Install all available updates")
                 .clicked()
             {
@@ -500,7 +602,11 @@ impl AppGui {
     }
 
     pub fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let badge = if self.self_update_available.is_some() { "Settings (1)" } else { "Settings" };
+        let badge = if self.self_update_available.is_some() {
+            "Settings (1)"
+        } else {
+            "Settings"
+        };
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Addons, "My Addons");
             ui.selectable_value(&mut self.tab, Tab::Discover, "Discover");
@@ -534,23 +640,29 @@ impl AppGui {
                         dlg.addon
                     ));
                     ui.separator();
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        for e in entries.iter_mut() {
-                            let mut label = e.name.clone();
-                            label.push_str(if e.required { "  (required)" } else { "  (optional)" });
-                            match &e.source {
-                                None => label.push_str("  -  not found in providers"),
-                                // name the resolved project: provider ids are
-                                // recycled (a search hit is not a guarantee)
-                                Some((provider, id)) => {
-                                    label.push_str(&format!("  -  {} #{id}", provider.label()))
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for e in entries.iter_mut() {
+                                let mut label = e.name.clone();
+                                label.push_str(if e.required {
+                                    "  (required)"
+                                } else {
+                                    "  (optional)"
+                                });
+                                match &e.source {
+                                    None => label.push_str("  -  not found in providers"),
+                                    // name the resolved project: provider ids are
+                                    // recycled (a search hit is not a guarantee)
+                                    Some((provider, id)) => {
+                                        label.push_str(&format!("  -  {} #{id}", provider.label()))
+                                    }
                                 }
+                                ui.add_enabled_ui(e.source.is_some(), |ui| {
+                                    ui.checkbox(&mut e.checked, label);
+                                });
                             }
-                            ui.add_enabled_ui(e.source.is_some(), |ui| {
-                                ui.checkbox(&mut e.checked, label);
-                            });
-                        }
-                    });
+                        });
                     ui.separator();
                     ui.horizontal(|ui| {
                         let any = entries.iter().any(|e| e.checked && e.source.is_some());
@@ -598,16 +710,40 @@ impl AppGui {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("Folders: {}", if a.folders.is_empty() { "none".into() } else { a.folders.join(", ") }));
-                    ui.label(format!("Source: {} - {}", a.provider.label(), a.external_id));
+                    ui.label(format!(
+                        "Folders: {}",
+                        if a.folders.is_empty() {
+                            "none".into()
+                        } else {
+                            a.folders.join(", ")
+                        }
+                    ));
+                    ui.label(format!(
+                        "Source: {} - {}",
+                        a.provider.label(),
+                        a.external_id
+                    ));
                     ui.separator();
                     let mut ignored = a.ignored;
-                    if ui.checkbox(&mut ignored, "Ignore this addon (skip update checks)").changed() {
-                        cmds.push(Cmd::SetFlags { key: a.key.clone(), auto: None, ignored: Some(ignored), channel: None });
+                    if ui
+                        .checkbox(&mut ignored, "Ignore this addon (skip update checks)")
+                        .changed()
+                    {
+                        cmds.push(Cmd::SetFlags {
+                            key: a.key.clone(),
+                            auto: None,
+                            ignored: Some(ignored),
+                            channel: None,
+                        });
                     }
                     let mut auto = a.auto_update;
                     if ui.checkbox(&mut auto, "Automatic updates").changed() {
-                        cmds.push(Cmd::SetFlags { key: a.key.clone(), auto: Some(auto), ignored: None, channel: None });
+                        cmds.push(Cmd::SetFlags {
+                            key: a.key.clone(),
+                            auto: Some(auto),
+                            ignored: None,
+                            channel: None,
+                        });
                     }
                     ui.horizontal(|ui| {
                         ui.label("Channel");
@@ -615,8 +751,16 @@ impl AppGui {
                             .selected_text(a.channel.as_str())
                             .show_ui(ui, |ui| {
                                 for c in [Channel::Stable, Channel::Beta, Channel::Alpha] {
-                                    if ui.selectable_value(&mut { a.channel }, c, c.as_str()).changed() {
-                                        cmds.push(Cmd::SetFlags { key: a.key.clone(), auto: None, ignored: None, channel: Some(c) });
+                                    if ui
+                                        .selectable_value(&mut { a.channel }, c, c.as_str())
+                                        .changed()
+                                    {
+                                        cmds.push(Cmd::SetFlags {
+                                            key: a.key.clone(),
+                                            auto: None,
+                                            ignored: None,
+                                            channel: Some(c),
+                                        });
                                     }
                                 }
                             });
@@ -811,7 +955,7 @@ impl AppGui {
         self.applied_theme = Some(theme);
     }
 
-    /// Ctrl+= / Ctrl+- live zoom, persisted to the ini.
+    /// Ctrl+= / Ctrl+- live zoom, persisted through the worker.
     pub fn zoom_shortcuts(&mut self, ctx: &egui::Context) {
         let delta = ctx.input_mut(|i| {
             let cmd = egui::Modifiers::COMMAND;
@@ -829,9 +973,17 @@ impl AppGui {
         c.ui.scale = c.ui.scale.clamp(0.5, 2.5);
         self.cfg = Arc::new(c.clone());
         self.apply_scale(ctx);
-        self.toast = Some((format!("zoom {:.0}%", c.ui.scale * 100.0), std::time::Instant::now()));
-        let path = AppConfig::config_path(&self.data_dir);
-        let _ = c.save(&path);
+        self.toast = Some((
+            format!("zoom {:.0}%", c.ui.scale * 100.0),
+            std::time::Instant::now(),
+        ));
+        // AF-IMP-1: no direct ini write here. The UI's config snapshot can be
+        // stale on `[addon ...]` sections; the worker merges + persists.
+        self.send(Cmd::SaveUiConfig {
+            scale: Some(c.ui.scale),
+            window_w: None,
+            window_h: None,
+        });
     }
 
     fn show_window(&self, ctx: &egui::Context) {
@@ -840,18 +992,31 @@ impl AppGui {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
+    /// AF-IMP-1: the window-size autosave is timestamp-throttled (was: a frame
+    /// counter) and it goes through the worker like every other ini write.
     fn maybe_save_window_size(&mut self) {
-        self.size_save += 1;
-        if self.size_save % 120 != 0 {
-            return; // every ~minute
-        }
         let Some(w) = self.window_size else { return };
+        let wv = w.x.max(820.0);
+        let hv = w.y.max(540.0);
+        if (self.cfg.ui.window_w - wv).abs() < 1.0 && (self.cfg.ui.window_h - hv).abs() < 1.0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(at) = self.last_size_save {
+            if now.duration_since(at) < std::time::Duration::from_secs(60) {
+                return;
+            }
+        }
+        self.last_size_save = Some(now);
         let mut c = (*self.cfg).clone();
-        c.ui.window_w = w.x.max(820.0);
-        c.ui.window_h = w.y.max(540.0);
-        self.cfg = Arc::new(c.clone());
-        let path = AppConfig::config_path(&self.data_dir);
-        let _ = c.save(&path);
+        c.ui.window_w = wv;
+        c.ui.window_h = hv;
+        self.cfg = Arc::new(c);
+        self.send(Cmd::SaveUiConfig {
+            scale: None,
+            window_w: Some(wv),
+            window_h: Some(hv),
+        });
     }
 }
 
@@ -904,6 +1069,7 @@ impl eframe::App for AppGui {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.zoom_shortcuts(&ui.ctx().clone());
+        self.worker_banner(ui);
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
             ui.add_space(2.0);
@@ -918,8 +1084,10 @@ impl eframe::App for AppGui {
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(
-            if self.job.is_some() { 120 } else { 600 },
-        ));
+        ctx.request_repaint_after(std::time::Duration::from_millis(if self.job.is_some() {
+            120
+        } else {
+            600
+        }));
     }
 }

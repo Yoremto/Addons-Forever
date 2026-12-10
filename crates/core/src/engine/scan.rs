@@ -7,22 +7,19 @@ use std::time::Duration;
 
 use notify_debouncer_full::{
     new_debouncer,
-    notify::{
-        event::ModifyKind,
-        EventKind, RecommendedWatcher, RecursiveMode,
-    },
+    notify::{event::ModifyKind, EventKind, RecommendedWatcher, RecursiveMode},
     DebounceEventResult, Debouncer, RecommendedCache,
 };
 
-use crate::config::{AppConfig, AddonOverride};
+use crate::config::{AddonOverride, AppConfig};
 use crate::error::Result;
-use crate::flavor::Flavor;
 use crate::fingerprint;
+use crate::flavor::Flavor;
 use crate::providers::Registry;
 use crate::store::{AddonState, StateStore};
 use crate::toc::{self, ParsedToc};
 use crate::types::{
-    AppCtx, FileSelect, FolderInfo, ProviderKind, Provider, ScanMatch, ScanRequest,
+    AppCtx, FileSelect, FolderInfo, Provider, ProviderKind, ScanMatch, ScanRequest,
 };
 
 /// Result of one full AddOns scan: provider-matched addons, folders no
@@ -54,15 +51,37 @@ pub fn scan_folders(addons_dir: &Path, flavor: Flavor) -> Result<Vec<FolderInfo>
 
     let mut out = Vec::with_capacity(dirs.len());
     for (name, path) in dirs {
+        // AF-IMP-1: one hostile/unreadable folder must not abort the whole
+        // scan. A TOC that cannot be read yields the same empty `ParsedToc`
+        // as a folder with no TOC, and a fingerprint failure yields no
+        // fingerprint; both are logged.
         let parsed = match toc::find_toc(&path, &name, flavor) {
-            Some(toc_path) => {
-                let raw = std::fs::read(&toc_path)?;
-                toc::parse(&toc::decode_text(&raw))
-            }
+            Some(toc_path) => match std::fs::read(&toc_path) {
+                Ok(raw) => toc::parse(&toc::decode_text(&raw)),
+                Err(e) => {
+                    tracing::warn!(
+                        "TOC unreadable for folder {name} ({}): {e}",
+                        toc_path.display()
+                    );
+                    ParsedToc::default()
+                }
+            },
             None => ParsedToc::default(),
         };
-        let curse_fingerprint = fingerprint::folder_fingerprint(&path)?;
-        out.push(FolderInfo { size_bytes: crate::engine::install::dir_size(&path), name, path, toc: parsed, curse_fingerprint });
+        let curse_fingerprint = match fingerprint::folder_fingerprint(&path) {
+            Ok(fp) => fp,
+            Err(e) => {
+                tracing::warn!("fingerprint failed for folder {name}: {e}");
+                None
+            }
+        };
+        out.push(FolderInfo {
+            size_bytes: crate::engine::install::dir_size(&path),
+            name,
+            path,
+            toc: parsed,
+            curse_fingerprint,
+        });
     }
     Ok(out)
 }
@@ -100,8 +119,10 @@ pub(crate) async fn scan_with_providers(
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<ScanReport> {
     let total = folders.len();
-    let folder_sizes: std::collections::BTreeMap<String, u64> =
-        folders.iter().map(|f| (f.name.clone(), f.size_bytes)).collect();
+    let folder_sizes: std::collections::BTreeMap<String, u64> = folders
+        .iter()
+        .map(|f| (f.name.clone(), f.size_bytes))
+        .collect();
     let mut remaining = folders;
     let mut matched: Vec<ScanMatch> = Vec::new();
 
@@ -113,7 +134,10 @@ pub(crate) async fn scan_with_providers(
             // offline mode: keep the local inventory, make zero requests
             break;
         }
-        let req = ScanRequest { folders: &remaining, sel };
+        let req = ScanRequest {
+            folders: &remaining,
+            sel,
+        };
         let found = match provider.scan(ctx, &req).await {
             Ok(m) => m,
             Err(e) => {
@@ -145,7 +169,12 @@ pub(crate) async fn scan_with_providers(
         on_progress(provider.kind().label(), total - remaining.len(), total);
     }
 
-    Ok(ScanReport { matched, unmatched: remaining, scanned_at: now_unix(), folder_sizes })
+    Ok(ScanReport {
+        matched,
+        unmatched: remaining,
+        scanned_at: now_unix(),
+        folder_sizes,
+    })
 }
 
 /// Merge a scan report into the store.
@@ -172,10 +201,11 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
 
     for m in &report.matched {
         let base_key = AddonState::key(m.provider, &m.external_id);
-        let ov: Option<&AddonOverride> = cfg
-            .addons
-            .get(&base_key)
-            .or_else(|| m.folders.iter().find_map(|f| pins.get(&f.to_lowercase()).copied()));
+        let ov: Option<&AddonOverride> = cfg.addons.get(&base_key).or_else(|| {
+            m.folders
+                .iter()
+                .find_map(|f| pins.get(&f.to_lowercase()).copied())
+        });
         let provider = ov.and_then(|o| o.provider).unwrap_or(m.provider);
         let external_id = ov
             .and_then(|o| o.external_id.clone())
@@ -201,9 +231,21 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
                 provider,
                 external_id,
                 name,
-                site_url: m.meta.site_url.clone().or_else(|| old.and_then(|o| o.site_url.clone())),
-                repo_url: m.meta.repo_url.clone().or_else(|| old.and_then(|o| o.repo_url.clone())),
-                icon_url: m.meta.icon_url.clone().or_else(|| old.and_then(|o| o.icon_url.clone())),
+                site_url: m
+                    .meta
+                    .site_url
+                    .clone()
+                    .or_else(|| old.and_then(|o| o.site_url.clone())),
+                repo_url: m
+                    .meta
+                    .repo_url
+                    .clone()
+                    .or_else(|| old.and_then(|o| o.repo_url.clone())),
+                icon_url: m
+                    .meta
+                    .icon_url
+                    .clone()
+                    .or_else(|| old.and_then(|o| o.icon_url.clone())),
                 folders,
                 fingerprints: old.map(|o| o.fingerprints.clone()).unwrap_or_default(),
                 installed_version: m
@@ -231,7 +273,9 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
                 cached_remote: Some(m.meta.clone()),
                 cached_at: Some(report.scanned_at),
                 last_checked: old.and_then(|o| o.last_checked),
-                provider_data: old.map(|o| o.provider_data.clone()).unwrap_or(serde_json::Value::Null),
+                provider_data: old
+                    .map(|o| o.provider_data.clone())
+                    .unwrap_or(serde_json::Value::Null),
                 pending_update: old.and_then(|o| o.pending_update.clone()),
                 size_bytes,
             },
@@ -242,7 +286,12 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
         let external_id = format!("local:{}", f.name);
         let key = AddonState::key(ProviderKind::Zip, &external_id);
         let old = store.addons.get(&key);
-        let name = f.toc.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or(f.name.clone());
+        let name = f
+            .toc
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(f.name.clone());
         next.insert(
             key.clone(),
             AddonState {
@@ -285,7 +334,10 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
         if next.contains_key(&key) {
             continue; // refreshed from this report
         }
-        let alive = state.folders.iter().any(|f| disk.contains(&f.to_lowercase()));
+        let alive = state
+            .folders
+            .iter()
+            .any(|f| disk.contains(&f.to_lowercase()));
         if state.folders.is_empty() || alive {
             next.insert(key, state); // folders not covered by this scan: keep
         }
@@ -339,7 +391,9 @@ pub fn spawn_watcher(
     debouncer
         .watch(&addons_dir, RecursiveMode::NonRecursive)
         .map_err(|e| crate::error::Error::Other(format!("watch {}: {e}", addons_dir.display())))?;
-    Ok(WatcherHandle { _debouncer: debouncer })
+    Ok(WatcherHandle {
+        _debouncer: debouncer,
+    })
 }
 
 #[cfg(test)]
@@ -382,16 +436,15 @@ mod tests {
             requests: Arc::new(Mutex::new(vec![])),
             calls: calls.clone(),
         };
-        let report = scan_with_providers(
-            &offline_ctx(),
-            &[&mock],
-            folders,
-            &sel(),
-            &mut |_, _, _| {},
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "offline must not call providers");
+        let report =
+            scan_with_providers(&offline_ctx(), &[&mock], folders, &sel(), &mut |_, _, _| {})
+                .await
+                .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "offline must not call providers"
+        );
         assert!(report.matched.is_empty());
         assert_eq!(report.unmatched.len(), n, "folders stay as local inventory");
     }
@@ -416,7 +469,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(format!("{folder}.toc")),
-            format!("## Title: {title}\n## Version: {version}\n## Interface: 16001\n{folder}.lua\n"),
+            format!(
+                "## Title: {title}\n## Version: {version}\n## Interface: 16001\n{folder}.lua\n"
+            ),
         )
         .unwrap();
         std::fs::write(dir.join(format!("{folder}.lua")), format!("-- {folder}\n")).unwrap();
@@ -435,7 +490,10 @@ mod tests {
                 scan_addons(&c, missing, &sel(), &mut |_, _, _| {}),
             )
             .await;
-            assert!(res.as_ref().is_ok_and(|r| r.is_err()), "missing dir must error, not hang: {res:?}");
+            assert!(
+                res.as_ref().is_ok_and(|r| r.is_err()),
+                "missing dir must error, not hang: {res:?}"
+            );
         });
     }
 
@@ -473,6 +531,65 @@ mod tests {
         std::fs::create_dir_all(addons.join(".dotdir")).unwrap();
         std::fs::write(addons.join(".dotdir").join("x.toc"), b"## Title: Nope\n").unwrap();
         (tmp, addons)
+    }
+
+    /// AF-IMP-1: one unreadable TOC / fingerprint must degrade that folder to
+    /// "no TOC / no fingerprint", never abort the whole scan.
+    #[test]
+    fn scan_folders_survives_unreadable_toc_and_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&addons).unwrap();
+        write_addon(&addons, "Good", "Good Addon", "1.0.0");
+        // TOC is a *directory*: read fails
+        std::fs::create_dir_all(addons.join("Broken").join("Broken.toc")).unwrap();
+        // readable TOC, unreadable hashed file: fingerprint fails
+        std::fs::create_dir_all(addons.join("NoPerm")).unwrap();
+        std::fs::write(
+            addons.join("NoPerm").join("NoPerm.toc"),
+            "## Title: NoPerm\n## Version: 9.9\nNoPerm.lua\n",
+        )
+        .unwrap();
+        std::fs::write(addons.join("NoPerm").join("NoPerm.lua"), b"-- x\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                addons.join("NoPerm").join("NoPerm.lua"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+        }
+
+        let folders = scan_folders(&addons, Flavor::Forever).expect("scan must not abort");
+        let names: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Broken", "Good", "NoPerm"],
+            "all folders survive: {names:?}"
+        );
+
+        let broken = folders.iter().find(|f| f.name == "Broken").unwrap();
+        assert!(
+            broken.toc.title.is_none(),
+            "unreadable TOC -> empty ParsedToc"
+        );
+        assert_eq!(broken.curse_fingerprint, None);
+
+        let good = folders.iter().find(|f| f.name == "Good").unwrap();
+        assert_eq!(good.toc.title.as_deref(), Some("Good Addon"));
+
+        let noperm = folders.iter().find(|f| f.name == "NoPerm").unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            noperm.curse_fingerprint, None,
+            "fingerprint failure -> no fingerprint"
+        );
+        assert_eq!(
+            noperm.toc.title.as_deref(),
+            Some("NoPerm"),
+            "TOC itself parsed"
+        );
     }
 
     #[test]
@@ -520,17 +637,30 @@ mod tests {
         let mut store = StateStore::default();
         apply_scan_report(&mut store, &report, &cfg);
 
-        let st = store.get(ProviderKind::GitHub, "BigWigsMods/BigWigs").expect("pin survives redetection");
+        let st = store
+            .get(ProviderKind::GitHub, "BigWigsMods/BigWigs")
+            .expect("pin survives redetection");
         assert!(st.manual);
-        assert_eq!(st.installed_file_id.as_deref(), Some("rel-9"), "file id restored from ini");
+        assert_eq!(
+            st.installed_file_id.as_deref(),
+            Some("rel-9"),
+            "file id restored from ini"
+        );
         assert_eq!(st.provider, ProviderKind::GitHub, "pin wins over detection");
-        assert!(store.get(ProviderKind::Curse, "2382").is_none(), "exactly one owner row");
+        assert!(
+            store.get(ProviderKind::Curse, "2382").is_none(),
+            "exactly one owner row"
+        );
 
         let mut cfg2 = AppConfig::default();
         store.write_overrides(&mut cfg2);
         let ov = &cfg2.addons["github:BigWigsMods/BigWigs"];
         assert!(ov.pinned, "pin persists");
-        assert_eq!(ov.installed_file_id.as_deref(), Some("rel-9"), "file id persists");
+        assert_eq!(
+            ov.installed_file_id.as_deref(),
+            Some("rel-9"),
+            "file id persists"
+        );
     }
 
     #[test]
@@ -544,7 +674,10 @@ mod tests {
         assert_eq!(alpha.toc.title.as_deref(), Some("Alpha Addon"));
         assert_eq!(alpha.toc.version.as_deref(), Some("1.0.0"));
         assert_eq!(alpha.toc.interface, vec![16001]);
-        assert!(alpha.curse_fingerprint.is_some(), "toc closure must fingerprint");
+        assert!(
+            alpha.curse_fingerprint.is_some(),
+            "toc closure must fingerprint"
+        );
 
         let junk = infos.iter().find(|f| f.name == "Junk").unwrap();
         assert_eq!(junk.toc, ParsedToc::default());
@@ -571,8 +704,12 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let seen: Vec<String> = req.folders.iter().map(|f| f.name.clone()).collect();
             self.requests.lock().unwrap().push(seen.clone());
-            let mine: Vec<String> =
-                self.claims.iter().filter(|c| seen.iter().any(|s| s.eq_ignore_ascii_case(c))).cloned().collect();
+            let mine: Vec<String> = self
+                .claims
+                .iter()
+                .filter(|c| seen.iter().any(|s| s.eq_ignore_ascii_case(c)))
+                .cloned()
+                .collect();
             if mine.is_empty() {
                 return Ok(vec![]);
             }
@@ -628,27 +765,44 @@ mod tests {
         };
         let ctx = ctx();
         let mut events = Vec::new();
-        let report = scan_with_providers(
-            &ctx,
-            &[&curse, &gh],
-            folders,
-            &sel(),
-            &mut |f, d, t| events.push((f.to_string(), d, t)),
-        )
+        let report = scan_with_providers(&ctx, &[&curse, &gh], folders, &sel(), &mut |f, d, t| {
+            events.push((f.to_string(), d, t))
+        })
         .await
         .unwrap();
 
         assert_eq!(report.matched.len(), 2);
-        let m = report.matched.iter().find(|m| m.provider == ProviderKind::Curse).unwrap();
+        let m = report
+            .matched
+            .iter()
+            .find(|m| m.provider == ProviderKind::Curse)
+            .unwrap();
         assert_eq!(m.folders, vec!["Alpha".to_string()], "ghost claims dropped");
-        let g = report.matched.iter().find(|m| m.provider == ProviderKind::GitHub).unwrap();
-        assert_eq!(g.folders, vec!["Bundle", "Bundle_Libs"], "claimed folder not re-offered");
+        let g = report
+            .matched
+            .iter()
+            .find(|m| m.provider == ProviderKind::GitHub)
+            .unwrap();
+        assert_eq!(
+            g.folders,
+            vec!["Bundle", "Bundle_Libs"],
+            "claimed folder not re-offered"
+        );
         assert_eq!(report.unmatched.len(), 1);
         assert_eq!(report.unmatched[0].name, "Junk");
         // progress: after curse 1/4 resolved, after github 3/4
-        assert_eq!(events, vec![("CurseForge".to_string(), 1, 4), ("GitHub".to_string(), 3, 4)]);
+        assert_eq!(
+            events,
+            vec![
+                ("CurseForge".to_string(), 1, 4),
+                ("GitHub".to_string(), 3, 4)
+            ]
+        );
         // github request excluded curse's Alpha
-        assert_eq!(reqs.lock().unwrap()[1], vec!["Bundle", "Bundle_Libs", "Junk"]);
+        assert_eq!(
+            reqs.lock().unwrap()[1],
+            vec!["Bundle", "Bundle_Libs", "Junk"]
+        );
     }
 
     #[tokio::test]
@@ -679,17 +833,15 @@ mod tests {
             }
         }
         let ctx = ctx();
-        let report = scan_with_providers(
-            &ctx,
-            &[&Failing],
-            folders,
-            &sel(),
-            &mut |_, _, _| {},
-        )
-        .await
-        .unwrap();
+        let report = scan_with_providers(&ctx, &[&Failing], folders, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
         assert!(report.matched.is_empty());
-        assert_eq!(report.unmatched.len(), 4, "all folders fall through to unmatched");
+        assert_eq!(
+            report.unmatched.len(),
+            4,
+            "all folders fall through to unmatched"
+        );
     }
 
     #[test]
@@ -766,18 +918,37 @@ mod tests {
         // pin folders + auto_update for the curse addon
         cfg.addons.insert(
             "curse:2382".into(),
-            AddonOverride { folders: vec!["Alpha".into()], auto_update: Some(false), ..Default::default() },
+            AddonOverride {
+                folders: vec!["Alpha".into()],
+                auto_update: Some(false),
+                ..Default::default()
+            },
         );
 
         apply_scan_report(&mut store, &report, &cfg);
 
         let alpha = store.get(ProviderKind::Curse, "2382").unwrap();
-        assert!(!alpha.auto_update, "existing/user-override auto_update preserved");
+        assert!(
+            !alpha.auto_update,
+            "existing/user-override auto_update preserved"
+        );
         assert!(alpha.ignored, "user setting preserved");
-        assert_eq!(alpha.channel, crate::types::Channel::Beta, "user channel preserved");
+        assert_eq!(
+            alpha.channel,
+            crate::types::Channel::Beta,
+            "user channel preserved"
+        );
         assert!(alpha.manual);
-        assert_eq!(alpha.installed_file_id.as_deref(), Some("file-9"), "install proof kept");
-        assert_eq!(alpha.installed_version.as_deref(), Some("1.0.0"), "TOC version wins");
+        assert_eq!(
+            alpha.installed_file_id.as_deref(),
+            Some("file-9"),
+            "install proof kept"
+        );
+        assert_eq!(
+            alpha.installed_version.as_deref(),
+            Some("1.0.0"),
+            "TOC version wins"
+        );
         assert_eq!(alpha.fingerprints, vec![7]);
         assert_eq!(alpha.last_checked, Some(123));
         assert!(alpha.cached_remote.is_some(), "scan meta cached");
@@ -788,10 +959,14 @@ mod tests {
         assert!(!junk.auto_update, "local pseudo-addons never auto-update");
         assert_eq!(junk.name, "Junk", "no TOC → folder name");
 
-        assert!(store.get(ProviderKind::GitHub, "o/gone").is_none(), "gone folder dropped");
-        assert!(store
-            .addons
-            .contains_key(&AddonState::key(ProviderKind::Zip, "https://example.com/x.zip")));
+        assert!(
+            store.get(ProviderKind::GitHub, "o/gone").is_none(),
+            "gone folder dropped"
+        );
+        assert!(store.addons.contains_key(&AddonState::key(
+            ProviderKind::Zip,
+            "https://example.com/x.zip"
+        )));
         assert_eq!(store.last_scan, Some(1_700_000_000));
         assert!(alpha.folders == vec!["Alpha".to_string()]);
     }
@@ -859,7 +1034,10 @@ mod tests {
                     panic!("watcher dropped without firing")
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    assert!(std::time::Instant::now() < deadline, "watcher callback never fired");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "watcher callback never fired"
+                    );
                 }
             }
         }
@@ -873,7 +1051,12 @@ fn next_size(sizes: &std::collections::BTreeMap<String, u64>, folders: &[String]
         .map(|f| {
             sizes
                 .get(f)
-                .or_else(|| sizes.iter().find(|(k, _)| k.eq_ignore_ascii_case(f)).map(|(_, v)| v))
+                .or_else(|| {
+                    sizes
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(f))
+                        .map(|(_, v)| v)
+                })
                 .copied()
                 .unwrap_or(0)
         })

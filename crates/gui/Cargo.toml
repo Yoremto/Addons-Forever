@@ -31,9 +31,11 @@ self_update = { version = "1", default-features = false, features = [
     "rustls",
     "archive-zip",
     "github",
+    "checksums",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 tracing = "0.1"
 tracing-appender = "0.2"
@@ -51,3 +53,6 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundatio
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -22,13 +22,21 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 /// Write `bytes` to `path` atomically (tmp file + rename).
+/// AF-IMP-1: the tmp name is unique per write (pid + counter). A shared
+/// `addons-forever.tmp` let two writers (worker autosave + any second process)
+/// interleave into each other's rename, corrupting what the rename picked up.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), n));
+    let r = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r?;
     Ok(())
 }
 
@@ -48,7 +56,15 @@ pub fn version_key(v: &str) -> Vec<u64> {
 /// `1.2.3_wotlk`) carry no ordering information; strip them before comparing.
 pub fn strip_flavor_suffix(v: &str) -> String {
     const TOKENS: [&str; 9] = [
-        "forever", "camelot", "mainline", "retail", "classic", "classic_beta", "tbc", "wotlk", "vanilla",
+        "forever",
+        "camelot",
+        "mainline",
+        "retail",
+        "classic",
+        "classic_beta",
+        "tbc",
+        "wotlk",
+        "vanilla",
     ];
     let mut out = v.trim().to_lowercase();
     for tok in TOKENS {
@@ -62,8 +78,10 @@ pub fn strip_flavor_suffix(v: &str) -> String {
     if let Some((head, tail)) = out.rsplit_once('(') {
         let inner = tail.strip_suffix(')');
         if let Some(inner) = inner {
-            let words: Vec<&str> =
-                inner.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+            let words: Vec<&str> = inner
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|w| !w.is_empty())
+                .collect();
             let is_flavor = |w: &str| w == "wow" || TOKENS.contains(&w);
             if !words.is_empty() && words.iter().all(|w| is_flavor(w)) {
                 out = head.trim_end().to_string();
@@ -146,7 +164,11 @@ pub fn lookup_ci(base: &Path, rel: &str) -> Option<PathBuf> {
             }
         } else {
             // single file?
-            if cur.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(seg)) {
+            if cur
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(seg))
+            {
                 found = Some(cur.clone());
             }
         }
@@ -171,14 +193,23 @@ mod tests {
         assert!(version_is_newer("1.0.1", "1.0.0d"));
         assert!(version_is_newer("1.0.0c", "1.0.0"));
         assert!(!version_is_newer("1.0.0c", "1.0.0d"));
-        assert_eq!(version_cmp("1.60.28-forever", "1.60.28"), std::cmp::Ordering::Equal);
-        assert_eq!(version_cmp("2.0.0b-WOTLK", "2.0.0b"), std::cmp::Ordering::Equal);
+        assert_eq!(
+            version_cmp("1.60.28-forever", "1.60.28"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            version_cmp("2.0.0b-WOTLK", "2.0.0b"),
+            std::cmp::Ordering::Equal
+        );
         // product-name prefixes and parenthesized client labels are the real
         // published version strings on GitHub/CurseForge (OpenMap report:
         // installed "v0.8.10" vs available "OpenMap v0.8.13 (WoW Forever)"
         // was judged OLDER by positional segment shift)
         assert!(version_is_newer("OpenMap v0.8.13 (WoW Forever)", "v0.8.10"));
-        assert!(version_is_newer("OpenMap v0.8.13 (WoW Forever)", "OpenMap v0.8.10 (WoW Forever)"));
+        assert!(version_is_newer(
+            "OpenMap v0.8.13 (WoW Forever)",
+            "OpenMap v0.8.10 (WoW Forever)"
+        ));
         assert_eq!(
             version_cmp("OpenMap v0.8.13 (WoW Forever)", "0.8.13"),
             std::cmp::Ordering::Equal
@@ -190,11 +221,75 @@ mod tests {
         );
         // text qualifiers carry no ordering (file-name tails must not
         // fabricate updates on identical versions; 0.3.9 regression)
-        assert_eq!(version_cmp("16001-45", "Attune-Forever-v16001-45.zip"), std::cmp::Ordering::Equal);
-        assert_eq!(version_cmp("1.0.12", "Posty_Foreverv1.0.12.zip"), std::cmp::Ordering::Equal);
-        assert_eq!(version_cmp("0.1.178", "MFO 0.1.178 - WoW Forever"), std::cmp::Ordering::Equal);
-        assert_eq!(version_cmp("4.0.22", "AutoCarrotForever-4.0.22.zip"), std::cmp::Ordering::Equal);
-        assert_eq!(version_cmp("1.0.0-beta", "1.0.0"), std::cmp::Ordering::Equal);
+        assert_eq!(
+            version_cmp("16001-45", "Attune-Forever-v16001-45.zip"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            version_cmp("1.0.12", "Posty_Foreverv1.0.12.zip"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            version_cmp("0.1.178", "MFO 0.1.178 - WoW Forever"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            version_cmp("4.0.22", "AutoCarrotForever-4.0.22.zip"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            version_cmp("1.0.0-beta", "1.0.0"),
+            std::cmp::Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn write_atomic_concurrent_writers_never_share_a_tmp() {
+        // AF-IMP-1 regression: many writers on one path. With a shared tmp
+        // name a rename can pick up a half-written sibling; here every save is
+        // a complete document and no tmp file is left behind.
+        let dir = std::env::temp_dir().join("fa-write-atomic-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("addons-forever.ini");
+        let mut handles = Vec::new();
+        for i in 0..12u8 {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let body = format!("[ui]\nmarker = {i}\n{}\n", "x".repeat(20_000));
+                    write_atomic(&p, body.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            final_text.contains("marker = "),
+            "complete document: {final_text}"
+        );
+        let marker: String = final_text
+            .lines()
+            .find_map(|l| l.strip_prefix("marker = "))
+            .unwrap()
+            .to_string();
+        assert!(
+            (0..12).contains(&marker.parse::<u8>().expect("marker is a writer id")),
+            "one writer's doc: {final_text}"
+        );
+        assert!(
+            final_text.contains(&"x".repeat(20_000)),
+            "payload intact (no half-written rename)"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp files leaked: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
