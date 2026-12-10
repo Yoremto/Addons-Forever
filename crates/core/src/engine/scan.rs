@@ -544,7 +544,16 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
                     || old.map(|o| o.manual).unwrap_or(false),
                 cached_remote: Some(m.meta.clone()),
                 cached_at: Some(report.scanned_at),
-                last_checked: old.and_then(|o| o.last_checked),
+                // AF-PERF-c: a provider claim's meta came off the network NOW, so
+                // the row is "just checked" - the freshness window lets the startup
+                // / periodic background check reuse it (zero refetch; an explicit
+                // user check ignores the window and refetches). Rows bound from a
+                // `[hint]` (no files) keep their old stamp: the check resolves them.
+                last_checked: if !m.meta.files.is_empty() {
+                    Some(report.scanned_at)
+                } else {
+                    old.and_then(|o| o.last_checked)
+                },
                 provider_data: old
                     .map(|o| o.provider_data.clone())
                     .unwrap_or(serde_json::Value::Null),
@@ -1283,6 +1292,131 @@ mod tests {
         ) -> Result<SearchPage> {
             Ok(SearchPage::default())
         }
+    }
+
+    /// AF-PERF-c: the scan metas are network-fresh, so `apply_scan_report`
+    /// stamps the rows as checked: the background startup check inside the
+    /// freshness window refetches NOTHING (zero provider requests on startup),
+    /// while an explicit check (no window) refetches.
+    #[tokio::test]
+    async fn scan_metas_make_the_startup_check_free() {
+        use crate::store::StateStore;
+        use crate::types::RemoteFile;
+
+        struct ScanMetaProvider {
+            metas: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl Provider for ScanMetaProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Curse
+            }
+            async fn meta(&self, _c: &AppCtx, _ids: &[String]) -> Result<Vec<RemoteMeta>> {
+                self.metas.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+            async fn scan(&self, _c: &AppCtx, _r: &ScanRequest<'_>) -> Result<Vec<ScanMatch>> {
+                Ok(vec![ScanMatch {
+                    provider: ProviderKind::Curse,
+                    external_id: "42".into(),
+                    folders: vec!["Alpha".into()],
+                    meta: RemoteMeta {
+                        provider: ProviderKind::Curse,
+                        external_id: "42".into(),
+                        name: "Alpha".into(),
+                        author: None,
+                        site_url: None,
+                        repo_url: None,
+                        description: None,
+                        icon_url: None,
+                        downloads: None,
+                        updated_at: None,
+                        // a real network meta: files included, URLs lazy
+                        files: vec![RemoteFile {
+                            file_id: "9".into(),
+                            version: "9.9".into(),
+                            channel: crate::types::Channel::Stable,
+                            file_name: "a.zip".into(),
+                            url: String::new(),
+                            headers: Default::default(),
+                            flavors: vec![Flavor::Forever],
+                            flavor_meta: true,
+                            date: Some(2_000_000_000),
+                            size: None,
+                            md5: None,
+                            sha1: None,
+                            changelog_url: None,
+                        }],
+                    },
+                    installed_version: Some("1.0.0".into()),
+                }])
+            }
+            async fn search(
+                &self,
+                _c: &AppCtx,
+                _q: &str,
+                _p: u32,
+                _n: u32,
+                _s: &FileSelect,
+            ) -> Result<SearchPage> {
+                Ok(SearchPage::default())
+            }
+        }
+
+        let (_tmp, addons) = fixture();
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        let metas = Arc::new(AtomicUsize::new(0));
+        let prov = ScanMetaProvider {
+            metas: metas.clone(),
+        };
+        let report = scan_with_providers(&ctx(), &[&prov], folders, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
+        assert_eq!(report.matched.len(), 1, "the scan claims Alpha");
+
+        let mut store = StateStore::default();
+        apply_scan_report(&mut store, &report, &AppConfig::default());
+        let st = store.get(ProviderKind::Curse, "42").unwrap();
+        assert!(st.last_checked.is_some(), "the scan stamp marks it checked");
+
+        // background startup check (freshness window): the scan meta is fresh
+        let mut providers: std::collections::BTreeMap<ProviderKind, &dyn Provider> =
+            std::collections::BTreeMap::new();
+        providers.insert(ProviderKind::Curse, &prov);
+        crate::engine::update::check_updates_inner(
+            &ctx(),
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            Some(720 * 60),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            metas.load(Ordering::SeqCst),
+            0,
+            "the startup check must reuse the scan metas (zero meta calls)"
+        );
+
+        // explicit user check (no window): refetch, one meta call
+        crate::engine::update::check_updates_inner(
+            &ctx(),
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            None,
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            metas.load(Ordering::SeqCst),
+            1,
+            "an explicit check refetches"
+        );
     }
 
     #[tokio::test]
