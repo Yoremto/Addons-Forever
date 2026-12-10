@@ -50,8 +50,6 @@ pub enum Cmd {
         ignored: Option<bool>,
         channel: Option<Channel>,
     },
-    /// Turn auto-update on/off for every tracked addon at once.
-    SetAutoAll(bool),
     /// Write a portable JSON manifest of the tracked addons.
     ExportAddons(std::path::PathBuf),
     /// Install every addon listed in a portable JSON manifest.
@@ -1560,16 +1558,6 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
         Cmd::Changelog { key } => w.do_changelog(key).await,
         Cmd::ExportAddons(p) => w.do_export(p),
         Cmd::ImportAddons(p) => w.do_import(p).await,
-        Cmd::SetAutoAll(on) => {
-            for a in w.store.addons.values_mut() {
-                a.auto_update = on;
-            }
-            w.save_state();
-            w.log(format!(
-                "auto-update {} for all addons",
-                if on { "enabled" } else { "disabled" }
-            ));
-        }
         Cmd::SetFlags {
             key,
             auto,

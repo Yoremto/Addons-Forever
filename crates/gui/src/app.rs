@@ -149,6 +149,12 @@ pub struct AppGui {
 
     pub addons: Vec<AddonState>,
     pub updates: Vec<String>, // keys with pending updates
+    /// AF-UX3a spec 2: multi-select set of addon keys (the row checkboxes).
+    /// Rule (spec 4): the selection is pruned to the VISIBLE rows every time
+    /// the Add-ons tab renders, i.e. selected rows that leave the visible set
+    /// (filter change, rescan removal) drop out of the selection; everything
+    /// that stays visible stays selected.
+    pub selection: std::collections::BTreeSet<String>,
     pub tab: Tab,
     pub filter: String,
     pub sort_col: usize,
@@ -225,6 +231,7 @@ impl AppGui {
             rx: worker.rx,
             addons: Vec::new(),
             updates: Vec::new(),
+            selection: Default::default(),
             tab: Tab::Addons,
             filter: String::new(),
             sort_col: 0,
@@ -980,6 +987,15 @@ impl AppGui {
                 self.changelog = None;
             }
         }
+    }
+
+    /// AF-UX3a spec 4, the selection-on-filter rule (exact): the selection
+    /// keeps a key iff it is in `visible`. Selected rows that leave the visible
+    /// set drop out of the selection; selected rows that stay visible (filter
+    /// narrows, sorts, rescans) keep their selection. Called every Add-ons tab
+    /// render with the current filtered rows.
+    pub fn prune_selection(&mut self, visible: &std::collections::HashSet<String>) {
+        self.selection.retain(|k| visible.contains(k));
     }
 
     pub fn addons_filtered(&self) -> Vec<AddonState> {

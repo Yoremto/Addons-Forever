@@ -91,6 +91,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let rows = app.addons_filtered();
     let updates = app.updates.clone();
 
+    // AF-UX3a spec 4: apply the selection-on-filter rule to the rows this
+    // render shows (see [`AppGui::prune_selection`] for the exact semantics).
+    let visible: std::collections::HashSet<String> = rows.iter().map(|r| r.key.clone()).collect();
+    app.prune_selection(&visible);
+
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
@@ -118,7 +123,6 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut sort_req: Option<usize> = None;
     let (sort_col, sort_dir) = (app.sort_col, app.sort_dir);
     let busy = app.busy.clone();
-    let mut auto_all: Option<bool> = None;
 
     // Column separators: egui_extras paints an idle guide (noninteractive
     // stroke) and a full-height hover line (hovered stroke). Both are hidden;
@@ -199,14 +203,23 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         .column(Column::exact(w[5]))
         .header(22.0, |mut h| {
             h.col(|ui| {
-                let all_on = !rows.is_empty() && rows.iter().all(|a| a.auto_update);
-                let mut on = all_on;
-                if ui
-                    .checkbox(&mut on, "Auto")
-                    .on_hover_text("Toggle automatic updates for all addons")
-                    .changed()
-                {
-                    auto_all = Some(on);
+                // AF-UX3a spec 2: header checkbox = select-all over the
+                // VISIBLE rows, with a mixed state when selection is partial.
+                let vis: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+                let vis_sel = app
+                    .selection
+                    .iter()
+                    .filter(|k| visible.contains(*k))
+                    .count();
+                let tri = header_check_state(rows.len(), vis_sel);
+                // tri-state: checked = all visible selected, indeterminate
+                // (dash) = partial. A click on the dash selects all.
+                let mut checked = tri == Some(true);
+                let resp = ui.add(
+                    egui::Checkbox::new(&mut checked, "Sel").indeterminate(tri.is_none()),
+                );
+                if resp.on_hover_text("Select / deselect all visible rows").changed() {
+                    apply_select_all(&mut app.selection, &vis, checked);
                 }
                 if let Some(dx) = resize_strip(ui) {
                     drag[0] = dx;
@@ -262,18 +275,15 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 let has_update = updates.contains(&a.key);
 
                 row.col(|ui| {
-                    let mut auto = a.auto_update;
+                    // AF-UX3a spec 2: the row checkbox is a plain multi-select
+                    // checkbox (it used to be the per-addon Auto toggle).
+                    let mut on = app.selection.contains(&a.key);
                     if ui
-                        .checkbox(&mut auto, "")
-                        .on_hover_text("Automatic updates for this addon")
+                        .checkbox(&mut on, "")
+                        .on_hover_text("Select this addon for bulk actions")
                         .changed()
                     {
-                        cmds.push(Cmd::SetFlags {
-                            key: a.key.clone(),
-                            auto: Some(auto),
-                            ignored: None,
-                            channel: None,
-                        });
+                        toggle_selection(&mut app.selection, &a.key);
                     }
                 });
 
@@ -426,9 +436,6 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         }
     }
 
-    if let Some(on) = auto_all {
-        cmds.push(Cmd::SetAutoAll(on));
-    }
     for c in cmds {
         app.send(c);
     }
@@ -450,6 +457,41 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             app.sort_col = col;
             app.sort_dir = col != 0; // newest version first, name A-Z
         }
+    }
+}
+
+/// AF-UX3a spec 2: toggle one row's membership in the selection set.
+pub fn toggle_selection(sel: &mut std::collections::BTreeSet<String>, key: &str) {
+    if !sel.insert(key.to_string()) {
+        sel.remove(key);
+    }
+}
+
+/// AF-UX3a spec 2: the header checkbox selects / deselects ALL VISIBLE rows.
+/// Keys outside `visible` are untouched (the tab's prune rule owns them).
+pub fn apply_select_all(
+    sel: &mut std::collections::BTreeSet<String>,
+    visible: &[&str],
+    select: bool,
+) {
+    if select {
+        sel.extend(visible.iter().map(|k| k.to_string()));
+    } else {
+        for k in visible {
+            sel.remove(*k);
+        }
+    }
+}
+
+/// AF-UX3a spec 2: display value of the header checkbox: all visible rows
+/// selected => checked, none => unchecked, some => mixed (None, the dash).
+pub fn header_check_state(visible_n: usize, selected_visible_n: usize) -> Option<bool> {
+    if visible_n == 0 || selected_visible_n == 0 {
+        Some(false)
+    } else if selected_visible_n >= visible_n {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -1452,6 +1494,7 @@ mod ux3a_tests {
     //! toolbar visibility. Plain #[test]s on the extracted logic, like
     //! [`layout_tests`].
 
+    use super::{apply_select_all, header_check_state, toggle_selection};
     use crate::app::{
         cancel_remove_dialog, confirm_remove_dialog, open_remove_dialog, RemoveDialog,
     };
@@ -1459,6 +1502,76 @@ mod ux3a_tests {
 
     fn sel(keys: &[&str]) -> BTreeSet<String> {
         keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    // ---- selection state machine (spec 2) ----
+
+    #[test]
+    fn header_select_all_on_visible_rows() {
+        let vis = ["k1", "k2", "k3"];
+        let mut s = sel(&["k1"]);
+        apply_select_all(&mut s, &vis, true);
+        assert_eq!(s, sel(&["k1", "k2", "k3"]));
+        apply_select_all(&mut s, &vis, true); // idempotent
+        assert_eq!(s, sel(&["k1", "k2", "k3"]));
+    }
+
+    #[test]
+    fn header_deselect_all_touches_only_visible() {
+        // k9 is not in the visible set (invisible by filter); the prune rule,
+        // not the header, owns its removal - the tab prunes before each render.
+        let vis = ["k1", "k2"];
+        let mut s = sel(&["k1", "k2", "k9"]);
+        apply_select_all(&mut s, &vis, false);
+        assert_eq!(s, sel(&["k9"]));
+    }
+
+    #[test]
+    fn header_partial_state_display_value() {
+        assert_eq!(header_check_state(0, 0), Some(false), "no rows: unchecked");
+        assert_eq!(header_check_state(3, 0), Some(false));
+        assert_eq!(header_check_state(3, 1), None, "some: mixed");
+        assert_eq!(header_check_state(3, 2), None);
+        assert_eq!(header_check_state(3, 3), Some(true), "all: checked");
+    }
+
+    #[test]
+    fn per_row_toggle() {
+        let mut s = BTreeSet::new();
+        toggle_selection(&mut s, "k1");
+        assert_eq!(s, sel(&["k1"]));
+        toggle_selection(&mut s, "k1");
+        assert!(s.is_empty());
+        toggle_selection(&mut s, "k2");
+        toggle_selection(&mut s, "k1");
+        assert_eq!(s, sel(&["k1", "k2"]));
+    }
+
+    #[test]
+    fn filter_change_drops_invisible_selected_rows() {
+        // Simulate AppGui::prune_selection semantics: rows "a","b" visible,
+        // "c" filtered out. "c" was selected: it leaves the visible set, so
+        // the selection drops exactly it and keeps the rest.
+        let visible: std::collections::HashSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        let mut s = sel(&["a", "c"]);
+        s.retain(|k| visible.contains(k));
+        assert_eq!(s, sel(&["a"]));
+        // a filter that shows nothing empties the selection
+        let none: std::collections::HashSet<String> = Default::default();
+        s.retain(|k| none.contains(k));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn empty_selection_is_stable() {
+        let mut s = BTreeSet::new();
+        apply_select_all(&mut s, &[], true);
+        assert!(
+            s.is_empty(),
+            "select-all over no visible rows selects nothing"
+        );
+        assert_eq!(header_check_state(0, 0), Some(false));
     }
 
     // ---- dialog state machine (spec 1) ----
