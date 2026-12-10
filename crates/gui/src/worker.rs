@@ -23,6 +23,10 @@ pub enum Cmd {
     /// list from the session cache (or clear), and rescan its folder.
     SetFlavor(addons_forever_core::flavor::Flavor),
     Check,
+    /// AF-UX3a spec 4: check updates for the selected addons only (bulk
+    /// toolbar). The scoped result is reported through the normal CheckDone
+    /// event; the UI merges it into the global update list.
+    CheckKeys(Vec<String>),
     ApplyAll,
     /// Install updates for a single addon.
     ApplyKey(String),
@@ -543,14 +547,26 @@ impl Worker {
     }
 
     async fn do_check(&mut self) -> update::CheckOutcome {
+        self.do_check_scoped(None).await
+    }
+
+    /// AF-UX3a spec 4: `scope` = Some(keys) checks only the selected addons
+    /// (bulk toolbar); the offline gate and cache semantics are unchanged.
+    async fn do_check_scoped(&mut self, scope: Option<&Vec<String>>) -> update::CheckOutcome {
         let reg = Registry::new(&self.ctx);
         let sel = self.sel(self.cfg.updates.channel);
         let ev = self.ev.clone();
-        let outcome = match update::check_updates(
+        let scope_set = scope.map(|s| {
+            s.iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<String>>()
+        });
+        let outcome = match update::check_updates_scoped(
             &self.ctx,
             &mut self.store,
             &reg,
             &sel,
+            scope_set.as_ref(),
             &mut |name, done, total| {
                 let _ = ev.send(Ev::CheckProgress {
                     name: name.to_string(),
@@ -1560,6 +1576,10 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
         }
         Cmd::Check => {
             w.do_check().await;
+            *last_check = now_unix();
+        }
+        Cmd::CheckKeys(keys) => {
+            w.do_check_scoped(Some(&keys)).await;
             *last_check = now_unix();
         }
         Cmd::ApplyAll => {

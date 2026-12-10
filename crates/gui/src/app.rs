@@ -100,8 +100,6 @@ impl RemoveDialog {
     }
 
     /// Bulk variant over a selection, names resolved from the addon list.
-    /// (Wired to the bulk toolbar in the AF-UX3a spec-4 commit.)
-    #[allow(dead_code)]
     pub fn bulk(selected: &std::collections::BTreeSet<String>, addons: &[AddonState]) -> Self {
         RemoveDialog {
             targets: selected
@@ -190,6 +188,12 @@ pub struct AppGui {
     /// top bar busy states (set on click, cleared by ScanDone/CheckDone/Failed)
     pub scanning: bool,
     pub checking: bool,
+    /// AF-UX3a spec 4: keys of a running selection-scoped check (bulk
+    /// toolbar). Set when Cmd::CheckKeys is sent; consumed by the next
+    /// CheckDone, which then MERGES the scoped results into `updates`
+    /// (scoped keys replaced, all other known updates kept). None for a
+    /// full check.
+    pub check_scope: Option<Vec<String>>,
     pub window_size: Option<egui::Vec2>,
     /// AF-IMP-1: window-size autosave throttle (was: every 120th frame).
     last_size_save: Option<std::time::Instant>,
@@ -259,6 +263,7 @@ impl AppGui {
             applied_theme: None,
             scanning: false,
             checking: false,
+            check_scope: None,
             window_size: None,
             last_size_save: None,
             addons_cols: Vec::new(),
@@ -377,10 +382,27 @@ impl AppGui {
                 self.checking = false;
                 self.job = None;
                 self.last_check = Some(chrono::Local::now().timestamp());
-                self.updates = updates.iter().map(|u| u.key.clone()).collect();
+                // AF-UX3a spec 4: a scoped (selection) check reports the
+                // scoped result set: replace exactly the scoped keys in the
+                // global update list and keep everything else.
+                let scoped = self.check_scope.take();
+                let keys: Vec<String> = updates.iter().map(|u| u.key.clone()).collect();
+                self.updates = match &scoped {
+                    None => keys,
+                    Some(scope) => {
+                        let mut merged: Vec<String> = self
+                            .updates
+                            .iter()
+                            .filter(|k| !scope.contains(k))
+                            .cloned()
+                            .collect();
+                        merged.extend(keys.clone());
+                        merged
+                    }
+                };
                 // AF-18: the status bar's "up to date" only follows a clean
                 // check; a partial/offline one is reported truthfully
-                self.check_clean = !offline && failed.is_empty();
+                self.check_clean = !offline && failed.is_empty() && scoped.is_none();
                 if offline {
                     self.push_log("Check: offline mode, results are cache-only");
                 } else if !failed.is_empty() {
@@ -392,6 +414,11 @@ impl AppGui {
                     self.push_log(format!(
                         "Check: {} source(s) failed ({labels}); showing cached data",
                         failed.len()
+                    ));
+                } else if scoped.is_some() {
+                    self.push_log(format!(
+                        "Check (selection): {} update(s) available",
+                        updates.len()
                     ));
                 } else if updates.is_empty() {
                     self.push_log("Check: all addons are up to date");
@@ -429,6 +456,7 @@ impl AppGui {
             Ev::Failed { key, msg } => {
                 self.scanning = false;
                 self.checking = false;
+                self.check_scope = None; // AF-UX3a: a failed check ends the scope
                 self.job = None;
                 if !key.is_empty() {
                     self.busy.remove(&key);
@@ -495,6 +523,7 @@ impl AppGui {
                 self.worker_dead = Some(msg.clone());
                 self.scanning = false;
                 self.checking = false;
+                self.check_scope = None;
                 self.job = None;
                 self.push_log(format!("WORKER DIED: {msg}"));
             }
