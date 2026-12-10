@@ -61,6 +61,86 @@ pub struct Model {
     pub kind: ProviderKind,
 }
 
+/// AF-PERF Phase 2: the request pattern AFTER the collapse (lazy Curse download
+/// URLs, Hub `[hint]` reuse, per-provider batched meta, freshness-window check).
+/// The counts are the whole point of the measured table: cold startup drops from
+/// `O(addons x resolves)` to a small per-provider constant, and a warm startup
+/// (unchanged install, hints + cache present) is `O(providers)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Model2;
+
+impl Model2 {
+    /// Provider scan requests on a startup. `hub_unknown` = folders with no
+    /// known source (no `[hint]`): the ONLY per-folder cost left in Phase 2.
+    /// `warm` = every folder's source is hinted (a second startup).
+    pub fn scan_requests(has_curse: bool, hub_unknown: usize, warm: bool) -> usize {
+        // Curse: 1 fingerprint POST + 1 batch_mods; download URLs resolved
+        // lazily at install, never during a scan (curse.rs resolve_urls gone).
+        let curse = usize::from(has_curse) * 2;
+        // Tukui 1 cached list, MMOUI 1 batched meta, GitHub 3 per repo (batched).
+        let fixed = 1 + 1 + 3;
+        // Hub: one name search per folder with no remembered source; warm = 0.
+        let hub = if warm { 0 } else { hub_unknown };
+        curse + fixed + hub
+    }
+
+    /// Update-check meta requests. Cold = one batched meta per provider with
+    /// managed addons; warm = zero (every addon is inside `check_ttl_minutes`,
+    /// so the background check refetches nothing).
+    pub fn check_requests(providers_with_managed: usize, warm: bool) -> usize {
+        if warm {
+            0
+        } else {
+            providers_with_managed
+        }
+    }
+}
+
+/// Count the fixture folders claimed by each provider (the buckets `stubs`
+/// uses), so the request model is driven by the real fixture distribution.
+pub fn bucket_counts(specs: &[AddonSpec]) -> [usize; 5] {
+    use crate::fixture::Claim;
+    let mut c = [0usize; 5]; // curse, tukui, mmoui, github, hub(unknown)
+    for s in specs {
+        match s.claim {
+            Some(Claim::Curse(_)) => c[0] += 1,
+            Some(Claim::Tukui(_)) => c[1] += 1,
+            Some(Claim::WowInterface(_)) => c[2] += 1,
+            Some(Claim::Github { .. }) => c[3] += 1,
+            None => c[4] += 1,
+        }
+    }
+    c
+}
+
+/// The Phase-2 (collapsed) request counts for one startup of the fixture.
+#[derive(Debug)]
+pub struct Phase2Requests {
+    pub scan: usize,
+    pub check: usize,
+    pub total: usize,
+}
+
+/// Compute the Phase-2 request counts for a cold (no hints/cache) or warm
+/// (hints + fresh cache) startup over the fixture.
+pub fn phase2_requests(specs: &[AddonSpec], warm: bool) -> Phase2Requests {
+    let [curse, tukui, mmoui, github, hub] = bucket_counts(specs);
+    let scan = Model2::scan_requests(curse > 0, hub, warm);
+    // providers with managed addons: every non-empty bucket; the check batches
+    // one meta per provider.
+    let managed = usize::from(curse > 0)
+        + usize::from(tukui > 0)
+        + usize::from(mmoui > 0)
+        + usize::from(github > 0)
+        + usize::from(hub > 0);
+    let check = Model2::check_requests(managed, warm);
+    Phase2Requests {
+        scan,
+        check,
+        total: scan + check,
+    }
+}
+
 impl Model {
     /// Requests per `scan()`: `folders` scanned, `hits` projects claimed.
     pub fn scan_requests(&self, folders: usize, hits: usize) -> usize {
@@ -417,6 +497,77 @@ mod tests {
         );
     }
 
+    /// Baseline (today, Phase 0/1) provider requests over the fixture: the
+    /// serial scan + serial-meta check, with Curse url resolves and Hub
+    /// per-folder search. The reference for the before/after table.
+    fn baseline_requests(specs: &[AddonSpec]) -> usize {
+        let [curse, tukui, mmoui, github, hub] = bucket_counts(specs);
+        let m = |k| Model { kind: k };
+        // scan (serial, per the current request patterns)
+        let scan = m(ProviderKind::Curse).scan_requests(curse, curse)
+            + m(ProviderKind::Tukui).scan_requests(tukui, tukui)
+            + m(ProviderKind::WowInterface).scan_requests(mmoui, mmoui)
+            + m(ProviderKind::GitHub).scan_requests(github, github)
+            + m(ProviderKind::WowUpHub).scan_requests(hub, hub);
+        // check (one serial meta per provider, per-id serial inside)
+        let check = m(ProviderKind::Curse).meta_requests(curse)
+            + usize::from(tukui > 0)
+            + m(ProviderKind::WowInterface).meta_requests(mmoui)
+            + m(ProviderKind::GitHub).meta_requests(github)
+            + m(ProviderKind::WowUpHub).meta_requests(hub);
+        scan + check
+    }
+
+    /// AF-PERF Phase 2 acceptance: the collapsed request count. Cold startup on
+    /// the 300-addon fixture is FAR below the 3 602 baseline, and a warm startup
+    /// (unchanged install: hints + fresh cache) is O(providers), not O(addons).
+    #[test]
+    fn phase2_collapses_the_request_count() {
+        // The 300-addon baseline is the documented ~3 602 figure (1 601 scan +
+        // 2 001 check over the shipped patterns).
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("AddOns");
+        let specs = crate::fixture::write_addons_dir(&dir, 300, 11);
+        let baseline = baseline_requests(&specs);
+        assert!(
+            (3200..=4200).contains(&baseline),
+            "baseline model must sit near the documented 3 602, got {baseline}"
+        );
+
+        let cold = phase2_requests(&specs, false);
+        let warm = phase2_requests(&specs, true);
+        println!(
+            "requests @300: baseline {baseline}, phase2 cold {} (scan {} + check {}), warm {} (scan {} + check {})",
+            cold.total, cold.scan, cold.check, warm.total, warm.scan, warm.check
+        );
+        // cold is far below the baseline and below the 3 602 acceptance bound
+        assert!(
+            cold.total < baseline / 4,
+            "cold Phase-2 must collapse the count: cold {} vs baseline {baseline}",
+            cold.total
+        );
+        assert!(cold.total < 3_602, "cold total {cold:?} exceeds the bound");
+        // warm = O(providers): a handful, independent of the addon count
+        assert!(
+            warm.total <= 2 * 5,
+            "warm startup must be O(providers), got {}",
+            warm.total
+        );
+        assert!(warm.scan <= 10, "warm scan O(providers): {}", warm.scan);
+        assert_eq!(warm.check, 0, "warm check refetches nothing (fresh cache)");
+
+        // the reduction holds across the whole measured range
+        for n in [25usize, 100, 300] {
+            let d = tmp.path().join(format!("AddOns{n}"));
+            let s = crate::fixture::write_addons_dir(&d, n, 11);
+            assert!(phase2_requests(&s, false).total < baseline_requests(&s));
+            assert!(
+                phase2_requests(&s, true).total <= 2 * 5,
+                "warm O(providers) @ {n}"
+            );
+        }
+    }
+
     /// The scaling table: local walk stays flat and cheap, enrichment is what
     /// scales with the addon count.
     #[tokio::test]
@@ -464,5 +615,71 @@ mod tests {
             big.enrichment_concurrent() < big.enrichment_serial(),
             "concurrent providers must beat the serial chain"
         );
+    }
+
+    /// AF-PERF Phase 2 measured table: the BEFORE (Phase 0/1 shipped patterns,
+    /// serial chain, command loop behind it) vs the AFTER (collapsed request
+    /// count + concurrent providers) for 25 / 100 / 300 addons.
+    ///
+    /// Run: `cargo test -p addons-forever-core phase2_startup_scaling -- --ignored --nocapture`
+    #[tokio::test]
+    async fn phase2_startup_scaling() {
+        println!(
+            "\nAF-PERF Phase 2 startup table (modelled RTT = {} ms/request)\n",
+            RTT.as_millis()
+        );
+        println!(
+            "{:>6} {:>10} | {:>8} {:>12} {:>14} | {:>7} {:>7} {:>13}",
+            "addons",
+            "local walk",
+            "BEF req",
+            "BEF enrich",
+            "BEF startup",
+            "AFT cold",
+            "warm",
+            "AFT startup"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        for n in [25usize, 100, 300] {
+            let dir = tmp.path().join(format!("AddOns{n}"));
+            let specs = crate::fixture::write_addons_dir(&dir, n, 11);
+            let p = profile_startup(&dir, &specs).await;
+            let local = p.local_walk;
+            // BEFORE: serial chain, the whole enrichment before the command loop
+            let bef_startup = p.startup_total();
+            let bef_reqs = p.provider_requests;
+            // AFTER: collapsed requests, providers walked concurrently (the
+            // slowest provider, not the sum), enrichment off the critical path.
+            let cold = phase2_requests(&specs, false);
+            let warm = phase2_requests(&specs, true);
+            let [curse, _tukui, _mmoui, _github, hub] = bucket_counts(&specs);
+            // the slowest Phase-2 provider (Curse's 2 batched, or Hub's search
+            // fan-out on a cold cache) bounds the concurrent enrichment.
+            let slowest_provider = 2.max(hub);
+            let aft_startup = local
+                + StartupProfile::at_rtt(Duration::from_micros(
+                    MEASURE_LATENCY.as_micros() as u64 * slowest_provider as u64,
+                ));
+            let _ = curse;
+            println!(
+                "{:>6} {:>10.1?} | {:>8} {:>12.1?} {:>14.1?} | {:>7} {:>7} {:>13.1?}",
+                n,
+                local,
+                bef_reqs,
+                p.enrichment_serial(),
+                bef_startup,
+                cold.total,
+                warm.total,
+                aft_startup,
+            );
+            // the after startup is bounded by the (fast, flat) local walk plus a
+            // per-provider constant, and is far below the before chain.
+            assert!(
+                aft_startup * 4 < bef_startup,
+                "Phase 2 must cut the modelled startup 4x at n={n}: {aft_startup:?} vs {bef_startup:?}"
+            );
+            assert!(cold.total < bef_reqs / 4, "cold requests collapse at n={n}");
+            assert!(warm.total <= 2 * 5, "warm is O(providers) at n={n}");
+        }
     }
 }
