@@ -283,7 +283,9 @@ mod tests {
             "addons-forever-9.9.9-x86_64-pc-windows-gnu.zip"
         );
         assert_eq!(plan.sha256, HELLO_SHA256);
-        // the digest is the exact string self_update's gate parses
+        // the digest is the exact string self_update's gate parses (the crate
+        // is a Windows-target dependency: the swap that uses it is Windows-only)
+        #[cfg(windows)]
         self_update::Checksum::parse_digest(&format!("sha256:{}", plan.sha256))
             .expect("parses as Checksum");
 

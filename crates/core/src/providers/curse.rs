@@ -464,7 +464,9 @@ fn key_header(ctx: &AppCtx) -> Vec<(String, String)> {
 /// query typed with them returns nothing (live: "move 'em all" -> 0 results,
 /// "move em all" -> finds "Move 'em All"). Search with the word separators.
 fn sanitize_search(q: &str) -> String {
-    const QUOTES: [char; 8] = ['\'', '\u{2018}', '\u{2019}', '\u{201B}', '`', '\"', '\u{201C}', '\u{201D}'];
+    const QUOTES: [char; 8] = [
+        '\'', '\u{2018}', '\u{2019}', '\u{201B}', '`', '\"', '\u{201C}', '\u{201D}',
+    ];
     let cleaned: String = q
         .chars()
         .map(|c| if QUOTES.contains(&c) { ' ' } else { c })
@@ -502,11 +504,14 @@ async fn get<T: DeserializeOwned>(ctx: &AppCtx, url: &str) -> Result<T> {
 pub async fn resolve_slug(ctx: &AppCtx, slug: &str) -> Result<Option<String>> {
     let u = url(
         "/v1/mods/search",
-        &[("gameId", "1".into()), ("slug", slug.into()), ("pageSize", "1".into())],
+        &[
+            ("gameId", "1".into()),
+            ("slug", slug.into()),
+            ("pageSize", "1".into()),
+        ],
     )?;
     let v: Value = get(ctx, &u).await?;
-    Ok(v
-        .get("data")
+    Ok(v.get("data")
         .and_then(|d| d.as_array())
         .and_then(|a| a.first())
         .and_then(|m| m.get("id"))
@@ -564,7 +569,7 @@ fn remote_file(ctx: &AppCtx, m: &Mod, f: &CurseFile) -> RemoteFile {
             flavor_of_type_id(g.game_version_type_id)
                 // Curse sends version strings with type ids for live clients
                 // and omits the id for some legacy feeds; map the version
-            .or_else(|| Flavor::from_version(&g.game_version))
+                .or_else(|| Flavor::from_version(&g.game_version))
         })
         .collect();
     flavors.sort_by_key(|f| {
@@ -1178,7 +1183,10 @@ mod tests {
             .collect();
         assert_eq!(files.len(), 1);
         assert!(files[0].flavors.is_empty(), "unmapped type ids drop out");
-        assert!(files[0].flavor_meta, "tagged by the API: not compatible-any");
+        assert!(
+            files[0].flavor_meta,
+            "tagged by the API: not compatible-any"
+        );
         let meta = meta_shell(&m.data, files);
         assert!(
             crate::types::pick_generic(&meta, &sel()).is_none(),

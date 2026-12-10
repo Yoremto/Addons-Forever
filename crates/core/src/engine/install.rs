@@ -63,17 +63,32 @@ fn url_host(url: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(|h| h.to_string()))
 }
 
-/// Case-insensitive hex digest check.
-pub(crate) fn verify_hashes(
-    bytes: &[u8],
+/// Case-insensitive hex digest check over a streamed reader (chunked, so a
+/// multi-GB archive never lands in RAM just to be hashed).
+fn verify_hashes_reader(
+    mut reader: impl std::io::Read,
     md5_hex: Option<&str>,
     sha1_hex: Option<&str>,
 ) -> Result<()> {
-    if let Some(want) = md5_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        use md5::Digest;
-        let mut h = Md5::new();
-        h.update(bytes);
-        let got = format!("{:x}", h.finalize());
+    use md5::Digest as _;
+    let want_md5 = md5_hex.map(str::trim).filter(|s| !s.is_empty());
+    let want_sha1 = sha1_hex.map(str::trim).filter(|s| !s.is_empty());
+    if want_md5.is_none() && want_sha1.is_none() {
+        return Ok(());
+    }
+    let mut md5 = Md5::new();
+    let mut sha1 = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        md5.update(&buf[..n]);
+        sha1.update(&buf[..n]);
+    }
+    if let Some(want) = want_md5 {
+        let got = format!("{:x}", md5.finalize());
         if !got.eq_ignore_ascii_case(want) {
             return Err(Error::provider(
                 "install",
@@ -81,11 +96,8 @@ pub(crate) fn verify_hashes(
             ));
         }
     }
-    if let Some(want) = sha1_hex.map(str::trim).filter(|s| !s.is_empty()) {
-        use sha1::Digest;
-        let mut h = Sha1::new();
-        h.update(bytes);
-        let got = format!("{:x}", h.finalize());
+    if let Some(want) = want_sha1 {
+        let got = format!("{:x}", sha1.finalize());
         if !got.eq_ignore_ascii_case(want) {
             return Err(Error::provider(
                 "install",
@@ -96,12 +108,32 @@ pub(crate) fn verify_hashes(
     Ok(())
 }
 
+/// Case-insensitive hex digest check of in-memory bytes.
+#[cfg(test)]
+pub(crate) fn verify_hashes(
+    bytes: &[u8],
+    md5_hex: Option<&str>,
+    sha1_hex: Option<&str>,
+) -> Result<()> {
+    verify_hashes_reader(bytes, md5_hex, sha1_hex)
+}
+
+/// Case-insensitive hex digest check of a staged archive on disk.
+fn verify_hashes_path(path: &Path, md5_hex: Option<&str>, sha1_hex: Option<&str>) -> Result<()> {
+    let file = std::fs::File::open(path)?;
+    verify_hashes_reader(std::io::BufReader::new(file), md5_hex, sha1_hex)
+}
+
 /// True when `name` is safe as a direct child of AddOns: a single path
-/// component, never `.`, `..`, empty, or containing separators.
+/// component, never `.`, `..`, empty, a dot-prefixed hidden root, or
+/// containing separators. AF-IMP-2: `.hidden` roots were admitted, and the
+/// scanner deliberately skips dot-directories, so an installed addon could
+/// end up in a folder no scan ever sees again.
 pub fn is_safe_folder_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && !name.starts_with('.')
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
@@ -158,12 +190,14 @@ fn is_unsafe_entry_name(raw: &str) -> bool {
     raw.split(['/', '\\']).any(|c| c == "..")
 }
 
-/// Extract with full path sanitization (CVE-2026-115905 hardening): local vs
-/// central header consistency enforced, entry names must resolve inside the
-/// destination (`ZipFile::enclosed_name` — rejects `..`, absolute and drive
-/// paths), symlinks refused, sizes capped.
-fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(zip_err)?;
+/// Extract a staged archive with full path sanitization (CVE-2026-115905
+/// hardening): local vs central header consistency enforced, entry names must
+/// resolve inside the destination (`ZipFile::enclosed_name` — rejects `..`,
+/// absolute and drive paths), symlinks refused, sizes capped. AF-IMP-2: opens
+/// the archive file (seekable, streamed per entry) instead of a RAM buffer.
+fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip_path).map_err(zip_err)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(zip_err)?;
     archive.validate_header_consistency().map_err(|e| {
         zip_err(format!(
             "header/local entry mismatch (corrupt archive): {e}"
@@ -431,15 +465,19 @@ fn snapshot_dir(tmp: &Path, key: &str) -> PathBuf {
         .join(chrono::Utc::now().timestamp_millis().to_string())
 }
 
-/// Download an archive into the `.fa-tmp` scratch dir and return its bytes
-/// (allowlist enforced by net, 2 GiB cap, provider headers attached).
+/// Download an archive into the `.fa-tmp` scratch dir and return the staged
+/// file path (allowlist enforced by net, 2 GiB cap, provider headers
+/// attached). AF-IMP-2: the bytes are streamed straight into the temp file
+/// (per-byte cap intact); the old code kept a full in-RAM copy *and* the
+/// temp file, installing from RAM and deleting the file at the end. The
+/// caller owns the staged file and must remove it.
 pub(crate) async fn download_zip(
     ctx: &AppCtx,
     addons_dir: &Path,
     meta: &RemoteMeta,
     file: &RemoteFile,
     on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
-) -> Result<Vec<u8>> {
+) -> Result<PathBuf> {
     let tmp = fa_tmp_dir(addons_dir);
     let dl_dir = tmp.join("downloads");
     std::fs::create_dir_all(&dl_dir)?;
@@ -464,7 +502,7 @@ pub(crate) async fn download_zip(
         return Err(Error::provider("install", "download exceeds the 2 GiB cap"));
     }
 
-    let downloaded = net::download_to(
+    match net::download_to(
         &ctx.http,
         &file.url,
         &headers,
@@ -473,16 +511,42 @@ pub(crate) async fn download_zip(
         Some(MAX_DOWNLOAD_BYTES),
         &mut |bytes, total| on_progress(bytes, total),
     )
-    .await;
-    let bytes = match downloaded {
-        Ok(b) => b,
+    .await
+    {
+        Ok(_bytes) => Ok(zip_path),
         Err(e) => {
             let _ = std::fs::remove_file(&zip_path);
-            return Err(e);
+            Err(e)
         }
+    }
+}
+
+/// AF-IMP-2: remove leftovers from interrupted installs at startup. An
+/// interrupted download (crash, kill, power loss) leaves staged archives in
+/// `.fa-tmp/downloads/`; the normal paths delete them. Returns the number of
+/// entries removed. Safe to call whenever no install is running (the app
+/// installs one at a time).
+pub fn sweep_stale_downloads(addons_dir: &Path) -> usize {
+    let dir = fa_tmp_dir(addons_dir).join("downloads");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
     };
-    let _ = std::fs::remove_file(&zip_path);
-    Ok(bytes)
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let p = e.path();
+        let ok = if p.is_dir() {
+            std::fs::remove_dir_all(&p).is_ok()
+        } else {
+            std::fs::remove_file(&p).is_ok()
+        };
+        if ok {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!("swept {removed} stale download staging file(s)");
+    }
+    removed
 }
 
 /// Install one remote file: download (allowlisted, capped), hash-verify,
@@ -500,35 +564,39 @@ pub async fn install(
     on_progress: &mut (dyn FnMut(InstallProgress) + Send),
 ) -> Result<InstallOutcome> {
     ctx.ensure_online()?;
-    let bytes = download_zip(ctx, addons_dir, meta, file, &mut |bytes, total| {
+    let zip_path = download_zip(ctx, addons_dir, meta, file, &mut |bytes, total| {
         on_progress(InstallProgress::Downloading { bytes, total });
     })
     .await?;
-    install_from_bytes(
+    let result = install_from_zip_file(
         ctx,
         addons_dir,
         meta,
         file,
-        bytes,
+        &zip_path,
         owned,
         my_key,
         on_progress,
     )
-    .await
+    .await;
+    let _ = std::fs::remove_file(&zip_path);
+    result
 }
 
-/// The network-free half of [`install`]: verify, extract, detect, apply.
-pub(crate) async fn install_from_bytes(
+/// The network-free half of [`install`]: verify, extract, detect, apply from
+/// a staged archive file.
+#[allow(clippy::too_many_arguments)] // full install context: dirs, meta, staged file, ownership map
+pub(crate) async fn install_from_zip_file(
     ctx: &AppCtx,
     addons_dir: &Path,
     _meta: &RemoteMeta,
     file: &RemoteFile,
-    bytes: Vec<u8>,
+    zip_path: &Path,
     owned: &std::collections::BTreeMap<String, String>,
     my_key: &str,
     on_progress: &mut (dyn FnMut(InstallProgress) + Send),
 ) -> Result<InstallOutcome> {
-    verify_hashes(&bytes, file.md5.as_deref(), file.sha1.as_deref())?;
+    verify_hashes_path(zip_path, file.md5.as_deref(), file.sha1.as_deref())?;
 
     let tmp = fa_tmp_dir(addons_dir);
     let extract = tmp.join("extract").join(uuid::Uuid::new_v4().to_string());
@@ -536,7 +604,7 @@ pub(crate) async fn install_from_bytes(
 
     on_progress(InstallProgress::Extracting);
     let flavor = ctx.cfg.app.flavor;
-    let roots = match extract_zip(&bytes, &extract)
+    let roots = match extract_zip(zip_path, &extract)
         .and_then(|()| detect_roots(&extract, &zip_stem(&file.file_name), flavor))
     {
         Ok(r) => r,
@@ -634,6 +702,41 @@ pub(crate) async fn install_from_bytes(
     })
 }
 
+/// Test/CLI convenience: stage in-memory bytes as the archive file the
+/// install pipeline consumes, run [`install_from_zip_file`], drop the staged
+/// file. Production paths stream the download straight to disk.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // mirrors install_from_zip_file's full pipeline surface
+pub(crate) async fn install_from_bytes(
+    ctx: &AppCtx,
+    addons_dir: &Path,
+    meta: &RemoteMeta,
+    file: &RemoteFile,
+    bytes: Vec<u8>,
+    owned: &std::collections::BTreeMap<String, String>,
+    my_key: &str,
+    on_progress: &mut (dyn FnMut(InstallProgress) + Send),
+) -> Result<InstallOutcome> {
+    let staged = fa_tmp_dir(addons_dir)
+        .join("downloads")
+        .join(format!("{}.zip", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(staged.parent().unwrap())?;
+    std::fs::write(&staged, &bytes)?;
+    let result = install_from_zip_file(
+        ctx,
+        addons_dir,
+        meta,
+        file,
+        &staged,
+        owned,
+        my_key,
+        on_progress,
+    )
+    .await;
+    let _ = std::fs::remove_file(&staged);
+    result
+}
+
 /// After a successful update, remove folders the old version owned and the
 /// new one no longer ships (AF-08). Folders currently owned by a *different*
 /// addon are left alone. `owned` is the pre-update ownership map. Returns the
@@ -705,8 +808,10 @@ pub fn dir_size(dir: &std::path::Path) -> u64 {
     total
 }
 
-/// Remove every folder owned by a state from AddOns. Safety: each entry must
-/// be a plain folder name (never a path, never `.`/`..`).
+/// Remove every folder owned by a state from AddOns, and the addon's backup
+/// snapshot dirs with it (AF-IMP-2: snapshots of an uninstalled addon are
+/// dead weight in `.fa-tmp`). Safety: each entry must be a plain folder name
+/// (never a path, never `.`/`..`).
 pub async fn uninstall(_ctx: &AppCtx, addons_dir: &Path, state: &AddonState) -> Result<()> {
     for folder in &state.folders {
         if !is_safe_folder_name(folder) {
@@ -719,6 +824,12 @@ pub async fn uninstall(_ctx: &AppCtx, addons_dir: &Path, state: &AddonState) -> 
         if path.is_dir() {
             std::fs::remove_dir_all(&path)?;
         }
+    }
+    let snapshots = fa_tmp_dir(addons_dir)
+        .join("backup")
+        .join(snapshot_slug(&state.key));
+    if snapshots.is_dir() {
+        let _ = std::fs::remove_dir_all(&snapshots);
     }
     Ok(())
 }
@@ -1074,7 +1185,7 @@ mod tests {
             std::fs::create_dir_all(root.join("curse_1").join(ts.to_string())).unwrap();
         }
         prune_backups(&root, "curse:1", 3).unwrap();
-        let mut left: Vec<String> = std::fs::read_dir(&root.join("curse_1"))
+        let mut left: Vec<String> = std::fs::read_dir(root.join("curse_1"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
@@ -1122,6 +1233,80 @@ mod tests {
         assert!(addons.exists());
     }
 
+    #[tokio::test]
+    async fn uninstall_prunes_the_addons_backup_snapshots() {
+        // AF-IMP-2: uninstalling removes the addon's `.fa-tmp/backup/<key>/`
+        // snapshots; other keys' snapshots stay.
+        let (_tmp, addons) = fixture();
+        let ctx = ctx();
+        std::fs::create_dir_all(addons.join("Del")).unwrap();
+        let mk = |key_dir: &str, ts: &str| {
+            let d = fa_tmp_dir(&addons).join("backup").join(key_dir).join(ts);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f.lua"), b"x").unwrap();
+        };
+        mk("curse_1", "111");
+        mk("curse_1", "222");
+        mk("github_a_b", "111");
+        let mut state = AddonState {
+            key: "curse:1".into(),
+            provider: ProviderKind::Curse,
+            external_id: "1".into(),
+            name: "Del".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["Del".into()],
+            fingerprints: vec![],
+            installed_version: None,
+            installed_file_id: None,
+            size_bytes: 0,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        };
+        uninstall(&ctx, &addons, &state).await.unwrap();
+        assert!(
+            !fa_tmp_dir(&addons).join("backup").join("curse_1").exists(),
+            "the uninstalled addon's snapshots are pruned"
+        );
+        assert!(
+            fa_tmp_dir(&addons)
+                .join("backup")
+                .join("github_a_b")
+                .is_dir(),
+            "other addons' snapshots untouched"
+        );
+        // a second uninstall (folders already gone) is still fine
+        state.folders = vec![];
+        uninstall(&ctx, &addons, &state).await.unwrap();
+    }
+
+    #[test]
+    fn sweep_stale_downloads_removes_scratch_files() {
+        // AF-IMP-2: files an interrupted download left in
+        // `.fa-tmp/downloads/` are swept at startup; the dir itself stays.
+        let (_tmp, addons) = fixture();
+        let dl = fa_tmp_dir(&addons).join("downloads");
+        std::fs::create_dir_all(dl.join("sub")).unwrap();
+        std::fs::write(dl.join("stale-1.zip"), b"partial").unwrap();
+        std::fs::write(dl.join("stale-2.zip"), b"partial").unwrap();
+        std::fs::write(dl.join("sub").join("inner.bin"), b"x").unwrap();
+        let removed = sweep_stale_downloads(&addons);
+        assert_eq!(removed, 3, "files and dirs under downloads are removed");
+        assert!(dl.is_dir(), "the staging dir itself stays");
+        assert_eq!(std::fs::read_dir(&dl).unwrap().count(), 0);
+        // no scratch dir at all → no-op, no panic
+        let (_t2, addons2) = fixture();
+        assert_eq!(sweep_stale_downloads(&addons2), 0);
+    }
+
     #[test]
     fn hash_vectors() {
         // known digest vectors (empty string + classic)
@@ -1148,9 +1333,38 @@ mod tests {
         assert!(!is_safe_folder_name(".."));
         assert!(!is_safe_folder_name("a/b"));
         assert!(!is_safe_folder_name("a\\b"));
+        // AF-IMP-2: dot-prefixed roots are invisible to scans (which skip
+        // dot-directories), so they must never be installed
+        assert!(!is_safe_folder_name(".hidden"));
+        assert!(!is_safe_folder_name("."));
         assert_eq!(zip_stem("my-addon-1.2.3.zip"), "my-addon-1.2.3");
         assert_eq!(zip_stem("path/to/weird..name.zip"), "weird..name");
         assert_eq!(zip_stem("/"), "addon");
+    }
+
+    #[tokio::test]
+    async fn dot_prefixed_root_folder_is_refused() {
+        // AF-IMP-2: an archive whose root is a hidden folder installs
+        // nowhere the scanner can ever see it: refused, nothing on disk.
+        let (_tmp, addons) = fixture();
+        let ctx = ctx();
+        let z = build_zip(&[(".hidden/.hidden.toc", &toc_body("Hidden", "1.0"))]);
+        let f = remote(&z);
+        let empty_owned = Default::default();
+        let err = install_from_bytes(
+            &ctx,
+            &addons,
+            &meta(),
+            &f,
+            z,
+            &empty_owned,
+            "curse:1",
+            &mut |_| {},
+        )
+        .await
+        .expect_err("hidden root must be refused");
+        assert!(err.to_string().contains("unsafe"), "{err}");
+        assert_eq!(std::fs::read_dir(&addons).unwrap().count(), 0);
     }
 
     #[tokio::test]

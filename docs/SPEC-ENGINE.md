@@ -74,8 +74,8 @@ pub fn auto_update_targets(store: &StateStore, updates: &[UpdateInfo]) -> Vec<Up
   versions incomparable — date newer). Set state.pending_update.
 - apply_updates: sequential (concurrency 1 is fine, avoids zip storms), calls
   install::install, on success updates state (installed_file_id, installed_version,
-  folders from outcome), on failure records and continues. Prune backup dir keeping last
-  3 snapshots when !cfg.updates.keep_backups → keep 1.
+  folders, size_bytes from outcome), on failure records and continues. Prune backup dir
+  keeping last 3 snapshots when cfg.updates.keep_backups, else 0 (all removed).
 - auto_update_targets: updates for addons with auto_update && !ignored.
 - Scheduler helper: `pub fn seconds_until_next_check(last: Option<i64>, interval_min: u32) -> Duration`.
 

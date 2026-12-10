@@ -584,10 +584,12 @@ mod tests {
         );
 
         // the bundle root carries the TOC id; its sibling directories come from the API
-        let folders = [folder("ElvUI", Some("-2"), &[]),
+        let folders = [
+            folder("ElvUI", Some("-2"), &[]),
             folder("ElvUI_Libraries", None, &[]),
             folder("ElvUI_Options", None, &[]),
-            folder("OtherAddon", Some("-1"), &[])];
+            folder("OtherAddon", Some("-1"), &[]),
+        ];
         let scanned: HashSet<String> = folders
             .iter()
             .map(|f| f.name.to_ascii_lowercase())
@@ -606,7 +608,7 @@ mod tests {
         assert_eq!(names, vec!["Custom", "ElvUI"]);
 
         // a folder claiming a non-listed id is skipped by scan()
-        assert!(by_id.get("-999").is_none());
+        assert!(!by_id.contains_key("-999"));
 
         // meta() of the record (fresh token) is the same shape as meta() output
         let meta = remote_meta(&a);

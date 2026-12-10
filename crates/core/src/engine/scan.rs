@@ -146,15 +146,28 @@ pub(crate) async fn scan_with_providers(
             }
         };
 
-        // Only accept claims for folders we actually saw, deduped.
+        // Only accept claims for folders we actually saw, deduped. AF-IMP-2:
+        // an accepted claim is normalized to the folder name as it exists on
+        // disk: keeping the provider casing let a provider that reports
+        // "alpha" for the folder "Alpha" store a name that no longer resolves
+        // on case-sensitive filesystems (and paired with the scan's own casing
+        // produced duplicate-case addon folders).
         let mut claimed: Vec<String> = Vec::new();
         for m in found {
             let mut folders = Vec::new();
             for f in m.folders {
-                let known = remaining.iter().any(|r| r.name.eq_ignore_ascii_case(&f));
-                let dup = folders.iter().any(|x: &String| x.eq_ignore_ascii_case(&f));
-                if known && !dup {
-                    folders.push(f);
+                let Some(disk) = remaining
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(&f))
+                    .map(|r| r.name.clone())
+                else {
+                    continue;
+                };
+                let dup = folders
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(&disk));
+                if !dup {
+                    folders.push(disk);
                 }
             }
             if folders.is_empty() {
@@ -184,7 +197,9 @@ pub(crate) async fn scan_with_providers(
 ///   global defaults. `cfg.addons` `[addon provider:id]` overrides win over
 ///   everything.
 /// - Unclaimed folders become `zip:local:<folder>` pseudo-addons (manual,
-///   never auto-updated), named from the TOC title when present.
+///   never auto-updated), named from the TOC title when present. A folder
+///   owned by a managed row (matched now, or a row kept from before, e.g. by
+///   an offline scan) never gets a local row: one folder, one owner.
 /// - Managed addons whose folders are all gone from disk are dropped.
 pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppConfig) {
     let mut next: BTreeMap<String, AddonState> = BTreeMap::new();
@@ -198,6 +213,14 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
             pins.insert(f.to_lowercase(), ov);
         }
     }
+
+    // AF-IMP-2: take the previous rows up front: the matched pass reads them
+    // (including the rebind fallback below), and the unclaimed-folder pass and
+    // the keep pass read the same map, so all of them share one `previous`.
+    let mut previous: BTreeMap<String, AddonState> = std::mem::take(&mut store.addons);
+    // Detected source keys a pin rebinded away: their history moved onto the
+    // pinned row, so the old row must not survive as a second folder owner.
+    let mut rebound: std::collections::HashSet<String> = Default::default();
 
     for m in &report.matched {
         let base_key = AddonState::key(m.provider, &m.external_id);
@@ -213,7 +236,18 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| m.external_id.clone());
         let key = AddonState::key(provider, &external_id);
-        let old = store.addons.get(&key);
+        // AF-12 + AF-IMP-2: a pin rebinds the source to a new key. The user's
+        // history (channel/auto_update/ignored/installed file id, ...) lives on
+        // the row of the detected source, so the pinned row inherits it
+        // instead of starting from defaults (the old rebind silently dropped
+        // it, and the old row survived as a second owner of the same folders).
+        let mut old = previous.get(&key);
+        if old.is_none() && key != base_key {
+            old = previous.get(&base_key);
+            if old.is_some() {
+                rebound.insert(base_key.clone());
+            }
+        }
 
         let name = ov
             .and_then(|o| o.name.clone())
@@ -282,10 +316,49 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
         );
     }
 
+    // Folders present on disk according to this report (case-insensitive).
+    let disk: Vec<String> = report
+        .matched
+        .iter()
+        .flat_map(|m| m.folders.iter())
+        .chain(report.unmatched.iter().map(|f| &f.name))
+        .map(|f| f.to_lowercase())
+        .collect();
+
+    // Managed rows not refreshed by this report, whose folders are still on
+    // disk: kept (an offline scan resolves nothing, so the rows survive).
+    let mut survivors: Vec<String> = Vec::new();
+    for (key, state) in previous.iter() {
+        if next.contains_key(key) || rebound.contains(key) {
+            continue; // refreshed by this report, or rebinded away
+        }
+        let alive = state
+            .folders
+            .iter()
+            .any(|f| disk.contains(&f.to_lowercase()));
+        if state.folders.is_empty() || alive {
+            survivors.push(key.clone()); // folders not covered by this scan: keep
+        }
+    }
+
+    // AF-IMP-2: folder names already claimed by a managed row (from this
+    // report or a survivor). An offline scan matches nothing, so every folder
+    // lands in `unmatched`: creating `zip:local:<folder>` rows for folders a
+    // surviving managed row owns gave one folder two owners (and
+    // `folder_owners` first-wins picked an arbitrary one).
+    let mut owned: std::collections::HashSet<String> = next
+        .values()
+        .chain(survivors.iter().filter_map(|k| previous.get(k)))
+        .flat_map(|s| s.folders.iter().map(|f| f.to_lowercase()))
+        .collect();
+
     for f in &report.unmatched {
+        if owned.contains(&f.name.to_lowercase()) {
+            continue; // already owned by a managed addon: no local pseudo row
+        }
         let external_id = format!("local:{}", f.name);
         let key = AddonState::key(ProviderKind::Zip, &external_id);
-        let old = store.addons.get(&key);
+        let old = previous.get(&key);
         let name = f
             .toc
             .title
@@ -318,34 +391,36 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
                 pending_update: None,
             },
         );
+        owned.insert(f.name.to_lowercase());
     }
 
-    // Folders present on disk according to this report (case-insensitive).
-    let disk: Vec<String> = report
-        .matched
-        .iter()
-        .flat_map(|m| m.folders.iter())
-        .chain(report.unmatched.iter().map(|f| &f.name))
-        .map(|f| f.to_lowercase())
-        .collect();
-
-    let previous = std::mem::take(&mut store.addons);
-    for (key, state) in previous {
-        if next.contains_key(&key) {
-            continue; // refreshed from this report
+    for key in survivors {
+        if let Some(state) = previous.remove(&key) {
+            next.insert(key, state);
         }
-        let alive = state
-            .folders
-            .iter()
-            .any(|f| disk.contains(&f.to_lowercase()));
-        if state.folders.is_empty() || alive {
-            next.insert(key, state); // folders not covered by this scan: keep
-        }
-        // folders gone from disk → drop from the store
     }
+    // folders gone from disk → dropped with `previous`
 
     store.addons = next;
     store.last_scan = Some(report.scanned_at);
+}
+
+fn next_size(sizes: &std::collections::BTreeMap<String, u64>, folders: &[String]) -> u64 {
+    folders
+        .iter()
+        .map(|f| {
+            sizes
+                .get(f)
+                .or_else(|| {
+                    sizes
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(f))
+                        .map(|(_, v)| v)
+                })
+                .copied()
+                .unwrap_or(0)
+        })
+        .sum()
 }
 
 /// Filesystem watcher on the AddOns dir: debounced (1.5 s) create/modify/
@@ -660,6 +735,212 @@ mod tests {
             ov.installed_file_id.as_deref(),
             Some("rel-9"),
             "file id persists"
+        );
+    }
+
+    /// AF-IMP-2: an offline scan resolves nothing, so every folder lands in
+    /// `unmatched`. Folders owned by surviving managed rows must not also get
+    /// `zip:local:<folder>` rows: one folder, one owner.
+    #[tokio::test]
+    async fn offline_scan_does_not_duplicate_owners_of_managed_folders() {
+        let (_tmp, addons) = fixture();
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        let report = scan_with_providers(&offline_ctx(), &[], folders, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(report.matched.is_empty(), "offline: nothing resolves");
+        assert_eq!(report.unmatched.len(), 4);
+
+        let mut store = StateStore::default();
+        let mut managed = AddonState {
+            key: AddonState::key(ProviderKind::Curse, "2382"),
+            provider: ProviderKind::Curse,
+            external_id: "2382".into(),
+            name: "Alpha Addon".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["Alpha".into()],
+            fingerprints: vec![7],
+            installed_version: Some("1.0.0".into()),
+            installed_file_id: Some("file-9".into()),
+            size_bytes: 42,
+            channel: crate::types::Channel::Beta,
+            auto_update: false,
+            ignored: true,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: Some(123),
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        };
+        store.upsert(managed.clone());
+        // bundle row owning two folders, also on disk
+        managed.key = AddonState::key(ProviderKind::GitHub, "b/bundle");
+        managed.provider = ProviderKind::GitHub;
+        managed.external_id = "b/bundle".into();
+        managed.folders = vec!["Bundle".into(), "Bundle_Libs".into()];
+        store.upsert(managed);
+
+        apply_scan_report(&mut store, &report, &AppConfig::default());
+
+        assert!(
+            store.get(ProviderKind::Curse, "2382").is_some(),
+            "managed row survives the offline scan"
+        );
+        assert!(
+            store.get(ProviderKind::Zip, "local:Alpha").is_none(),
+            "no local row for a folder the managed row owns"
+        );
+        assert!(
+            store.get(ProviderKind::Zip, "local:Bundle").is_none(),
+            "no local rows for the bundle folders"
+        );
+        assert!(
+            store.get(ProviderKind::Zip, "local:Bundle_Libs").is_none(),
+            "no local rows for the bundle folders"
+        );
+        let junk = store
+            .get(ProviderKind::Zip, "local:Junk")
+            .expect("truly unmanaged folder gets a local row");
+        assert_eq!(junk.folders, vec!["Junk".to_string()]);
+        // one owner per folder in the ownership map
+        let owners = store.folder_owners();
+        assert_eq!(
+            owners["alpha"],
+            AddonState::key(ProviderKind::Curse, "2382")
+        );
+        assert_eq!(owners["junk"], "zip:local:Junk");
+    }
+
+    /// AF-IMP-2: a provider claim accepted for a folder is stored with the
+    /// folder name as it exists on disk, not the provider's casing.
+    #[tokio::test]
+    async fn provider_claims_keep_disk_casing() {
+        let (_tmp, addons) = fixture();
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        let mut mock = MockProvider {
+            kind: ProviderKind::Curse,
+            claims: vec!["alpha".into(), "BUNDLE".into()], // provider casing
+            requests: Arc::new(Mutex::new(vec![])),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        mock.claims.push("Bundle_Libs".into());
+        let report = scan_with_providers(&ctx(), &[&mock], folders, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
+        let m = &report.matched[0];
+        assert_eq!(
+            m.folders,
+            vec!["Alpha", "Bundle", "Bundle_Libs"],
+            "claims normalized to the disk folder names"
+        );
+        assert_eq!(report.unmatched.len(), 1);
+
+        // and after ingest, the store row + ownership map use disk casing
+        let mut store = StateStore::default();
+        apply_scan_report(&mut store, &report, &AppConfig::default());
+        let owners = store.folder_owners();
+        assert_eq!(
+            owners.keys().collect::<Vec<_>>().as_slice(),
+            ["alpha", "bundle", "bundle_libs", "junk"]
+        );
+        let st = store.get(ProviderKind::Curse, "42").unwrap();
+        assert_eq!(st.folders, vec!["Alpha", "Bundle", "Bundle_Libs"]);
+    }
+
+    /// AF-IMP-2: a source rebind (pin) inherits the user history of the
+    /// detected row, and the detected row does not linger as a second owner.
+    #[test]
+    fn pin_rebind_carries_over_history_and_leaves_one_owner() {
+        let mut cfg = AppConfig::default();
+        cfg.addons.insert(
+            "github:BigWigsMods/BigWigs".into(),
+            AddonOverride {
+                provider: Some(ProviderKind::GitHub),
+                external_id: Some("BigWigsMods/BigWigs".into()),
+                folders: vec!["BigWigs".into()],
+                pinned: true,
+                ..Default::default()
+            },
+        );
+        let report = ScanReport {
+            matched: vec![ScanMatch {
+                provider: ProviderKind::Curse,
+                external_id: "2382".into(),
+                folders: vec!["BigWigs".into()],
+                meta: RemoteMeta {
+                    provider: ProviderKind::Curse,
+                    external_id: "2382".into(),
+                    name: "BigWigs".into(),
+                    author: None,
+                    site_url: None,
+                    repo_url: None,
+                    description: None,
+                    icon_url: None,
+                    downloads: None,
+                    updated_at: None,
+                    files: vec![],
+                },
+                installed_version: Some("1.0".into()),
+            }],
+            unmatched: vec![],
+            scanned_at: 1,
+            folder_sizes: Default::default(),
+        };
+        let mut store = StateStore::default();
+        store.upsert(AddonState {
+            key: AddonState::key(ProviderKind::Curse, "2382"),
+            provider: ProviderKind::Curse,
+            external_id: "2382".into(),
+            name: "BigWigs".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["BigWigs".into()],
+            fingerprints: vec![7],
+            installed_version: Some("1.0".into()),
+            installed_file_id: Some("file-9".into()),
+            size_bytes: 10,
+            channel: crate::types::Channel::Beta,
+            auto_update: false,
+            ignored: true,
+            manual: true,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: Some(123),
+            provider_data: serde_json::json!({"k": 1}),
+            pending_update: None,
+        });
+
+        apply_scan_report(&mut store, &report, &cfg);
+
+        let st = store
+            .get(ProviderKind::GitHub, "BigWigsMods/BigWigs")
+            .expect("pinned row exists");
+        assert_eq!(
+            st.channel,
+            crate::types::Channel::Beta,
+            "channel survives the rebind"
+        );
+        assert!(!st.auto_update, "auto_update survives the rebind");
+        assert!(st.ignored, "ignored survives the rebind");
+        assert_eq!(
+            st.installed_file_id.as_deref(),
+            Some("file-9"),
+            "installed file id survives the rebind"
+        );
+        assert_eq!(st.last_checked, Some(123));
+        assert_eq!(st.fingerprints, vec![7]);
+        assert_eq!(
+            st.provider_data,
+            serde_json::json!({"k": 1}),
+            "provider data survives the rebind"
+        );
+        assert!(
+            store.get(ProviderKind::Curse, "2382").is_none(),
+            "the rebinded-away row is dropped: one owner per folder"
         );
     }
 
@@ -1043,22 +1324,4 @@ mod tests {
         }
         drop(handle); // Drop = stop, must not hang/panic
     }
-}
-
-fn next_size(sizes: &std::collections::BTreeMap<String, u64>, folders: &[String]) -> u64 {
-    folders
-        .iter()
-        .map(|f| {
-            sizes
-                .get(f)
-                .or_else(|| {
-                    sizes
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(f))
-                        .map(|(_, v)| v)
-                })
-                .copied()
-                .unwrap_or(0)
-        })
-        .sum()
 }
