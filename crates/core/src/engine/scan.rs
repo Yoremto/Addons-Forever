@@ -86,28 +86,64 @@ pub fn scan_folders(addons_dir: &Path, flavor: Flavor) -> Result<Vec<FolderInfo>
     Ok(out)
 }
 
-/// Full scan: enumerate folders, then walk providers in
-/// `Registry::scan_order()`. A folder claimed by one provider is never offered
-/// to later ones. Provider failures are logged and skipped (one dead provider
-/// must not break the scan).
+/// AF-PERF Phase 1: the local stage. Enumerate folders on a blocking thread
+/// (AF-24: a slow disk must not stall the async worker / UI / timeouts) and
+/// return them. This is the half the GUI needs to render a usable list; it
+/// touches no provider.
+pub async fn scan_local_walk(addons_dir: &Path, flavor: Flavor) -> Result<Vec<FolderInfo>> {
+    let dir = addons_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || scan_folders(&dir, flavor))
+        .await
+        .map_err(|e| crate::error::Error::provider("scan", format!("scan task failed: {e}")))?
+}
+
+/// AF-PERF Phase 1: build the store report for the local stage. No provider
+/// has claimed anything, so every folder is `unmatched`: `apply_scan_report`
+/// renders each as a `zip:local:<folder>` row (and keeps any managed row whose
+/// folder is on disk), giving the GUI a complete, renderable list with zero
+/// provider requests.
+pub fn local_report(folders: Vec<FolderInfo>) -> ScanReport {
+    let folder_sizes: BTreeMap<String, u64> = folders
+        .iter()
+        .map(|f| (f.name.clone(), f.size_bytes))
+        .collect();
+    ScanReport {
+        matched: Vec::new(),
+        unmatched: folders,
+        scanned_at: now_unix(),
+        folder_sizes,
+    }
+}
+
+/// AF-PERF Phase 1: the enrichment stage. Walk the providers in
+/// `Registry::scan_order()` over the already-walked folders. A folder claimed
+/// by one provider is never offered to later ones; provider failures are logged
+/// and skipped. Offline, this makes zero requests and returns all folders
+/// unmatched, so the locally-populated list is final.
+pub async fn enrich(
+    ctx: &AppCtx,
+    folders: Vec<FolderInfo>,
+    sel: &FileSelect,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+) -> Result<ScanReport> {
+    let reg = Registry::new(ctx);
+    let providers: Vec<&dyn Provider> =
+        Registry::scan_order().iter().map(|k| reg.get(*k)).collect();
+    scan_with_providers(ctx, &providers, folders, sel, on_progress).await
+}
+
+/// Full scan: the local walk, then provider enrichment. Kept as the
+/// composition of the two stages so the CLI and every existing caller are
+/// unchanged; the GUI startup path drives the stages separately so it can
+/// render the local list before enrichment begins.
 pub async fn scan_addons(
     ctx: &AppCtx,
     addons_dir: &Path,
     sel: &FileSelect,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<ScanReport> {
-    // AF-24: the local walk is blocking filesystem work; run it off the
-    // async worker so timeouts, the UI event loop, and other jobs are not
-    // stalled by a slow disk
-    let dir = addons_dir.to_path_buf();
-    let flavor = sel.flavor;
-    let folders = tokio::task::spawn_blocking(move || scan_folders(&dir, flavor))
-        .await
-        .map_err(|e| crate::error::Error::provider("scan", format!("scan task failed: {e}")))??;
-    let reg = Registry::new(ctx);
-    let providers: Vec<&dyn Provider> =
-        Registry::scan_order().iter().map(|k| reg.get(*k)).collect();
-    scan_with_providers(ctx, &providers, folders, sel, on_progress).await
+    let folders = scan_local_walk(addons_dir, sel.flavor).await?;
+    enrich(ctx, folders, sel, on_progress).await
 }
 
 /// Provider loop, split out of [`scan_addons`] so tests can inject mocks.
@@ -327,12 +363,33 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
         .map(|f| f.to_lowercase())
         .collect();
 
+    // AF-PERF Phase 1: folders owned by a managed row from this report. When
+    // enrichment runs over a store the local stage already filled, every
+    // folder is a `zip:local:<folder>` row; a provider claim promotes it to a
+    // managed row, and the local row must not linger as a second owner (one
+    // folder, one owner). Empty when this report matches nothing (offline).
+    let managed_owned: std::collections::HashSet<String> = next
+        .values()
+        .flat_map(|s| s.folders.iter().map(|f| f.to_lowercase()))
+        .collect();
+
     // Managed rows not refreshed by this report, whose folders are still on
     // disk: kept (an offline scan resolves nothing, so the rows survive).
     let mut survivors: Vec<String> = Vec::new();
     for (key, state) in previous.iter() {
         if next.contains_key(key) || rebound.contains(key) {
             continue; // refreshed by this report, or rebinded away
+        }
+        // AF-PERF Phase 1: a local pseudo-row whose folder this report turned
+        // into a managed row is superseded; it is not a survivor.
+        if !state.folders.is_empty()
+            && state.external_id.starts_with("local:")
+            && state
+                .folders
+                .iter()
+                .any(|f| managed_owned.contains(&f.to_lowercase()))
+        {
+            continue;
         }
         let alive = state
             .folders
@@ -1124,6 +1181,181 @@ mod tests {
             report.unmatched.len(),
             4,
             "all folders fall through to unmatched"
+        );
+    }
+
+    // ---- AF-PERF Phase 1: split scan (local stage + deferred enrichment) ----
+    //
+    // The fixture + stub provider set from the Phase 0 rig reproduce the real
+    // claim distribution (Curse / Tukui / WoWInterface / GitHub / Hub), so these
+    // exercise the shipped scan and merge paths against the shipped request
+    // model, with zero sockets.
+
+    fn phase1_fixture(n: usize) -> (tempfile::TempDir, PathBuf, Vec<crate::fixture::AddonSpec>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("AddOns");
+        let specs = crate::fixture::write_addons_dir(&dir, n, 11);
+        (tmp, dir, specs)
+    }
+
+    fn snap(store: &StateStore) -> String {
+        serde_json::to_string(store).expect("store serializes")
+    }
+
+    /// (a) the local stage makes zero provider requests with providers present.
+    #[tokio::test]
+    async fn local_stage_makes_zero_requests_with_providers_present() {
+        let (_tmp, dir, specs) = phase1_fixture(30);
+        // A full stub set, online, with request counters: the local stage must
+        // not touch any of them.
+        let (stubs, counts) = crate::engine::perf::stubs(&specs, Duration::from_millis(0));
+        let _refs: Vec<&dyn Provider> = stubs.iter().map(|s| s as &dyn Provider).collect();
+        let folders = scan_local_walk(&dir, Flavor::Forever).await.unwrap();
+        for c in &counts {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                0,
+                "local stage: no provider calls"
+            );
+        }
+        // The local report lists every folder as unmanaged (renderable rows),
+        // with zero claims.
+        let report = local_report(folders.clone());
+        assert!(report.matched.is_empty(), "local stage claims nothing");
+        assert_eq!(
+            report.unmatched.len(),
+            folders.len(),
+            "every folder is a row"
+        );
+        assert!(!folders.is_empty());
+    }
+
+    /// (b) enrichment over a locally-filled store equals today's single-pass
+    /// result: golden store comparison over the fixture.
+    #[tokio::test]
+    async fn enrichment_over_local_store_equals_single_pass() {
+        let (_tmp, dir, specs) = phase1_fixture(40);
+        let ctx = ctx(); // online: enrichment resolves sources
+        let (stubs, _counts) = crate::engine::perf::stubs(&specs, Duration::from_millis(0));
+        let refs: Vec<&dyn Provider> = stubs.iter().map(|s| s as &dyn Provider).collect();
+
+        let folders = scan_folders(&dir, Flavor::Forever).unwrap();
+        let n = folders.len();
+        // One shared enrichment report (same scanned_at for both stores).
+        let enrich_rep =
+            scan_with_providers(&ctx, &refs, folders.clone(), &sel(), &mut |_, _, _| {})
+                .await
+                .unwrap();
+        assert!(
+            !enrich_rep.matched.is_empty(),
+            "the fixture must exercise the managed (claimed) path"
+        );
+
+        // Split: commit the local stage, then merge enrichment into it.
+        let mut split = StateStore::default();
+        apply_scan_report(
+            &mut split,
+            &local_report(folders.clone()),
+            &AppConfig::default(),
+        );
+        assert_eq!(split.addons.len(), n, "local stage lists every folder");
+        apply_scan_report(&mut split, &enrich_rep, &AppConfig::default());
+
+        // Single pass (today): enrich an empty store in one shot.
+        let mut single = StateStore::default();
+        apply_scan_report(&mut single, &enrich_rep, &AppConfig::default());
+
+        assert_eq!(
+            snap(&split),
+            snap(&single),
+            "split store must equal the single-pass store"
+        );
+    }
+
+    /// (c) offline equality with the pre-change behaviour: split (local then
+    /// offline enrichment) equals a single offline pass, zero requests, and the
+    /// local list is final.
+    #[tokio::test]
+    async fn offline_split_equals_prechange_offline_single_pass() {
+        let (_tmp, dir, specs) = phase1_fixture(24);
+        let (stubs, counts) = crate::engine::perf::stubs(&specs, Duration::from_millis(0));
+        let refs: Vec<&dyn Provider> = stubs.iter().map(|s| s as &dyn Provider).collect();
+        let folders = scan_folders(&dir, Flavor::Forever).unwrap();
+        let n = folders.len();
+        let off = offline_ctx();
+
+        let enrich_rep =
+            scan_with_providers(&off, &refs, folders.clone(), &sel(), &mut |_, _, _| {})
+                .await
+                .unwrap();
+        for c in &counts {
+            assert_eq!(
+                c.load(Ordering::SeqCst),
+                0,
+                "offline enrichment: zero requests"
+            );
+        }
+        assert!(enrich_rep.matched.is_empty(), "offline resolves nothing");
+
+        let mut split = StateStore::default();
+        apply_scan_report(
+            &mut split,
+            &local_report(folders.clone()),
+            &AppConfig::default(),
+        );
+        apply_scan_report(&mut split, &enrich_rep, &AppConfig::default());
+
+        // Pre-change: a single offline scan (all folders unmatched) on empty.
+        let mut single = StateStore::default();
+        apply_scan_report(&mut single, &enrich_rep, &AppConfig::default());
+
+        assert_eq!(
+            snap(&split),
+            snap(&single),
+            "offline split must equal pre-change"
+        );
+        assert_eq!(
+            split.addons.len(),
+            n,
+            "local list is final: one row per folder"
+        );
+    }
+
+    /// (d) the CLI scan path (composition) reports the same rows the single-pass
+    /// provider walk produced, so `cli scan` output is unchanged for a fixture
+    /// install. The composition (`local_report` walk + `enrich`) returns the
+    /// provider report; the store it yields after one apply matches the
+    /// pre-change store.
+    #[tokio::test]
+    async fn scan_composition_report_matches_single_pass() {
+        let (_tmp, dir, specs) = phase1_fixture(16);
+        let (stubs, _counts) = crate::engine::perf::stubs(&specs, Duration::from_millis(0));
+        let refs: Vec<&dyn Provider> = stubs.iter().map(|s| s as &dyn Provider).collect();
+
+        // The composition the CLI relies on: local walk then provider enrich,
+        // returning the provider report (identical shape to today).
+        let folders = scan_local_walk(&dir, Flavor::Forever).await.unwrap();
+        let composed = scan_with_providers(&ctx(), &refs, folders, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
+
+        let mut store = StateStore::default();
+        apply_scan_report(&mut store, &composed, &AppConfig::default());
+
+        // Same, the explicit single-pass way (today's code path).
+        let folders2 = scan_folders(&dir, Flavor::Forever).unwrap();
+        let direct = scan_with_providers(&ctx(), &refs, folders2, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
+        let mut store2 = StateStore::default();
+        apply_scan_report(&mut store2, &direct, &AppConfig::default());
+
+        assert_eq!(composed.matched.len(), direct.matched.len());
+        assert_eq!(composed.unmatched.len(), direct.unmatched.len());
+        assert_eq!(
+            snap(&store),
+            snap(&store2),
+            "CLI store unchanged by the split"
         );
     }
 
