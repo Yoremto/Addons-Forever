@@ -28,6 +28,9 @@ pub struct AppConfig {
     pub ui: UiSection,
     /// Per-addon overrides, keyed `provider:external_id`.
     pub addons: BTreeMap<String, AddonOverride>,
+    /// AF-PERF Phase 2: remembered per-folder source bindings (Hub name-search
+    /// results). Bounded by [`AppConfig::MAX_HINTS`]; keyed by folder name.
+    pub hints: BTreeMap<String, FolderHint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,7 +80,16 @@ pub struct UpdatesSection {
     pub channel: Channel,
     /// Keep one `.bak` copy of replaced addon folders.
     pub keep_backups: bool,
+    /// AF-PERF Phase 2: freshness window for a background (startup / periodic)
+    /// update check. An addon whose `last_checked` is inside this window is not
+    /// re-fetched: a repeated startup on an unchanged install approaches
+    /// `O(providers)` requests, not `O(addons)`. An explicit user Check /
+    /// CheckKeys always bypasses it. Default 720 minutes (12 hours).
+    pub check_ttl_minutes: u32,
 }
+
+/// Documented default for `[updates] check_ttl_minutes`.
+pub const DEFAULT_CHECK_TTL_MINUTES: u32 = 720;
 
 impl Default for UpdatesSection {
     fn default() -> Self {
@@ -87,8 +99,19 @@ impl Default for UpdatesSection {
             interval_minutes: 360,
             channel: Channel::Stable,
             keep_backups: true,
+            check_ttl_minutes: DEFAULT_CHECK_TTL_MINUTES,
         }
     }
+}
+
+/// AF-PERF Phase 2: a remembered provider binding for one AddOns folder, so
+/// a Hub per-folder name search resolves once and repeats nothing on the next
+/// startup. Portable-ini-only (`[hint <folder>]` sections), round-trip tested,
+/// and bounded (`AppConfig::MAX_HINTS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderHint {
+    pub provider: ProviderKind,
+    pub external_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,6 +247,11 @@ impl AppConfig {
         dir.join("addons-forever.ini")
     }
 
+    /// AF-PERF Phase 2: upper bound on `[hint <folder>]` sections kept in the
+    /// ini, so the cache stays small and portable. Beyond it the oldest
+    /// (alphabetically last, since the map is a BTreeMap) are dropped on save.
+    pub const MAX_HINTS: usize = 4000;
+
     /// Load, creating a default file on first run. Missing sections fall back to
     /// defaults; a corrupt file is an error (so the user notices).
     pub fn load(path: &Path) -> Result<Self> {
@@ -272,6 +300,11 @@ impl AppConfig {
             "interval_minutes",
             &self.updates.interval_minutes.to_string(),
         );
+        kv(
+            &mut s,
+            "check_ttl_minutes",
+            &self.updates.check_ttl_minutes.to_string(),
+        );
         kv(&mut s, "channel", self.updates.channel.as_str());
         kv_bool(&mut s, "keep_backups", self.updates.keep_backups);
         s.push('\n');
@@ -308,6 +341,15 @@ impl AppConfig {
             }
             kv_opt(&mut s, "installed_file_id", o.installed_file_id.as_deref());
             kv_opt(&mut s, "installed_version", o.installed_version.as_deref());
+            s.push('\n');
+        }
+        // AF-PERF Phase 2: bounded per-folder source hints (Hub name-search
+        // results). Written after `[addon]`; a section name with no space in
+        // the `hint` prefix is a folder name (may contain spaces / colons).
+        for (folder, h) in self.hints.iter().take(Self::MAX_HINTS) {
+            s.push_str(&format!("[hint {folder}]\n"));
+            kv(&mut s, "provider", h.provider.as_str());
+            kv(&mut s, "external_id", &h.external_id);
             s.push('\n');
         }
         s
@@ -401,6 +443,13 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
         {
             cfg.updates.interval_minutes = v.clamp(5, 7 * 24 * 60);
         }
+        if let Some(v) = s
+            .get("check_ttl_minutes")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            // 0 disables the freshness window (every background check refetches)
+            cfg.updates.check_ttl_minutes = v.min(60 * 24 * 30);
+        }
         if let Some(v) = s.get("channel").and_then(Channel::parse) {
             cfg.updates.channel = v;
         }
@@ -443,6 +492,34 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
         }
     }
     for (name, s) in ini.iter() {
+        // AF-PERF Phase 2: [hint <folder>] = a remembered per-folder source.
+        if let Some(folder) = name
+            .filter(|n| n.starts_with("hint "))
+            .map(|n| &n["hint ".len()..])
+        {
+            let folder = folder.to_string();
+            if folder.trim().is_empty() {
+                continue;
+            }
+            let Some(provider) = s.get("provider").and_then(ProviderKind::parse) else {
+                continue;
+            };
+            let Some(external_id) = s
+                .get("external_id")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            else {
+                continue;
+            };
+            cfg.hints.insert(
+                folder,
+                FolderHint {
+                    provider,
+                    external_id,
+                },
+            );
+            continue;
+        }
         let Some(rest) = name.filter(|n| n.starts_with("addon ")) else {
             continue;
         };
@@ -661,6 +738,77 @@ mod tests {
         cfg2.app.self_update = true;
         let ini2 = Ini::load_from_str_noescape(&cfg2.to_ini_text()).unwrap();
         assert!(cfg_from_ini(&ini2).unwrap().app.self_update);
+    }
+
+    /// AF-PERF Phase 2: the new `[updates] check_ttl_minutes` key round-trips,
+    /// has the documented default, and clamps an out-of-range value.
+    #[test]
+    fn check_ttl_minutes_roundtrip_and_default() {
+        assert_eq!(
+            AppConfig::default().updates.check_ttl_minutes,
+            DEFAULT_CHECK_TTL_MINUTES
+        );
+        let mut cfg = AppConfig::default();
+        cfg.updates.check_ttl_minutes = 90;
+        let ini = Ini::load_from_str_noescape(&cfg.to_ini_text()).unwrap();
+        assert_eq!(cfg_from_ini(&ini).unwrap().updates.check_ttl_minutes, 90);
+        // a custom value round-trips through the file, not just in memory
+        let dir = std::env::temp_dir().join(format!("fa-cfg-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = AppConfig::config_path(&dir);
+        cfg.save(&p).unwrap();
+        assert_eq!(AppConfig::load(&p).unwrap().updates.check_ttl_minutes, 90);
+        // an explicit 0 disables the window and survives
+        let ini0 = Ini::load_from_str("[updates]\ncheck_ttl_minutes = 0\n").unwrap();
+        assert_eq!(cfg_from_ini(&ini0).unwrap().updates.check_ttl_minutes, 0);
+        // a huge value clamps to the 30-day ceiling
+        let ini_big = Ini::load_from_str("[updates]\ncheck_ttl_minutes = 99999999\n").unwrap();
+        assert_eq!(
+            cfg_from_ini(&ini_big).unwrap().updates.check_ttl_minutes,
+            60 * 24 * 30
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// AF-PERF Phase 2: bounded `[hint <folder>]` sections round-trip, keep a
+    /// folder name with spaces and a colon, and stay ini-only (no extra file).
+    #[test]
+    fn hint_sections_roundtrip_and_are_bounded() {
+        let mut cfg = AppConfig::default();
+        cfg.hints.insert(
+            "Details".into(),
+            FolderHint {
+                provider: ProviderKind::WowUpHub,
+                external_id: "42".into(),
+            },
+        );
+        cfg.hints.insert(
+            "Foo Bar:Baz".into(),
+            FolderHint {
+                provider: ProviderKind::Curse,
+                external_id: "2382".into(),
+            },
+        );
+        let ini = Ini::load_from_str_noescape(&cfg.to_ini_text()).unwrap();
+        let back = cfg_from_ini(&ini).unwrap();
+        assert_eq!(cfg.hints, back.hints, "hints round-trip exactly");
+        assert_eq!(back.hints["Details"].external_id, "42");
+        assert_eq!(back.hints["Foo Bar:Baz"].provider, ProviderKind::Curse);
+
+        // bounded: a save never writes more than MAX_HINTS sections
+        let mut big = AppConfig::default();
+        for i in 0..(AppConfig::MAX_HINTS + 500) {
+            big.hints.insert(
+                format!("F{i:05}"),
+                FolderHint {
+                    provider: ProviderKind::WowUpHub,
+                    external_id: i.to_string(),
+                },
+            );
+        }
+        let text = big.to_ini_text();
+        let n = text.matches("\n[hint ").count() + usize::from(text.starts_with("[hint "));
+        assert_eq!(n, AppConfig::MAX_HINTS, "hints are capped on save");
     }
 
     #[test]
