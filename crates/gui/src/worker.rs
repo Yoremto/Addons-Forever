@@ -511,7 +511,52 @@ impl Worker {
                 total,
             });
         };
-        let fut = scan::scan_addons(&self.ctx, &dir, &sel, &mut progress);
+        // AF-PERF Phase 1: render the list from local data first, then enrich.
+        // The local walk is the only step the list needs; committing it and
+        // emitting state before the provider pass means rows appear at the
+        // local-walk time, not at chain end.
+        let walk = scan::scan_local_walk(&dir, sel.flavor);
+        let folders = match tokio::time::timeout(std::time::Duration::from_secs(120), walk).await {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                self.log(format!("scan failed: {e}"));
+                let _ = self.ev.send(Ev::Failed {
+                    key: String::new(),
+                    msg: format!("Scan: {e}"),
+                });
+                return;
+            }
+            Err(_) => {
+                self.log("scan timed out");
+                let _ = self.ev.send(Ev::Failed {
+                    key: String::new(),
+                    msg: "Scan timed out after 120s (folder unreadable)".into(),
+                });
+                return;
+            }
+        };
+        if my_gen != self.gen {
+            self.log("scan superseded by a newer one; result dropped");
+            return;
+        }
+        scan::apply_scan_report(
+            &mut self.store,
+            &scan::local_report(folders.clone()),
+            &self.cfg,
+        );
+        self.save_state();
+        let local_rows = self.store.addons.len();
+        self.log(format!(
+            "{local_rows} addons listed from disk; resolving sources"
+        ));
+        // AF-PERF Phase 1: enrichment pending, exposed as the job/phase string
+        // the GUI has today (the real progress UI is Phase 3).
+        let _ = self.ev.send(Ev::ScanProgress {
+            folder: "resolving addon sources".into(),
+            done: 0,
+            total: 1,
+        });
+        let fut = scan::enrich(&self.ctx, folders, &sel, &mut progress);
         match tokio::time::timeout(std::time::Duration::from_secs(120), fut).await {
             Ok(Ok(report)) => {
                 if my_gen != self.gen {
@@ -2177,6 +2222,19 @@ mod startup_profile {
         file_bytes: usize,
         check_on_startup: bool,
     ) -> Harness {
+        boot_with(addons, files, file_bytes, check_on_startup, true).await
+    }
+
+    /// `offline` selects the AF-IMP-1 gate. Online, the enrichment stage walks
+    /// the real providers (unreachable in the sandbox, so they fail fast): the
+    /// list is committed by the local walk before that walk runs.
+    async fn boot_with(
+        addons: usize,
+        files: usize,
+        file_bytes: usize,
+        check_on_startup: bool,
+        offline: bool,
+    ) -> Harness {
         let tmp = tempfile::tempdir().expect("tempdir");
         let data_dir = tmp.path().join("data");
         let addons_dir = tmp.path().join("AddOns");
@@ -2187,7 +2245,7 @@ mod startup_profile {
         cfg.app.addons_dir = Some(addons_dir.display().to_string());
         cfg.app.auto_detect = false;
         cfg.app.flavor = Flavor::Forever;
-        cfg.network.offline = true; // AF-IMP-1 gate: zero requests
+        cfg.network.offline = offline; // AF-IMP-1 gate: zero requests
         cfg.ui.scan_on_start = true;
         cfg.updates.check_on_startup = check_on_startup;
         cfg.updates.auto_update = false;
@@ -2319,10 +2377,9 @@ mod startup_profile {
         assert_eq!(t.rows_at_list, 12, "every fixture folder is a row");
     }
 
-    /// Phase 1 target: the list renders off local data, before the network
-    /// enrichment (provider scan) settles.
+    /// Phase 1: the list renders off local data, before the provider
+    /// enrichment settles. CI test (AF-PERF Phase 1 acceptance).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "AF-PERF Phase 1 target: render from the local walk, enrich later"]
     async fn list_renders_before_the_scan_enrichment_settles() {
         let mut h = boot(60, 20, 16_000, false).await;
         let t = timeline(&mut h, None, Duration::from_secs(120)).await;
@@ -2379,6 +2436,40 @@ mod startup_profile {
                 t.total()
             );
             assert!(t.t_list.is_some(), "fixture {n}: no rows");
+        }
+    }
+
+    /// The startup timeline with enrichment enabled (online). Providers are
+    /// unreachable in the sandbox, so the enrichment stage fails fast; the point
+    /// is the ORDER: the local walk commits the list, then enrichment runs.
+    /// This is the shape that turns a 466 s online chain (241 ms local walk +
+    /// provider scan + check, modelled by `perf::profile_startup`) into a list
+    /// at the local-walk time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "AF-PERF profiling measurement (online enrichment): --ignored --nocapture"]
+    async fn profile_worker_startup_timeline_online() {
+        println!("\nAF-PERF worker startup timeline (online enrichment, unreachable providers)\n");
+        println!(
+            "{:>7} {:>10} {:>12} {:>12}  rows are local",
+            "addons", "rows @", "first rows", "scan done"
+        );
+        for (n, files, bytes) in [(25usize, 6usize, 8_000usize), (100, 20, 16_000)] {
+            let mut h = boot_with(n, files, bytes, true, false).await;
+            let t = timeline(&mut h, None, Duration::from_secs(60)).await;
+            let list = t.t_list.expect("rows arrive");
+            let done = t.t_scan_done.expect("scan settles");
+            println!(
+                "{:>7} {:>10} {:>12.1?} {:>12.1?}  {} (list before enrichment: {list:?} < {done:?})",
+                n,
+                t.rows_at_list,
+                list,
+                done,
+                t.rows_at_list == n,
+            );
+            assert!(
+                list < done,
+                "list renders before enrichment settles: {list:?} vs {done:?}"
+            );
         }
     }
 }
