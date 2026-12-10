@@ -686,6 +686,37 @@ impl Worker {
         ));
     }
 
+    /// AF-PERF Phase 2: remember the per-folder source bindings produced by a
+    /// scan in the ini's `[hint <folder>]` sections, so the next startup binds
+    /// them locally (zero Hub name searches). Portable-ini-only, bounded.
+    fn merge_hints(&mut self, report: &scan::ScanReport) {
+        use addons_forever_core::config::FolderHint;
+        use addons_forever_core::types::ProviderKind;
+        let mut c = (*self.cfg).clone();
+        let mut changed = false;
+        for m in &report.matched {
+            if m.provider == ProviderKind::Zip {
+                continue; // local pseudo-addons are not a remote source to hint
+            }
+            for folder in &m.folders {
+                let entry = c.hints.entry(folder.clone()).or_insert(FolderHint {
+                    provider: m.provider,
+                    external_id: m.external_id.clone(),
+                });
+                if entry.provider != m.provider || entry.external_id != m.external_id {
+                    *entry = FolderHint {
+                        provider: m.provider,
+                        external_id: m.external_id.clone(),
+                    };
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.cfg = Arc::new(c);
+        }
+    }
+
     /// AF-PERF Phase 2: cancel the running enrichment/check. The command loop
     /// stays responsive; the in-flight job sees the flag at its next provider
     /// boundary and its (partial) result is dropped by the generation guard.
@@ -1464,7 +1495,9 @@ async fn run_enrich(
             let reg = Registry::new(&ctx);
             let refs: Vec<&dyn Provider> =
                 Registry::scan_order().iter().map(|k| reg.get(*k)).collect();
-            scan::enrich_with_providers(&ctx, &refs, folders, &sel, &mut progress, &cancel).await
+            // AF-PERF Phase 2: bind hinted folders first (zero requests), so a
+            // Hub name search runs only for folders with no known source.
+            scan::enrich_with_hints(&ctx, &refs, folders, &sel, &mut progress, &cancel).await
         }
     };
     match tokio::time::timeout(std::time::Duration::from_secs(180), fut).await {
@@ -1880,6 +1913,7 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
             } else {
                 w.pending_folders = folders.clone();
                 scan::apply_scan_report(&mut w.store, &report, &w.cfg);
+                w.merge_hints(&report);
                 w.save_state();
                 let resolved = report.matched.len();
                 let unresolved = report.unmatched.len();
