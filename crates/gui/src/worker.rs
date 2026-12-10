@@ -2135,3 +2135,250 @@ mod tests {
         assert_eq!(reloaded.ui.window_w, 1200.0);
     }
 }
+
+/// AF-PERF Phase 0: end-to-end startup timeline through the REAL worker.
+///
+/// `run()` is the production startup path (worker.rs:1401): seeded store ->
+/// scan -> check -> the command loop. This harness drives it against a
+/// synthetic AddOns folder with the offline gate on (zero network, so the
+/// measurement is the local half of the chain) and timestamps the events the
+/// GUI renders from. Two things matter for the owner complaint:
+///
+/// * when the addon list becomes renderable (the GUI has rows to act on), and
+/// * when a user command sent during startup is actually processed.
+///
+/// The local walk is made heavy (`file_bytes`) so event ORDER is observable
+/// rather than a race: with ~100 folders of a few hundred KB the inline scan
+/// takes long enough that "queued behind the chain" and "processed
+/// concurrently" are far apart in time.
+#[cfg(test)]
+mod startup_profile {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::mpsc;
+
+    use addons_forever_core::config::AppConfig;
+    use addons_forever_core::fixture;
+    use addons_forever_core::flavor::Flavor;
+
+    use super::{run, Cmd, Ev};
+
+    struct Harness {
+        cmd_tx: mpsc::UnboundedSender<Cmd>,
+        ev_rx: mpsc::UnboundedReceiver<Ev>,
+        _tmp: tempfile::TempDir,
+    }
+
+    /// Boot the real worker against a synthetic installation.
+    async fn boot(
+        addons: usize,
+        files: usize,
+        file_bytes: usize,
+        check_on_startup: bool,
+    ) -> Harness {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let addons_dir = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        fixture::write_addons_dir_opts(&addons_dir, addons, 11, files, file_bytes);
+
+        let mut cfg = AppConfig::default();
+        cfg.app.addons_dir = Some(addons_dir.display().to_string());
+        cfg.app.auto_detect = false;
+        cfg.app.flavor = Flavor::Forever;
+        cfg.network.offline = true; // AF-IMP-1 gate: zero requests
+        cfg.ui.scan_on_start = true;
+        cfg.updates.check_on_startup = check_on_startup;
+        cfg.updates.auto_update = false;
+        let path = AppConfig::config_path(&data_dir);
+        cfg.save(&path).expect("save ini");
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Ev>();
+        let addons_dir_parent = data_dir.clone();
+        // Same shape as `worker_main`: the worker owns a runtime on its own
+        // thread (the startup future is not `Send`, exactly like production).
+        let worker_tx = cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("profile-worker".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("profile runtime");
+                rt.block_on(run(
+                    worker_tx,
+                    &mut cmd_rx,
+                    &ev_tx,
+                    Arc::new(cfg),
+                    addons_dir_parent,
+                    "profile",
+                    None,
+                ));
+            })
+            .expect("spawn profile worker");
+        Harness {
+            cmd_tx,
+            ev_rx,
+            _tmp: tmp,
+        }
+    }
+
+    /// Timestamped event stream until the startup chain settles.
+    #[derive(Debug, Default)]
+    struct Timeline {
+        /// First `Ev::State` carrying rows the GUI can render.
+        t_list: Option<Duration>,
+        t_scan_done: Option<Duration>,
+        t_check_done: Option<Duration>,
+        t_user_cmd: Option<Duration>,
+        rows_at_list: usize,
+        logs: Vec<String>,
+    }
+
+    impl Timeline {
+        fn total(&self) -> Duration {
+            self.t_check_done
+                .or(self.t_scan_done)
+                .unwrap_or(Duration::ZERO)
+        }
+    }
+
+    /// Drive one startup, optionally sending a user command the moment the
+    /// list is renderable, and timestamp the events.
+    async fn timeline(h: &mut Harness, user_cmd: Option<Cmd>, budget: Duration) -> Timeline {
+        let t0 = Instant::now();
+        let mut out = Timeline::default();
+        let mut sent_at: Option<Duration> = None;
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(t0 + budget));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                ev = h.ev_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    let at = t0.elapsed();
+                    match ev {
+                        Ev::State { addons } => {
+                            if out.t_list.is_none() && !addons.is_empty() {
+                                out.t_list = Some(at);
+                                out.rows_at_list = addons.len();
+                                // the moment the GUI has rows, a user acts
+                                if let Some(cmd) = user_cmd.clone() {
+                                    h.cmd_tx.send(cmd).expect("send user cmd");
+                                    sent_at = Some(at);
+                                }
+                            }
+                        }
+                        Ev::ScanDone { .. } => {
+                            out.t_scan_done = Some(at);
+                        }
+                        Ev::CheckDone { .. } => {
+                            out.t_check_done = Some(at);
+                        }
+                        Ev::Log { line } => out.logs.push(line),
+                        _ => {}
+                    }
+                }
+            }
+            // a user command is answered by the next CheckDone after it is sent
+            if sent_at.is_some() && out.t_user_cmd.is_none() && out.t_check_done > sent_at {
+                out.t_user_cmd = out.t_check_done;
+            }
+            let chain_settled =
+                out.t_scan_done.is_some() && out.t_check_done.is_some() && out.t_list.is_some();
+            if chain_settled && (user_cmd.is_none() || out.t_user_cmd.is_some()) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// A user action issued the moment the list is visible gets answered, and
+    /// the offline startup chain settles: the invariant both today's code and
+    /// the AF-PERF redesign must satisfy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_startup_settles_and_answers_a_user_action() {
+        let mut h = boot(12, 3, 4_000, true).await;
+        let probe = Cmd::CheckKeys(vec!["zip:local:AdvancedLocks".into()]);
+        let t = tokio::time::timeout(
+            Duration::from_secs(60),
+            timeline(&mut h, Some(probe), Duration::from_secs(55)),
+        )
+        .await
+        .expect("startup chain settles");
+        assert!(t.t_list.is_some(), "the GUI gets rows: {:?}", t.logs);
+        assert!(t.t_scan_done.is_some(), "the scan finishes");
+        assert!(
+            t.t_user_cmd.is_some(),
+            "the user's check is answered, got {:?}",
+            t.logs
+        );
+        assert_eq!(t.rows_at_list, 12, "every fixture folder is a row");
+    }
+
+    /// Phase 1 target: the list renders off local data, before the network
+    /// enrichment (provider scan) settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "AF-PERF Phase 1 target: render from the local walk, enrich later"]
+    async fn list_renders_before_the_scan_enrichment_settles() {
+        let mut h = boot(60, 20, 16_000, false).await;
+        let t = timeline(&mut h, None, Duration::from_secs(120)).await;
+        let list = t.t_list.expect("rows arrive");
+        let done = t.t_scan_done.expect("scan settles");
+        assert!(
+            list < done,
+            "rows must be renderable before the chain ends: list {list:?} vs done {done:?}"
+        );
+    }
+
+    /// Phase 2 target: a user command sent during the startup chain is
+    /// processed immediately, not queued behind the chain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "AF-PERF Phase 2 target: user action > background enrichment"]
+    async fn user_action_is_not_queued_behind_the_startup_chain() {
+        let mut h = boot(60, 20, 16_000, false).await;
+        let probe = Cmd::CheckKeys(vec!["zip:local:AdvancedLocks".into()]);
+        let t = timeline(&mut h, Some(probe), Duration::from_secs(120)).await;
+        let list = t.t_list.expect("rows arrive");
+        let ack = t.t_user_cmd.expect("user command answered");
+        let done = t.t_scan_done.expect("scan settles");
+        assert!(
+            ack < done,
+            "the user action must not wait for the startup chain: ack {ack:?} vs chain end {done:?}"
+        );
+        assert!(
+            ack.as_secs_f64() < list.as_secs_f64() + 5.0,
+            "the user action is answered promptly after it is sent: ack {ack:?}, list {list:?}"
+        );
+    }
+
+    /// The startup timeline table (offline). Baseline for AF-PERF.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "AF-PERF profiling measurement: --ignored --nocapture"]
+    async fn profile_worker_startup_timeline() {
+        println!("\nAF-PERF worker startup timeline (offline, zero requests)\n");
+        println!(
+            "{:>7} {:>10} {:>12} {:>12}",
+            "addons", "rows @", "first rows", "chain done"
+        );
+        for (n, files, bytes) in [
+            (25usize, 6usize, 8_000usize),
+            (100, 20, 16_000),
+            (300, 20, 16_000),
+        ] {
+            let mut h = boot(n, files, bytes, true).await;
+            let t = timeline(&mut h, None, Duration::from_secs(180)).await;
+            println!(
+                "{:>7} {:>10} {:>12.1?} {:>12.1?}",
+                n,
+                t.rows_at_list,
+                t.t_list.unwrap_or_default(),
+                t.total()
+            );
+            assert!(t.t_list.is_some(), "fixture {n}: no rows");
+        }
+    }
+}
