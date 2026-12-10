@@ -317,6 +317,21 @@ pub trait Provider: Send + Sync {
         sel: &FileSelect,
     ) -> Result<SearchPage>;
 
+    /// The direct download URL for one file, fetched **lazily** at download
+    /// time (AF-PERF-c). Providers whose metadata already carries the URL
+    /// (every provider except CurseForge, which hides it behind a per-file
+    /// endpoint) return it untouched — zero extra requests. CurseForge resolves
+    /// the single file about to be downloaded, so a scan/check never pays for
+    /// URL resolution. The install/download path is the only caller.
+    async fn resolve_download_url(
+        &self,
+        _ctx: &AppCtx,
+        _meta: &RemoteMeta,
+        file: &RemoteFile,
+    ) -> Result<String> {
+        Ok(file.url.clone())
+    }
+
     /// Changelog text for a file (markdown/html as provided).
     async fn changelog(
         &self,

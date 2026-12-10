@@ -471,6 +471,10 @@ fn snapshot_dir(tmp: &Path, key: &str) -> PathBuf {
 /// (per-byte cap intact); the old code kept a full in-RAM copy *and* the
 /// temp file, installing from RAM and deleting the file at the end. The
 /// caller owns the staged file and must remove it.
+///
+/// AF-PERF-c: this is the single place a download URL is ever resolved —
+/// lazily, for exactly the file about to be downloaded. A scan/check never
+/// pays for URL resolution (Curse metas ship an empty url by design).
 pub(crate) async fn download_zip(
     ctx: &AppCtx,
     addons_dir: &Path,
@@ -478,6 +482,29 @@ pub(crate) async fn download_zip(
     file: &RemoteFile,
     on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<PathBuf> {
+    let reg = crate::providers::Registry::new(ctx);
+    let provider = reg.get(meta.provider);
+    download_zip_with(ctx, addons_dir, provider, meta, file, on_progress).await
+}
+
+/// [`download_zip`] with the provider injected (the test seam: a stub provider
+/// counts the lazy `resolve_download_url` calls; production passes the registry
+/// provider for `meta.provider`).
+pub(crate) async fn download_zip_with(
+    ctx: &AppCtx,
+    addons_dir: &Path,
+    provider: &dyn crate::types::Provider,
+    meta: &RemoteMeta,
+    file: &RemoteFile,
+    on_progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<PathBuf> {
+    // AF-IMP-1: the download path is a network path — the offline checkbox
+    // gates it (and the lazy URL resolver) at the boundary.
+    ctx.ensure_online()?;
+    // AF-PERF-c: resolve the URL for THIS file now (no-op for providers whose
+    // metadata already carries it), so the lazy resolver is the download path.
+    let url = provider.resolve_download_url(ctx, meta, file).await?;
+
     let tmp = fa_tmp_dir(addons_dir);
     let dl_dir = tmp.join("downloads");
     std::fs::create_dir_all(&dl_dir)?;
@@ -491,7 +518,7 @@ pub(crate) async fn download_zip(
     // zip-URL installs point at user-added hosts; authorize exactly those hosts.
     let mut extra_hosts: Vec<String> = Vec::new();
     if meta.provider == ProviderKind::Zip {
-        for u in [&meta.external_id, &file.url] {
+        for u in [&meta.external_id, &url] {
             if let Some(h) = url_host(u) {
                 extra_hosts.push(h);
             }
@@ -504,7 +531,7 @@ pub(crate) async fn download_zip(
 
     match net::download_to(
         &ctx.http,
-        &file.url,
+        &url,
         &headers,
         &zip_path,
         &extra_hosts,
@@ -838,7 +865,7 @@ pub async fn uninstall(_ctx: &AppCtx, addons_dir: &Path, state: &AddonState) -> 
 mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::types::Channel;
+    use crate::types::{Channel, FileSelect};
     use std::collections::BTreeMap;
     use std::io::Cursor;
     use zip::write::SimpleFileOptions;
@@ -915,6 +942,161 @@ mod tests {
         let addons = tmp.path().join("Interface").join("AddOns");
         std::fs::create_dir_all(&addons).unwrap();
         (tmp, addons)
+    }
+
+    // ---- AF-PERF-c: lazy download-URL resolution (the stub-provider seam) ----
+
+    use crate::types::{Provider, ScanMatch, ScanRequest, SearchPage};
+    use async_trait::async_trait;
+
+    /// Stub whose metadata ships NO url (the live Curse shape): the scan/check
+    /// paths must never resolve one; `download_zip` must resolve exactly the
+    /// file it downloads — once, through this seam.
+    struct LazyStub {
+        resolves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for LazyStub {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Curse
+        }
+        async fn meta(&self, _c: &AppCtx, _ids: &[String]) -> Result<Vec<RemoteMeta>> {
+            Ok(vec![meta()])
+        }
+        async fn scan(&self, _c: &AppCtx, _r: &ScanRequest<'_>) -> Result<Vec<ScanMatch>> {
+            Ok(vec![])
+        }
+        async fn search(
+            &self,
+            _c: &AppCtx,
+            _q: &str,
+            _p: u32,
+            _n: u32,
+            _s: &FileSelect,
+        ) -> Result<SearchPage> {
+            Ok(SearchPage::default())
+        }
+        async fn resolve_download_url(
+            &self,
+            _ctx: &AppCtx,
+            meta: &RemoteMeta,
+            _file: &RemoteFile,
+        ) -> Result<String> {
+            self.resolves
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // NOT on the privacy allowlist: net rejects it before connecting,
+            // so the seam is exercised without opening a socket.
+            Ok(format!("https://stub.invalid/{}.zip", meta.external_id))
+        }
+    }
+
+    /// The seam resolves exactly the one file the download needs. The resolved
+    /// URL is not on the allowlist, so `net` refuses it before connecting (no
+    /// socket is opened); the resolve counter is the assertion.
+    #[tokio::test]
+    async fn download_zip_resolves_the_url_lazily_once() {
+        let (_tmp, addons) = fixture();
+        let resolves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = LazyStub {
+            resolves: resolves.clone(),
+        };
+        let mut f = remote(b"zip bytes");
+        f.url = String::new(); // the lazy shape: scan/check metas carry no url
+        let res = download_zip_with(&ctx(), &addons, &stub, &meta(), &f, &mut |_, _| {}).await;
+        assert!(res.is_err(), "the off-allowlist url must be blocked");
+        assert_eq!(
+            resolves.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one lazy resolve per download, for the file being downloaded"
+        );
+    }
+
+    /// AF-IMP-1 on the new path: offline, the download path fails at the gate
+    /// and the lazy resolver is never reached (zero requests).
+    #[tokio::test]
+    async fn download_zip_offline_gate_never_resolves() {
+        let (_tmp, addons) = fixture();
+        let resolves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = LazyStub {
+            resolves: resolves.clone(),
+        };
+        let mut app = ctx();
+        let mut cfg = AppConfig::default();
+        cfg.network.offline = true;
+        app.cfg = std::sync::Arc::new(cfg);
+        let mut f = remote(b"x");
+        f.url = String::new();
+        let err = download_zip_with(&app, &addons, &stub, &meta(), &f, &mut |_, _| {})
+            .await
+            .expect_err("offline must reject the download path");
+        assert!(err.to_string().contains("offline"), "{err}");
+        assert_eq!(
+            resolves.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "offline must not reach the resolver"
+        );
+    }
+
+    /// The scan/check paths never touch the seam: metadata resolution (scan)
+    /// and the update check (meta) make ZERO download-URL requests; the
+    /// resolver fires only on the install/download path.
+    #[tokio::test]
+    async fn scan_and_check_never_resolve_download_urls() {
+        use crate::engine::scan::{scan_folders, scan_with_providers};
+        use crate::engine::update::check_updates_inner;
+        use crate::flavor::Flavor;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, addons) = fixture();
+        std::fs::create_dir_all(addons.join("Test")).unwrap();
+        std::fs::write(
+            addons.join("Test").join("Test.toc"),
+            b"## Title: Test\n## Version: 1.0.0\n## Interface: 16001\n",
+        )
+        .unwrap();
+        let resolves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = LazyStub {
+            resolves: resolves.clone(),
+        };
+        let app = ctx();
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        let refs: Vec<&dyn Provider> = vec![&stub];
+        let report = scan_with_providers(&app, &refs, folders, &sel(), &mut |_, _, _| {})
+            .await
+            .unwrap();
+        let mut store = crate::store::StateStore::default();
+        crate::engine::scan::apply_scan_report(&mut store, &report, &AppConfig::default());
+        let providers: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::Curse, &stub as &dyn Provider)]
+                .into_iter()
+                .collect();
+        check_updates_inner(
+            &app,
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            None,
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            0,
+            "scan/check must never resolve download URLs (lazy: install path only)"
+        );
+    }
+
+    fn sel() -> FileSelect {
+        FileSelect {
+            flavor: crate::flavor::Flavor::Forever,
+            interface: 16001,
+            version: "1.60.1".into(),
+            channel: Channel::Stable,
+        }
     }
 
     fn toc_body(name: &str, version: &str) -> Vec<u8> {
