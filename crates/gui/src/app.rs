@@ -188,6 +188,12 @@ pub struct AppGui {
     /// top bar busy states (set on click, cleared by ScanDone/CheckDone/Failed)
     pub scanning: bool,
     pub checking: bool,
+    /// AF-PERF Phase 3: a background enrichment job is running - the header
+    /// shows `Enriching addons... done/total` + spinner + Stop.
+    pub enriching: bool,
+    pub enrich_done: usize,
+    pub enrich_total: usize,
+    pub enrich_frac: Option<f32>,
     /// AF-UX3a spec 4: keys of a running selection-scoped check (bulk
     /// toolbar). Set when Cmd::CheckKeys is sent; consumed by the next
     /// CheckDone, which then MERGES the scoped results into `updates`
@@ -277,6 +283,10 @@ impl AppGui {
             applied_theme: None,
             scanning: false,
             checking: false,
+            enriching: false,
+            enrich_done: 0,
+            enrich_total: 0,
+            enrich_frac: None,
             check_scope: None,
             window_size: None,
             last_size_save: None,
@@ -349,6 +359,31 @@ impl AppGui {
         }
     }
 
+    /// AF-PERF Phase 3: mark every managed row Running{phase} (the enrichment
+    /// job has no per-folder progress, so all pending rows show it in lockstep
+    /// with the header `x/N`). Existing failures are not clobbered by Done; a
+    /// running row is the clearest "handled" and replaces them (rowstate rule).
+    fn mark_rows_running(&mut self, phase: &str, frac: f32) {
+        let keys: Vec<String> = self.addons.iter().map(|a| a.key.clone()).collect();
+        for k in keys {
+            self.rows.running(&k, phase, frac);
+        }
+    }
+
+    /// AF-PERF Phase 3: mark the row for the addon named `name` Running{checking}
+    /// (the check progress event is per-addon, keyed by name).
+    fn mark_row_checking(&mut self, name: &str, frac: f32) {
+        let n = name.to_lowercase();
+        if let Some(a) = self
+            .addons
+            .iter()
+            .find(|a| a.name.to_lowercase() == n || a.key.to_lowercase() == n)
+        {
+            let key = a.key.clone();
+            self.rows.running(&key, "checking", frac);
+        }
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         let mut n = 0;
         while let Ok(ev) = self.rx.try_recv() {
@@ -415,7 +450,54 @@ impl AppGui {
                     "Scan: {matched} matched, {unmatched} unmanaged folders"
                 ));
             }
+            Ev::EnrichProgress { phase, done, total } => {
+                // AF-PERF Phase 3: the provider pass is a visible, cancellable
+                // background job - header `Enriching addons... done/total` +
+                // spinner + Stop, rows Running{resolving}.
+                let frac = done as f32 / total.max(1) as f32;
+                self.enriching = true;
+                self.enrich_done = done;
+                self.enrich_total = total;
+                self.enrich_frac = Some(frac);
+                self.scanning = true;
+                self.checking = true;
+                self.job = Some(Job {
+                    label: "Enriching addons".into(),
+                    phase,
+                    addon: String::new(),
+                    frac: Some(frac),
+                });
+                self.mark_rows_running("resolving", frac);
+            }
+            Ev::EnrichDone {
+                resolved,
+                unresolved,
+            } => {
+                self.enriching = false;
+                self.enrich_frac = None;
+                self.scanning = false;
+                self.checking = false;
+                self.job = None;
+                // rows settle: resolving badges end (failures persist); a row the
+                // enrichment resolved gets a self-dismissing Done badge.
+                self.rows.clear_running_with_phase_prefix("resolving");
+                self.push_log(format!(
+                    "Sources: {resolved} resolved, {unresolved} unmanaged"
+                ));
+            }
+            Ev::RowFailed { key, msg } => {
+                // AF-PERF Phase 3: persistent per-row failure with the
+                // provider's error text (visible in the row trace).
+                if row_state_key(&key) {
+                    self.rows.failed(&key, msg.clone(), self.now_f());
+                }
+                self.push_log(format!("FAILED {key}: {msg}"));
+            }
             Ev::CheckProgress { name, done, total } => {
+                // AF-PERF Phase 3: per-row Running{checking} for the addon in
+                // flight (name -> key); the x/N counter is the job's frac.
+                self.checking = true;
+                self.mark_row_checking(&name, done as f32 / total.max(1) as f32);
                 self.job = Some(Job {
                     label: "Checking for updates".into(),
                     phase: name,
@@ -431,6 +513,8 @@ impl AppGui {
                 self.scanning = false;
                 self.checking = false;
                 self.job = None;
+                // AF-PERF Phase 3: the check pass is over; checking badges end.
+                self.rows.clear_running_with_phase_prefix("checking");
                 self.last_check = Some(chrono::Local::now().timestamp());
                 // AF-UX3a spec 4: a scoped (selection) check reports the
                 // scoped result set: replace exactly the scoped keys in the
@@ -668,6 +752,22 @@ impl AppGui {
             }
             if scanning || checking {
                 ui.spinner();
+            }
+            // AF-PERF Phase 3: the background enrichment is visible and
+            // cancellable. Stop leaves the local list intact and settles rows.
+            let enriching = self.enriching;
+            let (ed, et) = (self.enrich_done, self.enrich_total);
+            if enriching {
+                let txt = tabs::enrich_progress_text(ed, et);
+                // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
+                // the Stop button beside it never leaves the panel.
+                ui.add_sized(
+                    [tabs::ENRICH_CLUSTER_W - 60.0, 30.0],
+                    egui::Label::new(egui::RichText::new(txt).strong()),
+                );
+            }
+            if (enriching || scanning || checking) && ui.button("Stop").clicked() {
+                cmds.push(Cmd::Stop);
             }
             let n = self.updates.len();
             let label = if n > 0 {

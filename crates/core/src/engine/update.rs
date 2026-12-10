@@ -103,6 +103,11 @@ pub struct CheckOutcome {
     pub updates: Vec<UpdateInfo>,
     /// (provider label, error message) for sources that could not be reached
     pub failed: Vec<(String, String)>,
+    /// AF-PERF Phase 3: `(addon key, error message)` for addons whose provider
+    /// fetch failed - drives the persistent per-row Failed badge with the
+    /// provider's text. Populated only for online fetch failures (an offline
+    /// cache read is not a per-row failure).
+    pub failed_keys: Vec<(String, String)>,
     /// true when the check ran in offline mode (cache only, never "up to date")
     pub offline: bool,
 }
@@ -130,9 +135,39 @@ pub(crate) async fn check_updates_inner(
     fresh_within: Option<i64>,
     on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<CheckOutcome> {
+    static CANCEL_NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    check_updates_inner_cancelled(
+        ctx,
+        store,
+        providers,
+        sel,
+        scope,
+        fresh_within,
+        on_progress,
+        &CANCEL_NEVER,
+    )
+    .await
+}
+
+/// AF-PERF Phase 2: the check loop with a cooperative Stop flag. Cancellation
+/// is checked at each provider boundary; on Stop the addons already checked
+/// keep their results (a partial, honest check - never a hard failure).
+#[allow(clippy::too_many_arguments)]
+pub async fn check_updates_inner_cancelled(
+    ctx: &AppCtx,
+    store: &mut StateStore,
+    providers: &BTreeMap<ProviderKind, &dyn crate::types::Provider>,
+    sel: &FileSelect,
+    scope: Option<&std::collections::BTreeSet<String>>,
+    fresh_within: Option<i64>,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<CheckOutcome> {
+    use std::sync::atomic::Ordering;
     let now = now_unix();
     let offline = ctx.cfg.network.offline;
     let mut failed: Vec<(String, String)> = Vec::new();
+    let mut failed_keys: Vec<(String, String)> = Vec::new();
 
     // group managed addons by provider
     let mut groups: BTreeMap<ProviderKind, Vec<String>> = BTreeMap::new();
@@ -153,6 +188,10 @@ pub(crate) async fn check_updates_inner(
     let mut updates = Vec::new();
 
     for (kind, keys) in groups {
+        // AF-PERF Phase 2: cooperative Stop - keep the addons already checked.
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
         let Some(provider) = providers.get(&kind).copied() else {
             done += keys.len();
             continue;
@@ -194,6 +233,11 @@ pub(crate) async fn check_updates_inner(
                 Err(e) => {
                     tracing::warn!(provider = kind.as_str(), "update check meta failed: {e}");
                     failed.push((kind.label().to_string(), e.to_string()));
+                    for k in &need {
+                        // AF-PERF Phase 3: the addons in this provider group
+                        // failed to refresh - surface a persistent per-row badge.
+                        failed_keys.push((k.clone(), e.to_string()));
+                    }
                     fresh = false;
                     need.iter()
                         .filter_map(|k| store.addons.get(k)?.cached_remote.clone())
@@ -265,6 +309,7 @@ pub(crate) async fn check_updates_inner(
     Ok(CheckOutcome {
         updates,
         failed,
+        failed_keys,
         offline,
     })
 }
