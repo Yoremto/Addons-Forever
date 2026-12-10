@@ -30,6 +30,75 @@ pub struct Job {
     pub frac: Option<f32>,
 }
 
+/// AF-PERF Phase 3: the pure Add-ons-tab enrichment UI state. Extracted from
+/// the egui event pump so the state transitions (pending -> running -> done,
+/// running -> persistent failure, Stop -> settled, the progress counters) are
+/// unit-testable in the `ux3a_tests` style, exactly like the toolbar/selection
+/// model. The worker drives it with the same events the GUI handler forwards.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EnrichUi {
+    /// a background enrichment/check job is visible (header + Stop + spinner)
+    pub running: bool,
+    /// rows are in the `resolving` phase (provider scan)
+    pub resolving: bool,
+    /// rows are in the `checking` phase (update check)
+    pub checking: bool,
+    /// resolved / total counters from the progress events (the `x/N`)
+    pub done: usize,
+    pub total: usize,
+    /// enrichment settled (not failed): a Stop or the final EnrichDone
+    pub settled: bool,
+    /// the header job label, e.g. `Enriching addons` / `Checking for updates`
+    pub label: &'static str,
+}
+
+impl EnrichUi {
+    /// Provider-enrichment progress: the header shows `Enriching addons... x/N`
+    /// and the rows enter `Running{resolving}`. A Stop (settled) resets to idle.
+    pub fn on_enrich_progress(&mut self, done: usize, total: usize) {
+        if !self.running {
+            self.settled = false;
+        }
+        self.running = true;
+        self.resolving = true;
+        self.checking = false;
+        self.done = done;
+        self.total = total;
+        self.label = "Enriching addons";
+    }
+
+    /// The check pass (per addon): `Running{checking}`, the same `x/N` counters.
+    pub fn on_check_progress(&mut self, done: usize, total: usize) {
+        self.running = true;
+        self.resolving = false;
+        self.checking = true;
+        self.done = done;
+        self.total = total;
+        self.label = "Checking for updates";
+    }
+
+    /// The job finished cleanly. The rows settle: `resolving`/`checking`
+    /// badges end; a row that resolved shows a self-dismissing Done (driven by
+    /// the worker's state emit). Not a Stop, so `settled` stays false.
+    pub fn finish(&mut self) {
+        self.running = false;
+        self.resolving = false;
+        self.checking = false;
+    }
+
+    /// AF-PERF Phase 2: Stop (or a clean settle) - the job is over and the
+    /// rows settle to idle, not a failure.
+    pub fn settle(&mut self) {
+        self.finish();
+        self.settled = true;
+    }
+
+    pub fn header_text(&self) -> Option<String> {
+        self.running
+            .then(|| crate::tabs::enrich_progress_text(self.done, self.total))
+    }
+}
+
 pub struct DiscoverState {
     pub provider: ProviderKind,
     pub query: String,
@@ -188,12 +257,16 @@ pub struct AppGui {
     /// top bar busy states (set on click, cleared by ScanDone/CheckDone/Failed)
     pub scanning: bool,
     pub checking: bool,
-    /// AF-PERF Phase 3: a background enrichment job is running - the header
-    /// shows `Enriching addons... done/total` + spinner + Stop.
+    /// AF-PERF Phase 3: the background enrichment is visible and cancellable.
+    /// Stop leaves the local list intact and settles rows.
     pub enriching: bool,
     pub enrich_done: usize,
     pub enrich_total: usize,
     pub enrich_frac: Option<f32>,
+    /// AF-PERF Phase 3: the pure enrichment UI state (header x/N + Stop), the
+    /// single source the top bar renders; driven by the same events as the
+    /// fields above (kept for the row badges).
+    pub enrich: EnrichUi,
     /// AF-UX3a spec 4: keys of a running selection-scoped check (bulk
     /// toolbar). Set when Cmd::CheckKeys is sent; consumed by the next
     /// CheckDone, which then MERGES the scoped results into `updates`
@@ -287,6 +360,7 @@ impl AppGui {
             enrich_done: 0,
             enrich_total: 0,
             enrich_frac: None,
+            enrich: EnrichUi::default(),
             check_scope: None,
             window_size: None,
             last_size_save: None,
@@ -459,6 +533,7 @@ impl AppGui {
                 self.enrich_done = done;
                 self.enrich_total = total;
                 self.enrich_frac = Some(frac);
+                self.enrich.on_enrich_progress(done, total);
                 self.scanning = true;
                 self.checking = true;
                 self.job = Some(Job {
@@ -475,6 +550,7 @@ impl AppGui {
             } => {
                 self.enriching = false;
                 self.enrich_frac = None;
+                self.enrich.settle();
                 self.scanning = false;
                 self.checking = false;
                 self.job = None;
@@ -497,6 +573,7 @@ impl AppGui {
                 // AF-PERF Phase 3: per-row Running{checking} for the addon in
                 // flight (name -> key); the x/N counter is the job's frac.
                 self.checking = true;
+                self.enrich.on_check_progress(done, total);
                 self.mark_row_checking(&name, done as f32 / total.max(1) as f32);
                 self.job = Some(Job {
                     label: "Checking for updates".into(),
@@ -514,6 +591,7 @@ impl AppGui {
                 self.checking = false;
                 self.job = None;
                 // AF-PERF Phase 3: the check pass is over; checking badges end.
+                self.enrich.finish();
                 self.rows.clear_running_with_phase_prefix("checking");
                 self.last_check = Some(chrono::Local::now().timestamp());
                 // AF-UX3a spec 4: a scoped (selection) check reports the
@@ -755,10 +833,9 @@ impl AppGui {
             }
             // AF-PERF Phase 3: the background enrichment is visible and
             // cancellable. Stop leaves the local list intact and settles rows.
-            let enriching = self.enriching;
-            let (ed, et) = (self.enrich_done, self.enrich_total);
+            let enriching = self.enrich.running;
             if enriching {
-                let txt = tabs::enrich_progress_text(ed, et);
+                let txt = self.enrich.header_text().unwrap_or_default();
                 // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
                 // the Stop button beside it never leaves the panel.
                 ui.add_sized(
@@ -1583,5 +1660,106 @@ mod ux3b_app_tests {
         rows.acknowledge("curse:2");
         assert_eq!(rows.unacknowledged_failures(), 0);
         assert_eq!(DONE_TTL_SECS, 8.0, "the 8s horizon is the spec number");
+    }
+}
+
+/// AF-PERF Phase 3: the enrichment UI state machine, in the `ux3a_tests` style
+/// (pure transitions over data, no egui). Pairs the header state with the
+/// per-row vocabulary (rowstate) the handler drives from the worker events.
+#[cfg(test)]
+mod enrich_ui_tests {
+    use super::EnrichUi;
+    use crate::rowstate::{RowStates, RowStatus};
+
+    fn seed_rows(rows: &mut RowStates, n: usize) {
+        for i in 0..n {
+            rows.running(&format!("curse:{i}"), "resolving", 0.0);
+        }
+    }
+
+    #[test]
+    fn pending_then_running_then_done() {
+        // pending: rows present, header idle.
+        let mut ui = EnrichUi::default();
+        let mut rows = RowStates::default();
+        for i in 0..3 {
+            rows.running(&format!("curse:{i}"), "idle", 0.0);
+        }
+        rows.clear(); // fresh install: rows exist in the list, no badges yet
+        assert!(!ui.running);
+        assert_eq!(ui.header_text(), None);
+        // running: EnrichProgress marks every row resolving + header x/N.
+        ui.on_enrich_progress(1, 3);
+        assert!(ui.running && ui.resolving);
+        assert_eq!(ui.header_text().as_deref(), Some("Enriching 1 / 3"));
+        seed_rows(&mut rows, 3);
+        for i in 0..3 {
+            assert!(matches!(rows.badge(&format!("curse:{i}"), 0.0),
+                Some(RowStatus::Running { phase, .. }) if phase == "resolving"));
+        }
+        // done: EnrichDone settles the header; the resolving badges end.
+        ui.on_enrich_progress(3, 3);
+        ui.finish();
+        rows.clear_running_with_phase_prefix("resolving");
+        assert!(!ui.running);
+        assert_eq!(ui.header_text(), None);
+        assert!(
+            rows.get("curse:0").is_none(),
+            "resolving badge cleared, no failure left"
+        );
+    }
+
+    #[test]
+    fn pending_then_running_then_persistent_failure() {
+        let mut ui = EnrichUi::default();
+        let mut rows = RowStates::default();
+        seed_rows(&mut rows, 2);
+        ui.on_enrich_progress(1, 2);
+        // the provider behind curse:1 fails -> RowFailed carries the text.
+        ui.on_enrich_progress(2, 2);
+        ui.finish();
+        rows.clear_running_with_phase_prefix("resolving");
+        rows.failed("curse:1", "curseforge: timeout", 5.0);
+        assert_eq!(rows.unacknowledged_failures(), 1);
+        // a persistent failure outlives the 8s Done horizon (never self-dismiss)
+        for t in [5.0, 13.0, 1_000_000.0] {
+            assert!(
+                matches!(rows.badge("curse:1", t), Some(RowStatus::Failed { .. })),
+                "failure must persist at t={t}"
+            );
+        }
+        assert_eq!(ui.header_text(), None, "the job ended, the row icon stays");
+    }
+
+    #[test]
+    fn stop_settles_to_idle_not_failure() {
+        let mut ui = EnrichUi::default();
+        let mut rows = RowStates::default();
+        ui.on_enrich_progress(4, 40);
+        seed_rows(&mut rows, 40);
+        assert!(ui.running);
+        // Stop: the job settles (idle), rows cleared of resolving badges, no
+        // unacknowledged failure is created by the stop.
+        ui.settle();
+        rows.clear_running_with_phase_prefix("resolving");
+        assert!(!ui.running);
+        assert!(ui.settled);
+        assert_eq!(ui.header_text(), None);
+        assert_eq!(rows.unacknowledged_failures(), 0, "Stop is not a failure");
+        assert!(rows.get("curse:0").is_none());
+    }
+
+    #[test]
+    fn progress_counters_track_the_events() {
+        let mut ui = EnrichUi::default();
+        ui.on_enrich_progress(12, 300);
+        assert_eq!(ui.done, 12);
+        assert_eq!(ui.total, 300);
+        assert_eq!(ui.header_text().as_deref(), Some("Enriching 12 / 300"));
+        ui.on_check_progress(300, 300);
+        assert!(ui.checking);
+        assert_eq!(ui.header_text().as_deref(), Some("Enriching 300 / 300"));
+        ui.finish();
+        assert!(!ui.checking);
     }
 }
