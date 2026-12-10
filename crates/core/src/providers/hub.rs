@@ -429,30 +429,44 @@ impl Provider for HubProvider {
         ProviderKind::WowUpHub
     }
 
+    /// AF-PERF-c: per-id addon fetches run with bounded concurrency (4 in
+    /// flight, the `scan_concurrent` pattern), results in input order. The
+    /// serial per-id error isolation is unchanged: an unparseable id, a failed
+    /// request, or a response without an id is logged and skipped.
     async fn meta(&self, ctx: &AppCtx, ids: &[String]) -> Result<Vec<RemoteMeta>> {
         ctx.ensure_online()?;
-        let mut out = Vec::new();
-        for raw in ids {
-            let Some(id) = clean_id(raw) else {
-                warn!(target: "fa::hub", "skipping unparseable hub id {raw:?}");
-                continue;
-            };
-            let resp: HubSingleResp =
-                match net::get_json(&ctx.http, &format!("{HUB}/addons/{id}"), &[]).await {
-                    Ok(a) => a,
-                    Err(e) => {
-                        warn!(target: "fa::hub", "hub addon {id}: {e}");
-                        continue;
-                    }
+        let results = crate::providers::fanout_ids(ids, |raw| {
+            let http = ctx.http.clone();
+            async move {
+                let Some(id) = clean_id(&raw) else {
+                    warn!(target: "fa::hub", "skipping unparseable hub id {raw:?}");
+                    return Ok(None);
                 };
-            let addon = match resp {
-                HubSingleResp::Wrapped { addon } => addon,
-                HubSingleResp::Addon(a) => a,
-            };
-            match build_meta(&addon) {
-                Some(m) => out.push(m),
-                None => warn!(target: "fa::hub", "hub addon {id}: missing id in response"),
+                let resp: HubSingleResp =
+                    match net::get_json(&http, &format!("{HUB}/addons/{id}"), &[]).await {
+                        Ok(a) => a,
+                        Err(e) => {
+                            warn!(target: "fa::hub", "hub addon {id}: {e}");
+                            return Ok(None);
+                        }
+                    };
+                let addon = match resp {
+                    HubSingleResp::Wrapped { addon } => addon,
+                    HubSingleResp::Addon(a) => a,
+                };
+                match build_meta(&addon) {
+                    Some(m) => Ok(Some(m)),
+                    None => {
+                        warn!(target: "fa::hub", "hub addon {id}: missing id in response");
+                        Ok(None)
+                    }
+                }
             }
+        })
+        .await;
+        let mut out = Vec::new();
+        for r in results {
+            out.extend(r?);
         }
         Ok(out)
     }
@@ -785,6 +799,24 @@ mod tests {
             cfg: std::sync::Arc::new(crate::config::AppConfig::default()),
             app_version: "test",
         }
+    }
+
+    /// AF-IMP-1: the AF-PERF-c batched per-id meta loop is gated by
+    /// `[network] offline` (zero requests, no socket).
+    #[tokio::test]
+    async fn meta_offline_gate() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.network.offline = true;
+        let off = AppCtx {
+            http: net::build_client("addons-forever-test"),
+            cfg: std::sync::Arc::new(cfg),
+            app_version: "test",
+        };
+        let e = HubProvider
+            .meta(&off, &["123".into(), "456".into()])
+            .await
+            .expect_err("offline meta must be rejected");
+        assert!(e.to_string().contains("offline"), "{e}");
     }
 
     fn test_sel() -> FileSelect {
