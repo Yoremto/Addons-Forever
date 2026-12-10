@@ -19,7 +19,7 @@ use crate::providers::Registry;
 use crate::store::{AddonState, StateStore};
 use crate::toc::{self, ParsedToc};
 use crate::types::{
-    AppCtx, FileSelect, FolderInfo, Provider, ProviderKind, ScanMatch, ScanRequest,
+    AppCtx, FileSelect, FolderInfo, Provider, ProviderKind, RemoteMeta, ScanMatch, ScanRequest,
 };
 
 /// Result of one full AddOns scan: provider-matched addons, folders no
@@ -150,6 +150,64 @@ pub async fn enrich_with_providers(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ScanReport> {
     scan_with_providers_cancelled(ctx, providers, folders, sel, on_progress, cancel).await
+}
+
+/// AF-PERF Phase 2: enrichment that first binds folders with a remembered
+/// `[hint <folder>]` source (zero requests), so a Hub per-folder name search
+/// runs only for folders with no known source. Returns the report and the set
+/// of folders bound from a hint (the caller persists new hints from the
+/// provider results).
+pub async fn enrich_with_hints(
+    ctx: &AppCtx,
+    providers: &[&dyn Provider],
+    folders: Vec<FolderInfo>,
+    sel: &FileSelect,
+    on_progress: &mut (dyn FnMut(&str, usize, usize) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ScanReport> {
+    let hints = ctx.cfg.hints.clone();
+    // Bind hinted folders locally - no requests, works offline.
+    let mut bound_matched: Vec<ScanMatch> = Vec::new();
+    let mut remaining: Vec<FolderInfo> = Vec::new();
+    for f in folders {
+        if let Some(h) = hints
+            .iter()
+            .find(|(folder, _)| folder.eq_ignore_ascii_case(&f.name))
+            .map(|(_, h)| h)
+        {
+            let name = f
+                .toc
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| f.name.clone());
+            bound_matched.push(ScanMatch {
+                provider: h.provider,
+                external_id: h.external_id.clone(),
+                folders: vec![f.name.clone()],
+                meta: RemoteMeta {
+                    provider: h.provider,
+                    external_id: h.external_id.clone(),
+                    name,
+                    author: None,
+                    site_url: None,
+                    repo_url: None,
+                    description: None,
+                    icon_url: None,
+                    downloads: None,
+                    updated_at: None,
+                    files: vec![],
+                },
+                installed_version: f.toc.version.clone(),
+            });
+        } else {
+            remaining.push(f);
+        }
+    }
+    let mut report =
+        scan_with_providers_cancelled(ctx, providers, remaining, sel, on_progress, cancel).await?;
+    report.matched.extend(bound_matched);
+    Ok(report)
 }
 
 /// Full scan: the local walk, then provider enrichment. Kept as the
@@ -1392,6 +1450,63 @@ mod tests {
             snap(&store),
             snap(&store2),
             "CLI store unchanged by the split"
+        );
+    }
+
+    /// AF-PERF Phase 2: a folder with a remembered `[hint]` source binds
+    /// WITHOUT the provider being asked (the per-folder name search is gone on
+    /// a repeat startup). The hint is applied locally, so it is zero requests.
+    #[tokio::test]
+    async fn hint_binds_a_folder_without_a_provider_request() {
+        let (_tmp, addons) = fixture(); // Alpha, Bundle, Bundle_Libs, Junk
+        let folders = scan_folders(&addons, Flavor::Forever).unwrap();
+        let mut cfg = AppConfig::default();
+        // remember "Alpha" as a Curse source; the mock claims nothing, so any
+        // claim for Alpha can only come from the hint.
+        cfg.hints.insert(
+            "Alpha".into(),
+            crate::config::FolderHint {
+                provider: ProviderKind::Curse,
+                external_id: "2382".into(),
+            },
+        );
+        let ctx = AppCtx {
+            http: crate::net::build_client("test/0"),
+            cfg: std::sync::Arc::new(cfg),
+            app_version: "test",
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock = MockProvider {
+            kind: ProviderKind::WowUpHub,
+            claims: vec![],
+            requests: Arc::new(Mutex::new(vec![])),
+            calls: calls.clone(),
+        };
+        let refs: Vec<&dyn Provider> = vec![&mock];
+        let report = enrich_with_hints(
+            &ctx,
+            &refs,
+            folders,
+            &sel(),
+            &mut |_, _, _| {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let alpha = report
+            .matched
+            .iter()
+            .find(|m| m.folders.iter().any(|f| f == "Alpha"))
+            .expect("hinted folder is bound");
+        assert_eq!(
+            (alpha.provider, alpha.external_id.as_str()),
+            (ProviderKind::Curse, "2382")
+        );
+        // the provider was asked only about the folders it had to search
+        let asked: Vec<String> = report.unmatched.iter().map(|f| f.name.clone()).collect();
+        assert!(
+            !asked.contains(&"Alpha".to_string()),
+            "hinted folder is not searched: {asked:?}"
         );
     }
 
