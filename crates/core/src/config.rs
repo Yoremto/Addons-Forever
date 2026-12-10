@@ -180,6 +180,18 @@ impl Default for UiSection {
     }
 }
 
+/// AF-UX3a: result of collapsing legacy per-addon `auto_update` flags into the
+/// global `[updates] auto_update` setting on ini load. The flags are read (user
+/// data is not lost: it decides the global value) and cleared in memory, so the
+/// next save writes no per-addon auto flags at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoUpdateMigration {
+    /// Count of `[addon ...]` sections that carried an `auto_update` flag.
+    pub flags_found: usize,
+    /// The global setting after the collapse (`true` iff any flag was on).
+    pub global_on: bool,
+}
+
 /// `[addon <provider>:<external_id>]` sections — user-defined source pinning.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -189,6 +201,9 @@ pub struct AddonOverride {
     pub name: Option<String>,
     pub folders: Vec<String>,
     pub channel: Option<Channel>,
+    /// AF-UX3a: per-addon auto-update is retired. The field is kept to READ
+    /// legacy ini files (the value collapses into `[updates] auto_update`);
+    /// `to_ini_text` never writes it and the loader clears it on read.
     pub auto_update: Option<bool>,
     pub ignored: Option<bool>,
     /// AF-12: the user explicitly chose this source (source override, zip
@@ -212,10 +227,17 @@ impl AppConfig {
     /// Load, creating a default file on first run. Missing sections fall back to
     /// defaults; a corrupt file is an error (so the user notices).
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_with_report(path)?.0)
+    }
+
+    /// AF-UX3a: load, and report the per-addon `auto_update` -> global
+    /// migration when the file carried legacy flags. A file with no flags
+    /// leaves `[updates] auto_update` untouched and reports `None`.
+    pub fn load_with_report(path: &Path) -> Result<(Self, Option<AutoUpdateMigration>)> {
         if !path.exists() {
             let cfg = AppConfig::default();
             cfg.save(path)?;
-            return Ok(cfg);
+            return Ok((cfg, None));
         }
         // Parse with `\` kept raw. With escape processing (the rust-ini
         // default) a Windows value like `C:\World of Warcraft\Interface\AddOns`
@@ -223,7 +245,7 @@ impl AppConfig {
         // the configured path. load_from_file_* also strips a UTF-8 BOM.
         let ini = Ini::load_from_file_noescape(path)
             .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-        cfg_from_ini(&ini)
+        cfg_from_ini_with_report(&ini)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -278,7 +300,8 @@ impl AppConfig {
                 kv(&mut s, "folders", &o.folders.join(";"));
             }
             kv_opt(&mut s, "channel", o.channel.map(|c| c.as_str()));
-            kv_bool_opt(&mut s, "auto_update", o.auto_update);
+            // AF-UX3a: per-addon auto flags are no longer written; the global
+            // `[updates] auto_update` is the single switch.
             kv_bool_opt(&mut s, "ignored", o.ignored);
             if o.pinned {
                 kv(&mut s, "pinned", "true");
@@ -335,7 +358,18 @@ fn kv_bool_opt(s: &mut String, k: &str, v: Option<bool>) {
     }
 }
 
+#[cfg(test)]
 fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
+    Ok(cfg_from_ini_with_report(ini)?.0)
+}
+
+/// AF-UX3a: parse, then collapse any legacy per-addon `auto_update` flags into
+/// the global `[updates] auto_update`: the global ends up ON iff any flag was
+/// ON (all flags off => global off; the flags own the semantic on read). The
+/// per-addon values are cleared from the in-memory config, so the next save
+/// strips them from the file; every other key is untouched. An ini with no
+/// per-addon flags leaves the global as written and reports `None`.
+fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMigration>)> {
     let mut cfg = AppConfig::default();
     if let Some(s) = ini.section(Some("app")) {
         if let Some(v) = s.get("flavor").and_then(Flavor::parse) {
@@ -453,7 +487,24 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
             .filter(|v| !v.is_empty());
         cfg.addons.insert(key, o);
     }
-    Ok(cfg)
+    let migration = collapse_per_addon_auto_flags(&mut cfg);
+    Ok((cfg, migration))
+}
+
+fn collapse_per_addon_auto_flags(cfg: &mut AppConfig) -> Option<AutoUpdateMigration> {
+    let flags: Vec<bool> = cfg.addons.values().filter_map(|o| o.auto_update).collect();
+    if flags.is_empty() {
+        return None;
+    }
+    let global = flags.iter().any(|v| *v);
+    cfg.updates.auto_update = global;
+    for o in cfg.addons.values_mut() {
+        o.auto_update = None;
+    }
+    Some(AutoUpdateMigration {
+        flags_found: flags.len(),
+        global_on: global,
+    })
 }
 
 fn parse_bool(v: &str, default: bool) -> bool {
@@ -587,7 +638,9 @@ mod tests {
                 provider: Some(ProviderKind::GitHub),
                 external_id: Some("BigWigsMods/BigWigs".into()),
                 folders: vec!["BigWigs".into(), "BigWigs_Core".into()],
-                auto_update: Some(false),
+                // AF-UX3a: per-addon auto flags are read-only legacy data;
+                // a config to save never carries one (the loader collapses it)
+                auto_update: None,
                 pinned: true,
                 installed_file_id: Some("release-42".into()),
                 ..Default::default()
@@ -619,6 +672,162 @@ mod tests {
         let cfg = AppConfig::load(&p).unwrap();
         assert!(p.exists());
         assert_eq!(cfg.app.flavor, Flavor::Forever);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const LEGACY_INI: &str = "\
+[app]
+flavor = forever
+addons_dir = C:/Games/WoW/_forever_/Interface/AddOns
+auto_detect = false
+
+[updates]
+auto_update = false
+check_on_startup = true
+interval_minutes = 360
+channel = stable
+keep_backups = true
+
+[network]
+curse_api_key = k
+github_token = ghp_x
+wago_api_key =
+offline = false
+
+[ui]
+theme = dark
+scale = 1
+minimize_to_tray = false
+scan_on_start = true
+window_w = 1080
+window_h = 680
+
+[addon curse:2382]
+provider = curse
+external_id = 2382
+name = BigWigs
+folders = BigWigs;BigWigs_Core
+channel = beta
+auto_update = true
+ignored = false
+installed_file_id = 9299959
+installed_version = 427.8
+
+[addon github:BigWigsMods/BigWigs]
+provider = github
+external_id = BigWigsMods/BigWigs
+name = BigWigs GitHub
+auto_update = false
+pinned = true
+";
+
+    fn dir_with_legacy_ini(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fa-cfg-mig-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = AppConfig::config_path(&dir);
+        std::fs::write(&p, LEGACY_INI).unwrap();
+        (dir, p)
+    }
+
+    /// AF-UX3a spec 3: a legacy ini with per-addon auto flags loads, the
+    /// global collapses to ON iff any flag was ON, and the flags are cleared.
+    #[test]
+    fn migration_collapses_flags_to_global_on() {
+        let (dir, p) = dir_with_legacy_ini("on");
+        let (cfg, mig) = AppConfig::load_with_report(&p).unwrap();
+        let mig = mig.expect("legacy flags reported");
+        assert_eq!(mig.flags_found, 2);
+        assert!(mig.global_on);
+        assert!(cfg.updates.auto_update, "any flag ON => global ON");
+        assert_eq!(cfg.addons["curse:2382"].auto_update, None);
+        assert_eq!(
+            cfg.addons["github:BigWigsMods/BigWigs"].auto_update, None,
+            "flags cleared on read, so the next save strips them"
+        );
+        // user data around the flags survives: no corruption
+        assert_eq!(
+            cfg.addons["curse:2382"].folders,
+            vec!["BigWigs", "BigWigs_Core"]
+        );
+        assert_eq!(cfg.addons["curse:2382"].channel, Some(Channel::Beta));
+        assert_eq!(
+            cfg.addons["curse:2382"].installed_file_id.as_deref(),
+            Some("9299959")
+        );
+        assert_eq!(cfg.network.github_token, "ghp_x");
+        assert!(cfg.addons["github:BigWigsMods/BigWigs"].pinned);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_collapses_flags_to_global_off() {
+        let (dir, p) = dir_with_legacy_ini("off");
+        std::fs::write(
+            &p,
+            LEGACY_INI.replace("auto_update = true", "auto_update = false"),
+        )
+        .unwrap();
+        let (cfg, mig) = AppConfig::load_with_report(&p).unwrap();
+        let mig = mig.expect("flags present");
+        assert_eq!(mig.flags_found, 2);
+        assert!(!mig.global_on);
+        assert!(
+            !cfg.updates.auto_update,
+            "all flags OFF => global OFF (the flags own the value on read)"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An ini without per-addon flags leaves the global setting untouched.
+    #[test]
+    fn migration_no_flags_leaves_global_untouched() {
+        for (key, want) in [("none-on", true), ("none-off", false)] {
+            let (dir, p) = dir_with_legacy_ini(key);
+            std::fs::write(
+                &p,
+                format!(
+                    "[updates]\nauto_update = {want}\n\n[addon curse:2382]\nprovider = curse\nexternal_id = 2382\nname = BigWigs\n"
+                ),
+            )
+            .unwrap();
+            let (cfg, mig) = AppConfig::load_with_report(&p).unwrap();
+            assert!(mig.is_none(), "no flags => no migration report");
+            assert_eq!(cfg.updates.auto_update, want);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A saved (migrated) file contains NO per-addon auto flags and every
+    /// other key round-trips unchanged.
+    #[test]
+    fn migration_saved_file_strips_flags_and_roundtrips() {
+        let (dir, p) = dir_with_legacy_ini("rt");
+        let (cfg, mig) = AppConfig::load_with_report(&p).unwrap();
+        assert!(mig.is_some());
+        cfg.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        for section in text.split("[addon ").skip(1) {
+            let body = section.split_once(']').map(|(_, b)| b).unwrap_or(section);
+            assert!(
+                !body.contains("auto_update"),
+                "per-addon auto flag survived a save: {text}"
+            );
+        }
+        // global persisted with the collapsed value
+        assert!(
+            text.contains("auto_update = true\n"),
+            "global collapsed value not saved: {text}"
+        );
+        // roundtrip: second load is stable, and reports no migration
+        let back = AppConfig::load_with_report(&p).unwrap();
+        assert!(
+            back.1.is_none(),
+            "migration must be one-time (flags are gone)"
+        );
+        assert_eq!(cfg, back.0);
+        // byte-stability modulo the removed per-addon auto lines: compare the
+        // saved text against a re-render (save is the canonical serializer)
+        assert_eq!(text, back.0.to_ini_text());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

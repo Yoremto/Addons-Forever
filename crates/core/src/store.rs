@@ -103,7 +103,9 @@ impl StateStore {
                 name: Some(a.name.clone()),
                 folders: a.folders.clone(),
                 channel: Some(a.channel),
-                auto_update: Some(a.auto_update),
+                // AF-UX3a: auto-update is a global setting; never persist a
+                // per-addon flag (the loader collapses legacy ones on read).
+                auto_update: None,
                 ignored: Some(a.ignored),
                 pinned: a.manual,
                 installed_file_id: a.installed_file_id.clone(),
@@ -166,7 +168,8 @@ impl StateStore {
                     size_bytes: 0,
                     installed_file_id: ov.installed_file_id.clone(),
                     channel: ov.channel.unwrap_or(cfg.updates.channel),
-                    auto_update: ov.auto_update.unwrap_or(cfg.updates.auto_update),
+                    // AF-UX3a: auto-update follows the single global switch
+                    auto_update: cfg.updates.auto_update,
                     ignored: ov.ignored.unwrap_or(false),
                     manual: ov.pinned,
                     cached_remote: None,
@@ -287,7 +290,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(sample().write_overrides(&mut cfg));
         let ov = &cfg.addons["curse:2382"];
-        assert_eq!(ov.auto_update, Some(true));
+        // AF-UX3a: auto-update is global; the section never carries a flag
+        assert_eq!(ov.auto_update, None);
         assert_eq!(ov.channel, Some(Channel::Beta));
         assert_eq!(ov.folders, vec!["BigWigs", "BigWigs_Core"]);
         // idempotent second pass reports no change
@@ -295,6 +299,7 @@ mod tests {
         // and the ini round-trips the sections
         let text = cfg.to_ini_text();
         assert!(text.contains("[addon curse:2382]"));
+        assert!(!text.contains("auto_update = true\n\n[addon"));
     }
 
     #[test]
@@ -309,7 +314,9 @@ mod tests {
         std::fs::write(dir.join("egui-ui.toml"), "x").unwrap();
         let mut cfg = AppConfig::default();
         assert!(StateStore::migrate_into_cfg(&dir, &mut cfg));
-        assert_eq!(cfg.addons["curse:2382"].auto_update, Some(true));
+        // AF-UX3a: folded sections carry every intent except the retired
+        // per-addon auto flag (global setting owns auto-update now)
+        assert_eq!(cfg.addons["curse:2382"].auto_update, None);
         assert!(!dir.join("state.json").exists());
         assert!(
             dir.join("state.json.migrated").exists(),

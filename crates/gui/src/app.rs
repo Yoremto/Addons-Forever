@@ -81,6 +81,64 @@ pub struct DepDialog {
     pub entries: Vec<DepEntry>,
 }
 
+/// AF-UX3a spec 1: modal confirmation for the destructive Remove action.
+/// One dialog state machine serves both the per-row Remove button (single
+/// target) and the bulk toolbar (list of selected addons). The destructive
+/// command is dispatched ONLY by the explicit confirm button; Cancel, Escape
+/// and the window close button all dismiss it without side effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoveDialog {
+    /// (key, display name) of every addon the confirm button removes.
+    pub targets: Vec<(String, String)>,
+}
+
+impl RemoveDialog {
+    pub fn single(key: impl Into<String>, name: impl Into<String>) -> Self {
+        RemoveDialog {
+            targets: vec![(key.into(), name.into())],
+        }
+    }
+
+    /// Bulk variant over a selection, names resolved from the addon list.
+    /// (Wired to the bulk toolbar in the AF-UX3a spec-4 commit.)
+    #[allow(dead_code)]
+    pub fn bulk(selected: &std::collections::BTreeSet<String>, addons: &[AddonState]) -> Self {
+        RemoveDialog {
+            targets: selected
+                .iter()
+                .filter_map(|k| {
+                    addons
+                        .iter()
+                        .find(|a| &a.key == k)
+                        .map(|a| (a.key.clone(), a.name.clone()))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Open a remove confirmation dialog. A new remove request while a dialog is
+/// open REPLACES it (latest request wins; there is no queue - a stale dialog
+/// naming addons the user has moved on from is worse than a replaced one).
+pub fn open_remove_dialog(state: &mut Option<RemoveDialog>, dialog: RemoveDialog) {
+    *state = Some(dialog);
+}
+
+/// Confirm: close the dialog and return exactly the keys it names (the
+/// caller dispatches one Uninstall command per key). Empty when no dialog
+/// is open, so a stray confirm can never act.
+pub fn confirm_remove_dialog(state: &mut Option<RemoveDialog>) -> Vec<String> {
+    state
+        .take()
+        .map(|d| d.targets.into_iter().map(|(key, _)| key).collect())
+        .unwrap_or_default()
+}
+
+/// Cancel/Escape/close: dismiss the dialog without side effects.
+pub fn cancel_remove_dialog(state: &mut Option<RemoveDialog>) {
+    *state = None;
+}
+
 pub struct AppGui {
     pub cfg: Arc<AppConfig>,
     pub data_dir: PathBuf,
@@ -103,7 +161,8 @@ pub struct AppGui {
     pub dep_dialog: Option<DepDialog>,
     /// "clipboard unavailable" hint after a failed Paste button press
     pub paste_note: Option<String>,
-    pub confirm_uninstall: Option<(String, String)>, // key, name
+    /// AF-UX3a spec 1: modal Remove confirmation (see [`RemoveDialog`]).
+    pub remove_dialog: Option<RemoveDialog>,
     pub source_editor: Option<SourceEditor>,
     pub settings_form: Option<Box<AppConfig>>,
     pub settings_msg: Option<String>,
@@ -177,7 +236,7 @@ impl AppGui {
             changelog: None,
             dep_dialog: None,
             paste_note: None,
-            confirm_uninstall: None,
+            remove_dialog: None,
             source_editor: None,
             settings_form: None,
             settings_msg: None,
@@ -791,25 +850,71 @@ impl AppGui {
             }
         }
 
-        if let Some((key, name)) = self.confirm_uninstall.clone() {
-            egui::Window::new("Remove addon?")
+        // AF-UX3a spec 1: modal Remove confirmation. The destructive action
+        // is the explicit confirm button; Cancel, Escape and the close button
+        // dismiss without side effects. No danger color (owner-approved spec).
+        if self.remove_dialog.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel_remove_dialog(&mut self.remove_dialog);
+        }
+        if let Some(dlg) = self.remove_dialog.clone() {
+            let title = if dlg.targets.len() == 1 {
+                "Remove addon?".to_string()
+            } else {
+                format!("Remove {} addons?", dlg.targets.len())
+            };
+            let mut cmds: Vec<Cmd> = Vec::new();
+            let mut open = true;
+            let mut dismissed = false;
+            egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Delete the folders of “{name}” from the AddOns directory?"
-                    ));
+                    if dlg.targets.len() == 1 {
+                        ui.label(format!(
+                            "Delete the folders of “{}” from the AddOns directory?",
+                            dlg.targets[0].1
+                        ));
+                    } else {
+                        ui.label("Delete the folders of these addons from the AddOns directory?");
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (_, name) in &dlg.targets {
+                                    ui.label(egui::RichText::new(name).strong());
+                                }
+                            });
+                    }
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Remove").clicked() {
-                            self.send(Cmd::Uninstall(key.clone()));
-                            self.confirm_uninstall = None;
+                        if ui
+                            .button(if dlg.targets.len() == 1 {
+                                "Remove"
+                            } else {
+                                "Remove all"
+                            })
+                            .clicked()
+                        {
+                            for key in confirm_remove_dialog(&mut self.remove_dialog) {
+                                cmds.push(Cmd::Uninstall(key));
+                            }
+                            dismissed = true;
                         }
                         if ui.button("Cancel").clicked() {
-                            self.confirm_uninstall = None;
+                            dismissed = true;
                         }
                     });
                 });
+            // confirm, Cancel, Escape and the close button all dismiss; the
+            // confirm has already queued exactly the named addons above
+            if dismissed || !open {
+                cancel_remove_dialog(&mut self.remove_dialog);
+            }
+            for c in cmds {
+                self.send(c);
+            }
         }
 
         if let Some(ed) = self.source_editor.clone() {

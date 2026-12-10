@@ -435,7 +435,12 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     for act in acts {
         match act {
             Act::OpenMenu(key) => app.addon_menu = Some(key),
-            Act::ConfirmUninstall(k, n) => app.confirm_uninstall = Some((k, n)),
+            // AF-UX3a spec 1: per-row Remove opens the modal confirmation;
+            // the destructive command runs only from the dialog's confirm.
+            Act::ConfirmUninstall(k, n) => crate::app::open_remove_dialog(
+                &mut app.remove_dialog,
+                crate::app::RemoveDialog::single(k, n),
+            ),
         }
     }
     if let Some(col) = sort_req {
@@ -1439,6 +1444,124 @@ fn fmt_date(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|dt| dt.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod ux3a_tests {
+    //! AF-UX3a state machines: Remove confirmation dialog, selection model,
+    //! toolbar visibility. Plain #[test]s on the extracted logic, like
+    //! [`layout_tests`].
+
+    use crate::app::{
+        cancel_remove_dialog, confirm_remove_dialog, open_remove_dialog, RemoveDialog,
+    };
+    use std::collections::BTreeSet;
+
+    fn sel(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    // ---- dialog state machine (spec 1) ----
+
+    #[test]
+    fn dialog_opens_for_single_and_bulk_targets() {
+        let mut st = None;
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:2382", "BigWigs"));
+        let d = st.clone().expect("open");
+        assert_eq!(
+            d.targets,
+            vec![("curse:2382".to_string(), "BigWigs".to_string())]
+        );
+
+        open_remove_dialog(&mut st, RemoveDialog::single("github:a/b", "Deck"));
+        let d = st.clone().expect("bulk open");
+        assert_eq!(d.targets.len(), 1);
+
+        let selected = sel(&["curse:1", "curse:2"]);
+        let addons = vec![
+            addon_state("curse:1", "One"),
+            addon_state("curse:2", "Two"),
+            addon_state("curse:3", "Three"),
+        ];
+        let bulk = RemoveDialog::bulk(&selected, &addons);
+        assert_eq!(
+            bulk.targets,
+            vec![
+                ("curse:1".to_string(), "One".to_string()),
+                ("curse:2".to_string(), "Two".to_string()),
+            ],
+            "bulk dialog lists exactly the selected addons"
+        );
+    }
+
+    #[test]
+    fn dialog_confirm_dispatches_exactly_the_named_addons() {
+        let mut st = None;
+        open_remove_dialog(
+            &mut st,
+            RemoveDialog {
+                targets: vec![
+                    ("curse:1".to_string(), "One".to_string()),
+                    ("curse:3".to_string(), "Three".to_string()),
+                ],
+            },
+        );
+        let keys = confirm_remove_dialog(&mut st);
+        assert_eq!(keys, vec!["curse:1".to_string(), "curse:3".to_string()]);
+        assert!(st.is_none(), "confirm closes the dialog");
+    }
+
+    #[test]
+    fn dialog_cancel_and_escape_close_without_side_effects() {
+        let mut st = None;
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:1", "One"));
+        cancel_remove_dialog(&mut st); // Cancel button and Escape share this path
+        assert!(st.is_none());
+        assert!(
+            confirm_remove_dialog(&mut st).is_empty(),
+            "confirm after dismiss yields no commands"
+        );
+    }
+
+    #[test]
+    fn dialog_open_while_open_replaces_the_targets() {
+        // Defined behavior (spec 1): latest remove request wins, no queue, no
+        // side effect from the replaced request.
+        let mut st = None;
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:1", "One"));
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:2", "Two"));
+        let keys = confirm_remove_dialog(&mut st);
+        assert_eq!(keys, vec!["curse:2".to_string()]);
+        assert!(st.is_none());
+    }
+
+    fn addon_state(key: &str, name: &str) -> addons_forever_core::store::AddonState {
+        use addons_forever_core::types::{Channel, ProviderKind};
+        let (p, id) = key.split_once(':').unwrap();
+        addons_forever_core::store::AddonState {
+            key: key.into(),
+            provider: ProviderKind::parse(p).unwrap(),
+            external_id: id.into(),
+            name: name.into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![name.into()],
+            fingerprints: vec![],
+            installed_version: None,
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
 }
 
 #[cfg(test)]

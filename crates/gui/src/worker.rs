@@ -1885,15 +1885,44 @@ mod tests {
         // autosaves [ui]. The autosave must not clobber the addon sections:
         // the worker applies the delta to ITS OWN current config (the UI no
         // longer writes the ini at all).
+        // AF-UX3a: the section keeps every intent EXCEPT the per-addon auto
+        // flag - write_overrides no longer writes one (auto-update is global).
         let mut worker_cfg = AppConfig::default();
         worker_cfg.addons.insert(
             "curse:2382".into(),
             addons_forever_core::config::AddonOverride {
-                auto_update: Some(true),
+                auto_update: Some(true), // legacy in-memory state
                 folders: vec!["BigWigs".into()],
                 ..Default::default()
             },
         );
+        let mut store = addons_forever_core::store::StateStore::default();
+        let mut row = addons_forever_core::store::AddonState {
+            key: "curse:2382".into(),
+            provider: addons_forever_core::types::ProviderKind::Curse,
+            external_id: "2382".into(),
+            name: "BigWigs".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["BigWigs".into()],
+            fingerprints: vec![],
+            installed_version: None,
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: addons_forever_core::types::Channel::Stable,
+            auto_update: true,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        };
+        row.fingerprints.push(1);
+        store.upsert(row);
+        store.write_overrides(&mut worker_cfg);
         assert!(apply_ui_config(
             &mut worker_cfg,
             None,
@@ -1903,13 +1932,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = addons_forever_core::config::AppConfig::config_path(tmp.path());
         worker_cfg.save(&path).unwrap();
-        let reloaded = addons_forever_core::config::AppConfig::load(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("[addon curse:2382]\nauto_update"),
+            "per-addon auto flag written: {text}"
+        );
+        let (reloaded, mig) =
+            addons_forever_core::config::AppConfig::load_with_report(&path).unwrap();
+        assert!(
+            mig.is_none(),
+            "a saved file carries no legacy flags => one-time migration"
+        );
         let saved = reloaded
             .addons
             .get("curse:2382")
             .expect("[addon ...] section survives the autosave");
         assert_eq!(saved.folders, vec!["BigWigs".to_string()]);
-        assert_eq!(saved.auto_update, Some(true));
+        assert_eq!(saved.auto_update, None);
         assert_eq!(reloaded.ui.window_w, 1200.0);
     }
 }
