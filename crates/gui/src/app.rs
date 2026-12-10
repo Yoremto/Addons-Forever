@@ -802,15 +802,9 @@ impl AppGui {
                             channel: None,
                         });
                     }
-                    let mut auto = a.auto_update;
-                    if ui.checkbox(&mut auto, "Automatic updates").changed() {
-                        cmds.push(Cmd::SetFlags {
-                            key: a.key.clone(),
-                            auto: Some(auto),
-                            ignored: None,
-                            channel: None,
-                        });
-                    }
+                    // AF-UX3a spec 3: the per-addon Auto toggle is retired -
+                    // auto-update is a single global setting (see Settings).
+                    ui.weak("Automatic updates are global now (Settings tab).");
                     ui.horizontal(|ui| {
                         ui.label("Channel");
                         egui::ComboBox::from_id_salt("menu-channel")

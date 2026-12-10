@@ -25,8 +25,15 @@ fn main() -> eframe::Result<()> {
 
     // config first: the instance lock is keyed to the AddOns installation
     let config_path = addons_forever_core::config::AppConfig::config_path(&data_dir);
-    let mut cfg = match addons_forever_core::config::AppConfig::load(&config_path) {
-        Ok(c) => c,
+    // AF-UX3a spec 3: the loader collapses legacy per-addon auto_update flags
+    // into the global setting and reports the migration (recorded once).
+    let mut cfg;
+    let auto_update_migration;
+    match addons_forever_core::config::AppConfig::load_with_report(&config_path) {
+        Ok((c, mig)) => {
+            cfg = c;
+            auto_update_migration = mig;
+        }
         Err(e) => {
             let msg = format!("Could not read {}:\n{e}", config_path.display());
             if is_cli {
@@ -87,7 +94,12 @@ fn main() -> eframe::Result<()> {
     );
 
     let version: &'static str = env!("CARGO_PKG_VERSION");
-    let handle = worker::spawn(cfg.clone(), data_dir.clone(), version);
+    let handle = worker::spawn(
+        cfg.clone(),
+        data_dir.clone(),
+        version,
+        auto_update_migration,
+    );
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

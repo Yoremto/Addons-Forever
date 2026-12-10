@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use addons_forever_core::config::AppConfig;
+use addons_forever_core::config::{AppConfig, AutoUpdateMigration};
 use addons_forever_core::engine::deps::{self, DepStatus};
 use addons_forever_core::engine::install::{self, InstallProgress};
 use addons_forever_core::engine::scan;
@@ -190,7 +190,12 @@ pub struct ExportManifest {
     pub addons: Vec<ExportEntry>,
 }
 
-pub fn spawn(cfg: Arc<AppConfig>, data_dir: PathBuf, app_version: &'static str) -> WorkerHandle {
+pub fn spawn(
+    cfg: Arc<AppConfig>,
+    data_dir: PathBuf,
+    app_version: &'static str,
+    migration: Option<AutoUpdateMigration>,
+) -> WorkerHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let handle_tx = cmd_tx.clone();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Ev>();
@@ -212,7 +217,15 @@ pub fn spawn(cfg: Arc<AppConfig>, data_dir: PathBuf, app_version: &'static str) 
                 }
             }
             let _alive = AliveGuard(thread_alive);
-            worker_main(cmd_tx, &mut cmd_rx, &ev_tx, cfg, data_dir, app_version);
+            worker_main(
+                cmd_tx,
+                &mut cmd_rx,
+                &ev_tx,
+                cfg,
+                data_dir,
+                app_version,
+                migration,
+            );
         });
 
     if let Err(e) = spawn_res {
@@ -240,6 +253,7 @@ fn worker_main(
     cfg: Arc<AppConfig>,
     data_dir: PathBuf,
     app_version: &'static str,
+    migration: Option<AutoUpdateMigration>,
 ) {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -256,7 +270,7 @@ fn worker_main(
     };
     let body = std::panic::AssertUnwindSafe(|| {
         rt.block_on(async {
-            run(cmd_tx, cmd_rx, ev, cfg, data_dir, app_version).await;
+            run(cmd_tx, cmd_rx, ev, cfg, data_dir, app_version, migration).await;
         })
     });
     if let Err(p) = std::panic::catch_unwind(body) {
@@ -985,7 +999,8 @@ impl Worker {
             .await;
             let key = addons_forever_core::store::AddonState::key(provider, &e.external_id);
             if let Some(st) = self.store.addons.get_mut(&key) {
-                st.auto_update = e.auto_update;
+                // AF-UX3a spec 3: the manifest's per-addon auto flag is not
+                // applied; imported addons follow the current global switch.
                 if let Some(ch) = entry_channel {
                     st.channel = ch;
                 }
@@ -1133,6 +1148,9 @@ impl Worker {
         );
         self.cfg = Arc::new(new_cfg);
         self.ctx = AppCtx::new(self.cfg.clone(), self.ctx.app_version);
+        // AF-UX3a spec 3: the global switch owns auto-update - every managed
+        // row follows it (local pseudo-addons never auto-update and stay off).
+        sync_rows_to_global(&mut self.store, self.cfg.updates.auto_update);
         self.setup_watcher();
         self.log("settings saved");
         self.emit_state();
@@ -1272,6 +1290,35 @@ impl Worker {
     }
 }
 
+/// AF-UX3a spec 3: the one-time log line recorded when a legacy ini carries
+/// per-addon auto-update flags and they collapse into the global setting.
+fn auto_update_migration_log_line(m: &AutoUpdateMigration) -> String {
+    format!(
+        "auto-update: migrated {} per-addon setting(s) to the global switch (now {})",
+        m.flags_found,
+        if m.global_on { "on" } else { "off" }
+    )
+}
+
+/// AF-UX3a spec 3: sync managed store rows to the global auto-update
+/// setting. Returns the number of rows changed. Local pseudo-addons are
+/// never auto-updated and keep their flag at false.
+fn sync_rows_to_global(store: &mut addons_forever_core::store::StateStore, global: bool) -> usize {
+    let mut changed = 0;
+    for a in store.addons.values_mut() {
+        if a.provider == addons_forever_core::types::ProviderKind::Zip
+            && a.external_id.starts_with("local:")
+        {
+            continue;
+        }
+        if a.auto_update != global {
+            a.auto_update = global;
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// Apply a UI autosave delta to `cfg` (values clamped exactly like the ini
 /// parser). Returns true when anything changed.
 fn apply_ui_config(
@@ -1322,6 +1369,7 @@ async fn run(
     cfg: Arc<AppConfig>,
     data_dir: PathBuf,
     app_version: &'static str,
+    migration: Option<AutoUpdateMigration>,
 ) {
     // Fold legacy state.json/egui-ui.toml/logs into the ini, then delete them.
     let mut cfg = (*cfg).clone();
@@ -1357,6 +1405,18 @@ async fn run(
             w.log(format!(
                 "removed {n} stale download file(s) from the scratch dir"
             ));
+        }
+    }
+    // AF-UX3a spec 3: the loader collapsed legacy per-addon auto flags into
+    // the global setting. Record ONE log line (user-visible, Log tab) and
+    // persist the collapsed config immediately, so the ini stops carrying the
+    // flags on the very first save from this process - the migration is
+    // one-time and the worker stays the single ini writer (AF-IMP-1).
+    if let Some(m) = migration {
+        w.log(auto_update_migration_log_line(&m));
+        let path = addons_forever_core::config::AppConfig::config_path(&data_dir);
+        if let Err(e) = w.cfg.save(&path) {
+            w.log(format!("auto-update migration save failed: {e}"));
         }
     }
     w.emit_state();
@@ -1865,6 +1925,101 @@ mod tests {
             !apply_ui_config(&mut cfg, Some(2.5), Some(600.0), Some(8000.0)),
             "same values = no write"
         );
+    }
+
+    fn row(key: &str, provider: &str, auto: bool) -> addons_forever_core::store::AddonState {
+        use addons_forever_core::store::AddonState;
+        use addons_forever_core::types::{Channel, ProviderKind};
+        let (p, id) = key.split_once(':').unwrap();
+        let provider = ProviderKind::parse(provider).unwrap();
+        AddonState {
+            key: AddonState::key(provider, id),
+            provider,
+            external_id: provider_str_id(p, id),
+            name: key.into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![key.into()],
+            fingerprints: vec![],
+            installed_version: None,
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: auto,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    fn provider_str_id(p: &str, id: &str) -> String {
+        let _ = p;
+        id.into()
+    }
+
+    /// AF-UX3a spec 3: the startup migration log line - the worker records
+    /// exactly ONE line per migrated ini (a single call at startup; the
+    /// collapsed flags are gone, so later loads report no migration).
+    #[test]
+    fn auto_update_migration_records_exactly_one_log_line() {
+        let m = AutoUpdateMigration {
+            flags_found: 3,
+            global_on: true,
+        };
+        let line = auto_update_migration_log_line(&m);
+        assert!(line.contains("3"), "counts the flags: {line}");
+        assert!(line.contains("on"), "names the collapsed state: {line}");
+        let off = auto_update_migration_log_line(&AutoUpdateMigration {
+            flags_found: 1,
+            global_on: false,
+        });
+        assert!(off.contains("off"));
+        // core guarantees the one-time part: no flags on reload => no report
+        let mut cfg = AppConfig::default();
+        cfg.addons.insert(
+            "curse:2382".into(),
+            addons_forever_core::config::AddonOverride {
+                auto_update: Some(true),
+                ..Default::default()
+            },
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AppConfig::config_path(tmp.path());
+        cfg.save(&path).unwrap(); // write_overrides/to_ini_text strip the flag
+        let (again, mig) = AppConfig::load_with_report(&path).unwrap();
+        assert!(mig.is_none());
+        assert!(!again.updates.auto_update); // global untouched by the strip
+    }
+
+    /// AF-UX3a spec 3: the worker's target selection (rows' auto flags)
+    /// follows the global setting; local pseudo-addons stay off.
+    #[test]
+    fn sync_rows_to_global_follows_the_setting() {
+        use addons_forever_core::store::StateStore;
+        let mut store = StateStore::default();
+        let mut managed_on = row("curse:1", "curse", true);
+        managed_on.external_id = "1".into();
+        let mut managed_off = row("curse:2", "curse", false);
+        managed_off.external_id = "2".into();
+        let mut local = row("zip:local:Foo", "zip", false);
+        local.external_id = "local:Foo".into();
+        local.manual = true;
+        for st in [managed_on, managed_off, local] {
+            store.upsert(st);
+        }
+        assert_eq!(sync_rows_to_global(&mut store, true), 1);
+        assert!(store.addons["curse:1"].auto_update);
+        assert!(store.addons["curse:2"].auto_update);
+        assert!(!store.addons["zip:local:Foo"].auto_update);
+        assert_eq!(sync_rows_to_global(&mut store, true), 0, "idempotent");
+        assert_eq!(sync_rows_to_global(&mut store, false), 2);
+        assert!(!store.addons["curse:1"].auto_update);
+        assert!(!store.addons["zip:local:Foo"].auto_update);
     }
 
     #[test]

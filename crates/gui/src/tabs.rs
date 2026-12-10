@@ -215,10 +215,12 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // tri-state: checked = all visible selected, indeterminate
                 // (dash) = partial. A click on the dash selects all.
                 let mut checked = tri == Some(true);
-                let resp = ui.add(
-                    egui::Checkbox::new(&mut checked, "Sel").indeterminate(tri.is_none()),
-                );
-                if resp.on_hover_text("Select / deselect all visible rows").changed() {
+                let resp =
+                    ui.add(egui::Checkbox::new(&mut checked, "Sel").indeterminate(tri.is_none()));
+                if resp
+                    .on_hover_text("Select / deselect all visible rows")
+                    .changed()
+                {
                     apply_select_all(&mut app.selection, &vis, checked);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -1237,8 +1239,14 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
         ui.group(|ui| {
             ui.heading("Updates");
-            ui.checkbox(&mut form.updates.auto_update, "Automatic updates (background timer)")
-                .on_hover_text("Check and install updates automatically for addons with Auto enabled");
+            // AF-UX3a spec 3: the single global switch. It replaces the old
+            // bulk-enable header checkbox; legacy per-addon ini flags
+            // collapsed into it on load.
+            ui.checkbox(&mut form.updates.auto_update, "Auto-update all addons")
+                .on_hover_text(
+                    "Check for updates on the timer and install them for every addon. \
+                     This is the only auto-update switch; per-addon flags no longer exist.",
+                );
             ui.checkbox(&mut form.updates.check_on_startup, "Check for updates on startup");
             ui.checkbox(&mut form.ui.scan_on_start, "Scan AddOns folder on startup");
             ui.horizontal(|ui| {
