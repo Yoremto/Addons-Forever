@@ -258,10 +258,10 @@ pub async fn check_updates(
     check_updates_inner(ctx, store, &providers, sel, on_progress).await
 }
 
-/// Apply updates sequentially (concurrency 1: no zip storms). `fetch` supplies
-/// the downloaded archive bytes for an addon (network in production, in-memory
-/// in tests); on success the store state is updated, on failure the addon is
-/// recorded and the run continues.
+/// Apply updates sequentially (concurrency 1: no zip storms). `fetch` stages
+/// the archive for an addon on disk (network in production, a temp file in
+/// tests) and returns its path; on success the store state is updated, on
+/// failure the addon is recorded and the run continues.
 #[allow(clippy::type_complexity)] // the progress sink needs the inline dyn type:
                                   // a type alias with a named lifetime erases the higher-ranked FnMut(InstallProgress).
 pub(crate) async fn apply_updates_with(
@@ -274,12 +274,14 @@ pub(crate) async fn apply_updates_with(
         &AddonState,
         &UpdateInfo,
         Box<dyn FnMut(InstallProgress) + Send>,
-    ) -> BoxFuture<'static, Result<Vec<u8>>>,
+    ) -> BoxFuture<'static, Result<std::path::PathBuf>>,
 ) -> Result<ApplySummary> {
     let mut summary = ApplySummary::default();
-    // ownership snapshot for AF-06/AF-08, taken before any mutation
-    let owned = store.folder_owners();
     for info in infos {
+        // AF-IMP-2 ownership snapshot for AF-06/AF-08, taken per item: a
+        // batch snapshot let a later item in the same run overwrite a folder
+        // the previous item had just (re)registered for a different addon.
+        let owned = store.folder_owners();
         let Some(state) = store.addons.get(&info.key) else {
             summary
                 .failed
@@ -288,7 +290,7 @@ pub(crate) async fn apply_updates_with(
         };
         let meta = meta_stub_for(state);
         let key = info.key.clone();
-        let bytes = {
+        let staged = {
             // progress events flow through a channel; the fetch future is polled
             // with a short timeout so events can be forwarded while downloading.
             let (tx, rx) = std::sync::mpsc::channel::<InstallProgress>();
@@ -324,18 +326,19 @@ pub(crate) async fn apply_updates_with(
             }
         };
         let mut progress = |p: InstallProgress| on_progress(&info.key, &p);
-        match install::install_from_bytes(
+        let outcome = install::install_from_zip_file(
             ctx,
             addons_dir,
             &meta,
             &info.target,
-            bytes,
+            &staged,
             &owned,
             &info.key,
             &mut progress,
         )
-        .await
-        {
+        .await;
+        let _ = std::fs::remove_file(&staged);
+        match outcome {
             Ok(outcome) => {
                 let old_folders = store
                     .addons
@@ -344,11 +347,16 @@ pub(crate) async fn apply_updates_with(
                     .unwrap_or_default();
                 if let Some(state) = store.addons.get_mut(&info.key) {
                     state.installed_file_id = Some(info.target.file_id.clone());
+                    // AF-IMP-2: a TOC without `## Version:` must not leave the
+                    // state version-less: the applied published version is the
+                    // installed version, or every later check sees a fresh
+                    // incomparable file as an update forever.
                     state.installed_version = outcome
                         .version
                         .clone()
                         .or_else(|| Some(info.version.clone()));
                     state.folders = outcome.folders.clone();
+                    state.size_bytes = outcome.size_bytes; // mirror the install path
                     state.pending_update = None;
                 }
                 // AF-08: folders the update dropped are removed (ownership map
@@ -391,7 +399,7 @@ pub async fn apply_updates(
     let mut fetch = |state: &AddonState,
                      info: &UpdateInfo,
                      mut prog: Box<dyn FnMut(InstallProgress) + Send>|
-     -> BoxFuture<'static, Result<Vec<u8>>> {
+     -> BoxFuture<'static, Result<std::path::PathBuf>> {
         let ctx = ctx.clone();
         let meta = meta_stub_for(state);
         let file = info.target.clone();
@@ -589,12 +597,15 @@ mod tests {
         }];
 
         let zip_bytes = build_zip("Test", "1.2.0");
-        // fetch forwards two download-progress events, then returns the zip
+        // fetch stages the archive on disk (as `download_zip` does), forwards
+        // two download-progress events, then returns the staged path
+        let zip_path = tmp.path().join("f2.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
         let mut fetch = move |_: &AddonState,
                               _: &UpdateInfo,
                               mut prog: Box<dyn FnMut(InstallProgress) + Send>|
-              -> BoxFuture<'static, Result<Vec<u8>>> {
-            let bytes = zip_bytes.clone();
+              -> BoxFuture<'static, Result<std::path::PathBuf>> {
+            let path = zip_path.clone();
             Box::pin(async move {
                 prog(InstallProgress::Downloading {
                     bytes: 0,
@@ -605,7 +616,7 @@ mod tests {
                     bytes: 100,
                     total: Some(100),
                 });
-                Ok(bytes)
+                Ok(path)
             })
         };
 
@@ -1032,12 +1043,14 @@ mod tests {
         ];
 
         let zip_bytes = build_zip("Test", "1.2.0");
+        let zip_path = tmp.path().join("up.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
         let mut fetch = |_: &AddonState,
                          _: &UpdateInfo,
                          _: Box<dyn FnMut(InstallProgress) + Send>|
-         -> BoxFuture<'static, Result<Vec<u8>>> {
-            let bytes = zip_bytes.clone();
-            Box::pin(async move { Ok(bytes) })
+         -> BoxFuture<'static, Result<std::path::PathBuf>> {
+            let path = zip_path.clone();
+            Box::pin(async move { Ok(path) })
         };
         let ctx = ctx();
         let summary = apply_updates_with(
@@ -1066,5 +1079,179 @@ mod tests {
         if backup_root.is_dir() {
             assert!(std::fs::read_dir(&backup_root).unwrap().count() <= 3);
         }
+    }
+
+    fn stage(tmp: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = tmp.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    /// AF-IMP-2: `folder_owners` is recomputed per item, so a folder a
+    /// previous item of the same batch registered is protected from the
+    /// next item (with one batch-wide snapshot they clobbered each other).
+    #[tokio::test]
+    async fn apply_updates_rechecks_folder_ownership_per_item() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        fn build_zip(name: &str, version: &str) -> Vec<u8> {
+            let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default();
+            z.start_file(format!("{name}/{name}.toc"), opts).unwrap();
+            z.write_all(
+                format!("## Title: {name}\n## Version: {version}\n## Interface: 16001\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+            z.finish().unwrap().into_inner()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&addons).unwrap();
+
+        let mut store = StateStore::default();
+        store.upsert(state(ProviderKind::Curse, "1", &["One"]));
+        store.upsert(state(ProviderKind::Curse, "2", &["Two"]));
+        let infos = vec![
+            UpdateInfo {
+                key: "curse:1".into(),
+                name: "One".into(),
+                current: Some("1.0.0".into()),
+                target: file("f1", "1.1.0", 10),
+                version: "1.1.0".into(),
+            },
+            UpdateInfo {
+                key: "curse:2".into(),
+                name: "Two".into(),
+                current: Some("1.0.0".into()),
+                target: file("f2", "1.1.0", 11),
+                version: "1.1.0".into(),
+            },
+        ];
+        // curse:1's new release ships a folder "Shared"; curse:2's does too
+        let p1 = stage(tmp.path(), "a.zip", &build_zip("Shared", "1.1.0"));
+        let p2 = stage(tmp.path(), "b.zip", &build_zip("Shared", "9.9.9"));
+        let paths = std::collections::VecDeque::from(vec![p1, p2]);
+        let mut queue = paths;
+        let mut fetch = move |_: &AddonState,
+                              _: &UpdateInfo,
+                              _: Box<dyn FnMut(InstallProgress) + Send>|
+              -> BoxFuture<'static, Result<std::path::PathBuf>> {
+            let path = queue.pop_front().unwrap();
+            Box::pin(async move { Ok(path) })
+        };
+        let ctx = ctx();
+        let summary = apply_updates_with(
+            &ctx,
+            &mut store,
+            &infos,
+            &addons,
+            &mut |_, _| {},
+            &mut fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.updated, 1, "{:?}", summary.updated_keys);
+        assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
+        assert_eq!(summary.failed[0].0, "curse:2");
+        assert!(
+            summary.failed[0].1.contains("owned by curse:1"),
+            "second item refused: {}",
+            summary.failed[0].1
+        );
+        assert_eq!(
+            store.get(ProviderKind::Curse, "1").unwrap().folders,
+            vec!["Shared".to_string()]
+        );
+        // the folder on disk is the first addon's build, not a clobber
+        let toc = std::fs::read_to_string(addons.join("Shared").join("Shared.toc")).unwrap();
+        assert!(toc.contains("1.1.0"), "{toc}");
+        assert!(
+            !toc.contains("9.9.9"),
+            "second item must not have installed: {toc}"
+        );
+    }
+
+    /// AF-IMP-2: a successful update records the installed size (the install
+    /// paths do; the update success path left it at the pre-update value).
+    /// AF-IMP-2: a TOC without `## Version:` falls back to the published
+    /// version, so the addon is never version-less in the store (a
+    /// version-less state re-flags every newly published file as an update:
+    /// the perpetual phantom update).
+    #[tokio::test]
+    async fn apply_updates_versionless_toc_sets_published_version_and_size() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        // TOC deliberately has no `## Version:` line
+        let mut z = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default();
+        z.start_file("Test/Test.toc", opts).unwrap();
+        z.write_all(b"## Title: Test\n## Interface: 16001\nTest.lua\n")
+            .unwrap();
+        z.start_file("Test/Test.lua", opts).unwrap();
+        z.write_all(b"-- content bytes\n").unwrap();
+        let zip_bytes = z.finish().unwrap().into_inner();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&addons).unwrap();
+        std::fs::create_dir_all(addons.join("Test")).unwrap();
+        std::fs::write(addons.join("Test").join("Test.toc"), b"## Version: 1.0.0\n").unwrap();
+
+        let mut store = StateStore::default();
+        store.upsert(state(ProviderKind::Curse, "1", &["Test"]));
+        let infos = vec![UpdateInfo {
+            key: "curse:1".into(),
+            name: "Test".into(),
+            current: Some("1.0.0".into()),
+            target: file("f2", "1.2.0", 100),
+            version: "1.2.0".into(),
+        }];
+        let zip_path = stage(tmp.path(), "nov.zip", &zip_bytes);
+        let mut fetch = move |_: &AddonState,
+                              _: &UpdateInfo,
+                              _: Box<dyn FnMut(InstallProgress) + Send>|
+              -> BoxFuture<'static, Result<std::path::PathBuf>> {
+            let path = zip_path.clone();
+            Box::pin(async move { Ok(path) })
+        };
+        let ctx = ctx();
+        let summary = apply_updates_with(
+            &ctx,
+            &mut store,
+            &infos,
+            &addons,
+            &mut |_, _| {},
+            &mut fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.updated, 1, "{:?}", summary.failed);
+        let st = store.get(ProviderKind::Curse, "1").unwrap();
+        assert_eq!(
+            st.installed_version.as_deref(),
+            Some("1.2.0"),
+            "published version recorded when the TOC carries none"
+        );
+        assert!(
+            st.size_bytes > 0,
+            "installed size recorded: {}",
+            st.size_bytes
+        );
+        // and no perpetual phantom update: a freshly published file with the
+        // same version is not an update for the recorded state
+        assert!(
+            !update_needed(st, &file("f3", "1.2.0", 200)),
+            "same version, new file id → up to date"
+        );
+        assert!(
+            update_needed(st, &file("f4", "1.3.0", 200)),
+            "a genuinely newer file is still an update"
+        );
     }
 }

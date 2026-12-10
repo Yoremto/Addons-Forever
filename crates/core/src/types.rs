@@ -74,7 +74,9 @@ impl ProviderKind {
 }
 
 /// Release channel of a file; ordered so `file.channel <= user_channel` filters.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
     #[default]
@@ -205,7 +207,11 @@ pub struct AppCtx {
 impl AppCtx {
     pub fn new(cfg: Arc<AppConfig>, app_version: &'static str) -> Self {
         let ua = cfg.user_agent(app_version);
-        AppCtx { http: crate::net::build_client(&ua), cfg, app_version }
+        AppCtx {
+            http: crate::net::build_client(&ua),
+            cfg,
+            app_version,
+        }
     }
 
     /// `[network] offline` enforcement. Every code path that can touch the
@@ -249,7 +255,12 @@ impl FileSelect {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| crate::flavor::default_client_version(cfg.app.flavor));
         let interface = crate::flavor::version_to_interface(&version).unwrap_or(0);
-        FileSelect { flavor: cfg.app.flavor, interface, version, channel }
+        FileSelect {
+            flavor: cfg.app.flavor,
+            interface,
+            version,
+            channel,
+        }
     }
 }
 
@@ -313,7 +324,10 @@ pub trait Provider: Send + Sync {
         _meta: &RemoteMeta,
         file: &RemoteFile,
     ) -> Result<Option<String>> {
-        Ok(file.changelog_url.clone().map(|u| format!("Changelog: {u}")))
+        Ok(file
+            .changelog_url
+            .clone()
+            .map(|u| format!("Changelog: {u}")))
     }
 
     /// Pick the best file for a selection. Overridable for providers with rich
@@ -349,11 +363,12 @@ pub fn pick_generic(meta: &RemoteMeta, sel: &FileSelect) -> Option<RemoteFile> {
         return Some(f);
     }
     // compatible-any: providers with no flavor metadata at all
-    best(&
-        candidates
+    best(
+        &candidates
             .into_iter()
             .filter(|f| f.flavors.is_empty() && !f.flavor_meta)
-            .collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Parse a loose version string into a comparable numeric key.
@@ -419,7 +434,10 @@ mod pick_tests {
         // GitHub releases and plain zips publish no flavor metadata: they must
         // keep installing (the catchall is their only path).
         let meta = meta_of(vec![rf("zip-1", &[], false, 100)]);
-        assert_eq!(pick_generic(&meta, &sel(Flavor::Forever)).unwrap().file_id, "zip-1");
+        assert_eq!(
+            pick_generic(&meta, &sel(Flavor::Forever)).unwrap().file_id,
+            "zip-1"
+        );
     }
 
     #[test]
@@ -429,6 +447,9 @@ mod pick_tests {
             rf("untagged", &[], false, 200),
             rf("forever", &[Flavor::Forever], true, 100),
         ]);
-        assert_eq!(pick_generic(&meta, &sel(Flavor::Forever)).unwrap().file_id, "forever");
+        assert_eq!(
+            pick_generic(&meta, &sel(Flavor::Forever)).unwrap().file_id,
+            "forever"
+        );
     }
 }

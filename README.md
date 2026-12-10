@@ -11,7 +11,7 @@ with [egui](https://github.com/emilk/egui).
 - **Clean.** Native widgets, keyboard friendly, no webview.
 - **Easy.** Point the app at your AddOns folder, press Scan, done.
 - **Private.** No telemetry, no analytics, no accounts. The app contacts addon
-  providers (CurseForge, GitHub, Tukui, WoWInterface, Wago) when it fetches addons
+  providers (CurseForge, GitHub, Tukui, WoWInterface, WowUp Hub) when it fetches addons
   for you, and checks GitHub Releases once at startup for a newer app version
   (it only reports it to you; nothing downloads until you say so). Their servers
   log those requests the same way any web download is logged, and that is all
@@ -58,9 +58,10 @@ always reflects what is installed. Turn it off in Settings
 ("Scan AddOns folder on startup").
 
 Building from source: `cargo build --release` builds for your machine.
-`./scripts/build-release.sh <targets...>` produces portable, signed archives for
-Windows, Linux and macOS (see the header of the script for cross-compilation
-requirements).
+`./scripts/build-release.sh <targets...>` produces portable archives for
+Windows, Linux and macOS; only the macOS app bundles are signed, and only
+ad-hoc (no Developer ID certificate, see the header of the script for
+cross-compilation requirements).
 
 ## CLI
 
@@ -79,7 +80,7 @@ addons-forever cli selfupdate
 
 ## Tests
 
-`cargo test --workspace` runs 82 offline tests. `FA_LIVE=1 cargo test --workspace`
+`cargo test --workspace` runs 134 offline tests. `FA_LIVE=1 cargo test --workspace`
 adds live smoke tests against CurseForge, Tukui, GitHub, MMOUI and the Hub.
 
 ## Trademarks

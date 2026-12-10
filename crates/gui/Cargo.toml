@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 dirs = "7"
 eframe = { version = "0.37", default-features = false, features = [
@@ -22,23 +21,13 @@ egui_extras = { version = "0.37", features = ["image"] }
 egui = "0.37"
 arboard = "3"
 addons-forever-core = { path = "../core" }
-interprocess = "2"
 open = "5"
 png = "0.18"
 rfd = "0.15"
-self_update = { version = "1", default-features = false, features = [
-    "ureq",
-    "rustls",
-    "archive-zip",
-    "github",
-    "checksums",
-] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 tracing = "0.1"
-tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[bin]]
@@ -49,10 +38,18 @@ path = "src/main.rs"
 tray-icon = "0.26"
 
 [target.'cfg(windows)'.dependencies]
+self_update = { version = "1", default-features = false, features = [
+    "ureq",
+    "rustls",
+    "archive-zip",
+    "github",
+    "checksums",
+] }
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+sha2 = "0.10"
 tempfile = "3"

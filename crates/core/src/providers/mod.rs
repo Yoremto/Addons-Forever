@@ -8,7 +8,7 @@ pub mod mmoui;
 pub mod tukui;
 pub mod zip;
 
-use crate::types::{AppCtx, ProviderKind, Provider};
+use crate::types::{AppCtx, Provider, ProviderKind};
 
 /// All providers, constructed once per app context.
 pub struct Registry {

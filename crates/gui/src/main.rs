@@ -1,4 +1,7 @@
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 //! addons-forever — portable WoW: Forever addon manager (egui GUI).
 
 mod app;
@@ -17,7 +20,8 @@ use app::AppGui;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_cli = args.get(1).map(|a| a.as_str()) == Some("cli");
-    let data_dir = addons_forever_core::util::data_dir().expect("cannot determine app data directory");
+    let data_dir =
+        addons_forever_core::util::data_dir().expect("cannot determine app data directory");
 
     // config first: the instance lock is keyed to the AddOns installation
     let config_path = addons_forever_core::config::AppConfig::config_path(&data_dir);
@@ -38,7 +42,10 @@ fn main() -> eframe::Result<()> {
 
     // AF-22: the lock covers CLI and GUI alike, keyed to the installation
     // being mutated, so no two writers race the same AddOns folder
-    let _single = match single::SingleInstanceGuard::acquire(&data_dir, cfg.app.addons_dir.as_deref()) {
+    let _single = match single::SingleInstanceGuard::acquire(
+        &data_dir,
+        cfg.app.addons_dir.as_deref(),
+    ) {
         Some(g) => g,
         None => {
             if is_cli {
@@ -49,12 +56,18 @@ fn main() -> eframe::Result<()> {
             unsafe {
                 use std::ffi::c_void;
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    MB_ICONINFORMATION, MB_OK, MessageBoxW,
+                    MessageBoxW, MB_ICONINFORMATION, MB_OK,
                 };
-                let msg: Vec<u16> =
-                    "addons-forever is already running (check the system tray).\0".encode_utf16().collect();
+                let msg: Vec<u16> = "addons-forever is already running (check the system tray).\0"
+                    .encode_utf16()
+                    .collect();
                 let title: Vec<u16> = "addons-forever\0".encode_utf16().collect();
-                MessageBoxW(std::ptr::null_mut() as *mut c_void, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(
+                    std::ptr::null_mut() as *mut c_void,
+                    msg.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
             }
             #[cfg(not(windows))]
             eprintln!("addons-forever is already running");
@@ -67,7 +80,11 @@ fn main() -> eframe::Result<()> {
     }
 
     init_logging();
-    tracing::info!("addons-forever {} starting; data dir {}", env!("CARGO_PKG_VERSION"), data_dir.display());
+    tracing::info!(
+        "addons-forever {} starting; data dir {}",
+        env!("CARGO_PKG_VERSION"),
+        data_dir.display()
+    );
 
     let version: &'static str = env!("CARGO_PKG_VERSION");
     let handle = worker::spawn(cfg.clone(), data_dir.clone(), version);
@@ -131,7 +148,8 @@ fn setup_style(ctx: &egui::Context) {
     if !os_fonts.is_empty() {
         let mut defs = egui::FontDefinitions::default();
         for (i, f) in os_fonts.into_iter().enumerate() {
-            defs.font_data.insert(format!("os-ui-{i}"), std::sync::Arc::new(f));
+            defs.font_data
+                .insert(format!("os-ui-{i}"), std::sync::Arc::new(f));
             if let Some(fam) = defs.families.get_mut(&egui::FontFamily::Proportional) {
                 fam.insert(0, format!("os-ui-{i}"));
             }
@@ -145,10 +163,18 @@ fn setup_style(ctx: &egui::Context) {
     // light mode otherwise keeps egui's defaults (9 pt Small next to 13 pt Body).
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(15.5));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
-        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(19.0));
-        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(19.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
     });
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.visuals = egui::Visuals::dark();
@@ -180,11 +206,16 @@ fn fatal(msg: &str) {
     #[cfg(windows)]
     unsafe {
         use std::ffi::c_void;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
         // AF-23: MessageBoxW needs a null-terminated wide string
         let w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
         let t: Vec<u16> = "Addons Forever\0".encode_utf16().collect();
-        MessageBoxW(std::ptr::null_mut() as *mut c_void, w.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            std::ptr::null_mut() as *mut c_void,
+            w.as_ptr(),
+            t.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
     #[cfg(not(windows))]
     eprintln!("{msg}");

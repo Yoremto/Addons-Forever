@@ -29,7 +29,8 @@ mod imp {
             let icon = Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
 
             let menu = Menu::new();
-            let item_show = MenuItem::new(format!("Open Addons Forever ({app_version})"), true, None);
+            let item_show =
+                MenuItem::new(format!("Open Addons Forever ({app_version})"), true, None);
             let item_check = MenuItem::new("Check for updates", true, None);
             let sep = PredefinedMenuItem::separator();
             let item_quit = MenuItem::new("Quit", true, None);

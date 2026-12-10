@@ -15,7 +15,8 @@ use crate::types::ProviderKind;
 /// Public, community-shared CurseForge API key (the one shipped in open-source
 /// managers). Fully overridable in `[network] curse_api_key` — the app never
 /// requires any key to run.
-pub const DEFAULT_CURSE_API_KEY: &str = "$2a$10$bL4bIL5pUWqfcO7KQtnMReakwtfHbNKh6v1uTpKlzhwoueEJQnPnm";
+pub const DEFAULT_CURSE_API_KEY: &str =
+    "$2a$10$bL4bIL5pUWqfcO7KQtnMReakwtfHbNKh6v1uTpKlzhwoueEJQnPnm";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,7 +29,6 @@ pub struct AppConfig {
     /// Per-addon overrides, keyed `provider:external_id`.
     pub addons: BTreeMap<String, AddonOverride>,
 }
-
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -97,7 +97,9 @@ pub struct NetworkSection {
     pub curse_api_key: String,
     /// Optional GitHub token: raises API limits, sent only to api.github.com.
     pub github_token: String,
-    /// Optional Wago key, sent only to addons.wago.io.
+    /// Reserved Wago key. There is no Wago provider module yet, so nothing
+    /// is sent anywhere with it; if a provider lands, it goes only to
+    /// addons.wago.io (allowlisted).
     pub wago_api_key: String,
     /// Never touch the network (browse cached state only).
     pub offline: bool,
@@ -243,7 +245,11 @@ impl AppConfig {
         s.push_str("[updates]\n");
         kv_bool(&mut s, "auto_update", self.updates.auto_update);
         kv_bool(&mut s, "check_on_startup", self.updates.check_on_startup);
-        kv(&mut s, "interval_minutes", &self.updates.interval_minutes.to_string());
+        kv(
+            &mut s,
+            "interval_minutes",
+            &self.updates.interval_minutes.to_string(),
+        );
         kv(&mut s, "channel", self.updates.channel.as_str());
         kv_bool(&mut s, "keep_backups", self.updates.keep_backups);
         s.push('\n');
@@ -289,7 +295,12 @@ impl AppConfig {
     /// configured one (a stale row must not end up mutating a different
     /// AddOns folder). Auto-detection runs only when no path is set.
     pub fn addons_dir(&self) -> Option<PathBuf> {
-        if let Some(p) = self.app.addons_dir.as_deref().filter(|p| !p.trim().is_empty()) {
+        if let Some(p) = self
+            .app
+            .addons_dir
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        {
             return Some(PathBuf::from(p));
         }
         if self.app.auto_detect {
@@ -336,18 +347,33 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
         }
         cfg.app.game_version = s.get("game_version").map(str::to_string);
         cfg.app.update_repo = s.get("update_repo").map(str::to_string);
-        cfg.app.self_update = s.get("self_update").map(|v| parse_bool(v, false)).unwrap_or(cfg.app.self_update);
+        cfg.app.self_update = s
+            .get("self_update")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(cfg.app.self_update);
     }
     if let Some(s) = ini.section(Some("updates")) {
-        cfg.updates.auto_update = s.get("auto_update").map(|v| parse_bool(v, true)).unwrap_or(cfg.updates.auto_update);
-        cfg.updates.check_on_startup = s.get("check_on_startup").map(|v| parse_bool(v, true)).unwrap_or(cfg.updates.check_on_startup);
-        if let Some(v) = s.get("interval_minutes").and_then(|v| v.trim().parse::<u32>().ok()) {
+        cfg.updates.auto_update = s
+            .get("auto_update")
+            .map(|v| parse_bool(v, true))
+            .unwrap_or(cfg.updates.auto_update);
+        cfg.updates.check_on_startup = s
+            .get("check_on_startup")
+            .map(|v| parse_bool(v, true))
+            .unwrap_or(cfg.updates.check_on_startup);
+        if let Some(v) = s
+            .get("interval_minutes")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
             cfg.updates.interval_minutes = v.clamp(5, 7 * 24 * 60);
         }
         if let Some(v) = s.get("channel").and_then(Channel::parse) {
             cfg.updates.channel = v;
         }
-        cfg.updates.keep_backups = s.get("keep_backups").map(|v| parse_bool(v, true)).unwrap_or(cfg.updates.keep_backups);
+        cfg.updates.keep_backups = s
+            .get("keep_backups")
+            .map(|v| parse_bool(v, true))
+            .unwrap_or(cfg.updates.keep_backups);
     }
     if let Some(s) = ini.section(Some("network")) {
         if let Some(v) = s.get("curse_api_key").filter(|v| !v.trim().is_empty()) {
@@ -355,7 +381,10 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
         }
         cfg.network.github_token = s.get("github_token").unwrap_or("").to_string();
         cfg.network.wago_api_key = s.get("wago_api_key").unwrap_or("").to_string();
-        cfg.network.offline = s.get("offline").map(|v| parse_bool(v, false)).unwrap_or(false);
+        cfg.network.offline = s
+            .get("offline")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
     }
     if let Some(s) = ini.section(Some("ui")) {
         if let Some(v) = s.get("theme").and_then(Theme::parse) {
@@ -364,8 +393,14 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
         if let Some(v) = s.get("scale").and_then(|v| v.trim().parse::<f32>().ok()) {
             cfg.ui.scale = v.clamp(0.5, 2.5);
         }
-        cfg.ui.minimize_to_tray = s.get("minimize_to_tray").map(|v| parse_bool(v, false)).unwrap_or(false);
-        cfg.ui.scan_on_start = s.get("scan_on_start").map(|v| parse_bool(v, true)).unwrap_or(true);
+        cfg.ui.minimize_to_tray = s
+            .get("minimize_to_tray")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
+        cfg.ui.scan_on_start = s
+            .get("scan_on_start")
+            .map(|v| parse_bool(v, true))
+            .unwrap_or(true);
         if let Some(v) = s.get("window_w").and_then(|v| v.trim().parse::<f32>().ok()) {
             cfg.ui.window_w = v.clamp(600.0, 8000.0);
         }
@@ -374,13 +409,19 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
         }
     }
     for (name, s) in ini.iter() {
-        let Some(rest) = name.filter(|n| n.starts_with("addon ")) else { continue };
+        let Some(rest) = name.filter(|n| n.starts_with("addon ")) else {
+            continue;
+        };
         let key = rest["addon ".len()..].to_string();
         let (provider, external_id) = match key.split_once(':') {
             Some((p, id)) => (ProviderKind::parse(p), id.to_string()),
             None => (None, key.clone()),
         };
-        let mut o = AddonOverride { provider, external_id: Some(external_id), ..Default::default() };
+        let mut o = AddonOverride {
+            provider,
+            external_id: Some(external_id),
+            ..Default::default()
+        };
         if let Some(v) = s.get("provider").and_then(ProviderKind::parse) {
             o.provider = Some(v);
         }
@@ -389,12 +430,19 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
         }
         o.name = s.get("name").map(str::to_string);
         if let Some(v) = s.get("folders") {
-            o.folders = v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            o.folders = v
+                .split(';')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
         o.channel = s.get("channel").and_then(Channel::parse);
         o.auto_update = s.get("auto_update").map(|v| parse_bool(v, true));
         o.ignored = s.get("ignored").map(|v| parse_bool(v, false));
-        o.pinned = s.get("pinned").map(|v| parse_bool(v, false)).unwrap_or(false);
+        o.pinned = s
+            .get("pinned")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
         o.installed_file_id = s
             .get("installed_file_id")
             .map(|v| v.trim().to_string())
@@ -440,7 +488,9 @@ pub fn autodetect_addons_dir(flavor: Flavor) -> Option<PathBuf> {
             roots.push(pf.join("World of Warcraft"));
         }
         if let Some(drive) = std::env::var("SystemDrive").ok() {
-            roots.push(PathBuf::from(format!("{drive}\\Program Files (x86)\\World of Warcraft")));
+            roots.push(PathBuf::from(format!(
+                "{drive}\\Program Files (x86)\\World of Warcraft"
+            )));
             roots.push(PathBuf::from(format!("{drive}\\Games\\World of Warcraft")));
         }
     }
@@ -453,7 +503,9 @@ pub fn autodetect_addons_dir(flavor: Flavor) -> Option<PathBuf> {
         if let Some(h) = &home {
             bases.push(h.join("Library/Application Support/World of Warcraft"));
         }
-        bases.push(PathBuf::from("/Library/Application Support/World of Warcraft"));
+        bases.push(PathBuf::from(
+            "/Library/Application Support/World of Warcraft",
+        ));
         bases.push(PathBuf::from("/Applications/World of Warcraft"));
         bases.push(PathBuf::from("/Applications/WoW"));
         if let Some(h) = &home {
@@ -477,7 +529,11 @@ pub fn autodetect_addons_dir(flavor: Flavor) -> Option<PathBuf> {
         for base in bases {
             let joined = base.join("World of Warcraft");
             // entries ending in "World of Warcraft" are already the root
-            if base.file_name().map(|n| n == "World of Warcraft").unwrap_or(false) {
+            if base
+                .file_name()
+                .map(|n| n == "World of Warcraft")
+                .unwrap_or(false)
+            {
                 roots.push(base);
             } else {
                 roots.push(joined);
@@ -543,7 +599,10 @@ mod tests {
         assert_eq!(cfg, back);
 
         // update repo ships a default; auto-install is off by default
-        assert_eq!(AppConfig::default().app.update_repo.as_deref(), Some(DEFAULT_UPDATE_REPO));
+        assert_eq!(
+            AppConfig::default().app.update_repo.as_deref(),
+            Some(DEFAULT_UPDATE_REPO)
+        );
         assert!(!AppConfig::default().app.self_update);
         let mut cfg2 = AppConfig::default();
         cfg2.app.self_update = true;
@@ -577,17 +636,16 @@ mod tests {
         // UTF-8 BOM first: Notepad's "UTF-8" files carry one; load must cope.
         std::fs::write(
             &p,
-            format!("\u{feff}[app]\nflavor = forever\naddons_dir = {win_path}\nauto_detect = false\n"),
+            format!(
+                "\u{feff}[app]\nflavor = forever\naddons_dir = {win_path}\nauto_detect = false\n"
+            ),
         )
         .unwrap();
         let cfg = AppConfig::load(&p).unwrap();
         assert_eq!(cfg.app.addons_dir.as_deref(), Some(win_path));
         // fail-closed: the configured path is the effective dir even where
         // that path is not a directory (no silent auto-detect fallback)
-        assert_eq!(
-            cfg.addons_dir(),
-            Some(std::path::PathBuf::from(win_path))
-        );
+        assert_eq!(cfg.addons_dir(), Some(std::path::PathBuf::from(win_path)));
 
         // full production roundtrip: save writes the path raw, load reads it back
         let mut cfg2 = AppConfig::default();

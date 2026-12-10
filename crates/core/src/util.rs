@@ -293,6 +293,27 @@ mod tests {
     }
 
     #[test]
+    fn write_atomic_leaves_no_tmp_litter_when_rename_fails() {
+        // AF-IMP-2: a failed write (here: rename onto a non-empty directory)
+        // removes its unique tmp file, so crashes/collisions cannot pile up
+        // `.tmp` litter in the data dir.
+        let dir = std::env::temp_dir().join("fa-write-atomic-fail-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("addons-forever.ini");
+        std::fs::create_dir_all(&path).unwrap(); // dest is a non-empty dir
+        std::fs::write(path.join("keep"), b"x").unwrap();
+        assert!(write_atomic(&path, b"[ui]\n").is_err(), "rename must fail");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "tmp files leaked: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn lookup_case_insensitive() {
         let dir = std::env::temp_dir().join("fa-lookup-test");
         let _ = std::fs::remove_dir_all(&dir);

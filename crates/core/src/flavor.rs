@@ -73,7 +73,6 @@ impl Flavor {
         }
     }
 
-    /// CurseForge `gameVersionTypeId` (authoritative list: /v1/games/1/version-types).
     /// Map a dotted client version ("1.60.1", "5.5.4", "2.5.6") to its flavor.
     pub fn from_version(p: &str) -> Option<Flavor> {
         let mut parts = p.trim().split('.');
@@ -92,6 +91,7 @@ impl Flavor {
         })
     }
 
+    /// CurseForge `gameVersionTypeId` (authoritative list: /v1/games/1/version-types).
     pub fn curse_type_id(self) -> u32 {
         match self {
             Flavor::Forever => 88568,

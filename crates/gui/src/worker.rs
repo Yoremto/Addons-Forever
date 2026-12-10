@@ -738,7 +738,12 @@ impl Worker {
                 .map_err(|e| e.to_string())?;
             if let Some(st) = self.store.addons.get_mut(&key) {
                 st.installed_file_id = Some(file.file_id.clone());
-                st.installed_version = outcome.version.clone();
+                // AF-IMP-2: a TOC without `## Version:` must not leave the
+                // state version-less: the published version is the fallback.
+                st.installed_version = outcome
+                    .version
+                    .clone()
+                    .or_else(|| Some(file.version.clone()));
                 st.folders = outcome.folders.clone();
                 st.size_bytes = outcome.size_bytes;
                 st.pending_update = None;
@@ -909,7 +914,7 @@ impl Worker {
                 channel: a.channel.as_str().to_string(),
             })
             .collect();
-        addons.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        addons.sort_by_key(|a| a.name.to_lowercase());
         let manifest = ExportManifest {
             format: EXPORT_FORMAT.to_string(),
             version: 1,
@@ -1346,6 +1351,16 @@ async fn run(
         watcher_rx,
     };
     w.setup_watcher();
+    // AF-IMP-2: an interrupted download (crash, kill) left its staged archive
+    // in `.fa-tmp/downloads/` forever; sweep it before any new install work.
+    if let Some(dir) = w.addons_dir() {
+        let n = install::sweep_stale_downloads(&dir);
+        if n > 0 {
+            w.log(format!(
+                "removed {n} stale download file(s) from the scratch dir"
+            ));
+        }
+    }
     w.emit_state();
 
     // startup jobs

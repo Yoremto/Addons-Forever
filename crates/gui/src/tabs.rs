@@ -3,10 +3,10 @@
 //! All tabs collect deferred actions (Cmd / mutations of AppGui fields) and apply
 //! them after table rows render, keeping egui's borrow model happy.
 
-use egui_extras::{Column, TableBuilder};
 use addons_forever_core::config::{AppConfig, Theme};
 use addons_forever_core::flavor::Flavor;
 use addons_forever_core::types::{Channel, ProviderKind};
+use egui_extras::{Column, TableBuilder};
 
 use crate::app::{AppGui, Tab};
 use crate::worker::Cmd;
@@ -18,7 +18,12 @@ pub const ART_EMPTY_DISCOVER: &[u8] = include_bytes!("../../../assets/empty-disc
 pub const ART_EMPTY_LOG: &[u8] = include_bytes!("../../../assets/empty-log.png");
 pub const ART_BADGE_UPDATE: &[u8] = include_bytes!("../../../assets/badge-update.png");
 
-pub fn art(bytes: &'static [u8], uri: &'static str, max_w: f32, max_h: f32) -> egui::Image<'static> {
+pub fn art(
+    bytes: &'static [u8],
+    uri: &'static str,
+    max_w: f32,
+    max_h: f32,
+) -> egui::Image<'static> {
     egui::Image::from_bytes(uri, bytes).max_size(egui::vec2(max_w, max_h))
 }
 
@@ -47,11 +52,7 @@ enum Act {
     ConfirmUninstall(String, String),
 }
 
-pub fn sort_addons(
-    rows: &mut [addons_forever_core::store::AddonState],
-    col: usize,
-    asc: bool,
-) {
+pub fn sort_addons(rows: &mut [addons_forever_core::store::AddonState], col: usize, asc: bool) {
     use addons_forever_core::store::AddonState;
     fn versionish(a: &AddonState, available: bool) -> (Vec<u64>, String) {
         let v = if available {
@@ -138,17 +139,37 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // content floor per column: widest visible label (cells use .small(),
     // headers the body font; + cell padding)
     let pad = CELL_PAD;
-    let mut content: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];    for (slot, label) in content.iter_mut().zip(["Addon", "Installed", "Available", "Size", "Source", "Actions"]) {
+    let mut content: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
+    for (slot, label) in content.iter_mut().zip([
+        "Addon",
+        "Installed",
+        "Available",
+        "Size",
+        "Source",
+        "Actions",
+    ]) {
         *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
     }
     for a in &rows {
         content[0] = content[0].max(est_text_w(ui, &a.name, false, true) + pad);
-        content[1] = content[1].max(est_text_w(ui, a.installed_version.as_deref().unwrap_or("-"), true, false) + pad);
+        content[1] = content[1].max(
+            est_text_w(
+                ui,
+                a.installed_version.as_deref().unwrap_or("-"),
+                true,
+                false,
+            ) + pad,
+        );
         let avail_v = a
             .pending_update
             .as_ref()
             .map(|p| p.version.clone())
-            .or_else(|| a.cached_remote.as_ref().and_then(|m| m.files.first()).map(|f| f.version.clone()))
+            .or_else(|| {
+                a.cached_remote
+                    .as_ref()
+                    .and_then(|m| m.files.first())
+                    .map(|f| f.version.clone())
+            })
             .unwrap_or_default();
         content[2] = content[2].max(est_text_w(ui, &avail_v, true, true) + pad);
         content[3] = content[3].max(est_text_w(ui, &fmt_size(a.size_bytes), true, false) + pad);
@@ -157,7 +178,13 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
     let spacing = ui.spacing().item_spacing.x;
     let table_avail = ui.available_width() - AUTO_W - spacing;
-    let (w, wscale) = fit_widths(&app.addons_cols, &content, &ADDONS_MIN, table_avail, spacing);
+    let (w, wscale) = fit_widths(
+        &app.addons_cols,
+        &content,
+        &ADDONS_MIN,
+        table_avail,
+        spacing,
+    );
     let mut drag = [0.0f32; 6];
 
     TableBuilder::new(ui)
@@ -174,7 +201,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             h.col(|ui| {
                 let all_on = !rows.is_empty() && rows.iter().all(|a| a.auto_update);
                 let mut on = all_on;
-                if ui.checkbox(&mut on, "Auto").on_hover_text("Toggle automatic updates for all addons").changed() {
+                if ui
+                    .checkbox(&mut on, "Auto")
+                    .on_hover_text("Toggle automatic updates for all addons")
+                    .changed()
+                {
                     auto_all = Some(on);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -221,7 +252,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     drag[5] = dx;
                 }
             });
-            h.col(|ui| { ui.weak("Actions"); });
+            h.col(|ui| {
+                ui.weak("Actions");
+            });
         })
         .body(|body| {
             body.rows(38.0, rows.len(), |mut row| {
@@ -230,8 +263,17 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
                 row.col(|ui| {
                     let mut auto = a.auto_update;
-                    if ui.checkbox(&mut auto, "").on_hover_text("Automatic updates for this addon").changed() {
-                        cmds.push(Cmd::SetFlags { key: a.key.clone(), auto: Some(auto), ignored: None, channel: None });
+                    if ui
+                        .checkbox(&mut auto, "")
+                        .on_hover_text("Automatic updates for this addon")
+                        .changed()
+                    {
+                        cmds.push(Cmd::SetFlags {
+                            key: a.key.clone(),
+                            auto: Some(auto),
+                            ignored: None,
+                            channel: None,
+                        });
                     }
                 });
 
@@ -250,21 +292,38 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     }
                     if !sub.is_empty() {
                         let sub = cap_chars(&sub, 96);
-                        ui.add(egui::Label::new(egui::RichText::new(sub).small().weak()).truncate().selectable(false));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(sub).small().weak())
+                                .truncate()
+                                .selectable(false),
+                        );
                     }
                 });
 
                 row.col(|ui| {
                     let v = a.installed_version.clone().unwrap_or_else(|| "-".into());
-                    ui.add(egui::Label::new(egui::RichText::new(v).small()).truncate().selectable(false));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(v).small())
+                            .truncate()
+                            .selectable(false),
+                    );
                 });
 
                 row.col(|ui| {
                     if has_update {
-                        let v = a.pending_update.as_ref().map(|p| p.version.clone()).unwrap_or_default();
+                        let v = a
+                            .pending_update
+                            .as_ref()
+                            .map(|p| p.version.clone())
+                            .unwrap_or_default();
                         ui.add(
-                            egui::Label::new(egui::RichText::new(v).color(tone(ui, Tone::Good)).small().strong())
-                                .truncate(),
+                            egui::Label::new(
+                                egui::RichText::new(v)
+                                    .color(tone(ui, Tone::Good))
+                                    .small()
+                                    .strong(),
+                            )
+                            .truncate(),
                         );
                     } else {
                         let latest = a
@@ -273,17 +332,27 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             .and_then(|m| m.files.first())
                             .map(|f| f.version.clone())
                             .unwrap_or_default();
-                        ui.add(egui::Label::new(egui::RichText::new(latest).weak().small()).truncate());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(latest).weak().small()).truncate(),
+                        );
                     }
                 });
 
                 row.col(|ui| {
                     let sz = fmt_size(a.size_bytes);
-                    ui.add(egui::Label::new(egui::RichText::new(sz).small().weak()).truncate().selectable(false));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sz).small().weak())
+                            .truncate()
+                            .selectable(false),
+                    );
                 });
 
                 row.col(|ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(a.provider.label()).small().weak()).truncate().selectable(false));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(a.provider.label()).small().weak())
+                            .truncate()
+                            .selectable(false),
+                    );
                 });
 
                 row.col(|ui| {
@@ -295,7 +364,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             } else {
                                 phase.clone()
                             };
-                            ui.add(egui::Label::new(egui::RichText::new(txt).small()).selectable(false));
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(txt).small())
+                                    .selectable(false),
+                            );
                         });
                         return;
                     }
@@ -303,7 +375,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
                         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
                         if has_update
-                            && ui.small_button("Update").on_hover_text(format!("Install update for {}", a.name)).clicked()
+                            && ui
+                                .small_button("Update")
+                                .on_hover_text(format!("Install update for {}", a.name))
+                                .clicked()
                         {
                             cmds.push(Cmd::ApplyKey(a.key.clone()));
                         }
@@ -311,14 +386,26 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             cmds.push(Cmd::Changelog { key: a.key.clone() });
                         }
                         if let Some(url) = a.site_url.clone().or(a.repo_url.clone()) {
-                            if ui.small_button("Web").on_hover_text("Open project page").clicked() {
+                            if ui
+                                .small_button("Web")
+                                .on_hover_text("Open project page")
+                                .clicked()
+                            {
                                 let _ = open::that(&url);
                             }
                         }
-                        if ui.small_button("Options").on_hover_text("Options: channel / ignore / source").clicked() {
+                        if ui
+                            .small_button("Options")
+                            .on_hover_text("Options: channel / ignore / source")
+                            .clicked()
+                        {
                             acts.push(Act::OpenMenu(a.key.clone()));
                         }
-                        if ui.small_button("Remove").on_hover_text("Uninstall").clicked() {
+                        if ui
+                            .small_button("Remove")
+                            .on_hover_text("Uninstall")
+                            .clicked()
+                        {
                             acts.push(Act::ConfirmUninstall(a.key.clone(), a.name.clone()));
                         }
                     });
@@ -367,11 +454,13 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 fn resize_strip(ui: &mut egui::Ui) -> Option<f32> {
     let r = ui.max_rect();
     let x = r.max.x + ui.spacing().item_spacing.x * 0.5;
-    let strip = egui::Rect::from_min_max(
-        egui::pos2(x - 5.0, r.min.y),
-        egui::pos2(x + 5.0, r.max.y),
+    let strip =
+        egui::Rect::from_min_max(egui::pos2(x - 5.0, r.min.y), egui::pos2(x + 5.0, r.max.y));
+    let resp = ui.interact(
+        strip,
+        ui.scope_id().with("hdr-resize-strip"),
+        egui::Sense::drag(),
     );
-    let resp = ui.interact(strip, ui.scope_id().with("hdr-resize-strip"), egui::Sense::drag());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
         let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(140));
@@ -388,9 +477,17 @@ fn resize_strip(ui: &mut egui::Ui) -> Option<f32> {
 /// Width of `text` rendered in the table's cell fonts, used to measure the
 /// content floor of each column.
 fn est_text_w(ui: &egui::Ui, text: &str, small: bool, strong: bool) -> f32 {
-    let style = if small { egui::TextStyle::Small } else { egui::TextStyle::Body };
+    let style = if small {
+        egui::TextStyle::Small
+    } else {
+        egui::TextStyle::Body
+    };
     let font_id = style.resolve(ui.style());
-    let w = ui.painter().layout_no_wrap(text.to_string(), font_id, egui::Color32::PLACEHOLDER).rect.width();
+    let w = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id, egui::Color32::PLACEHOLDER)
+        .rect
+        .width();
     if strong {
         w * 1.06
     } else {
@@ -409,7 +506,13 @@ const CELL_PAD: f32 = 14.0;
 /// that grows one column visibly takes px from the others (see
 /// [`apply_boundary_drag`]). Returns widths and the px-per-base scale for
 /// drag mapping.
-fn fit_widths(base: &[f32], content: &[f32], min: &[f32], avail: f32, spacing: f32) -> (Vec<f32>, f32) {
+fn fit_widths(
+    base: &[f32],
+    content: &[f32],
+    min: &[f32],
+    avail: f32,
+    spacing: f32,
+) -> (Vec<f32>, f32) {
     let n = base.len().max(1);
     let inner = (avail - spacing * (n - 1) as f32).max(40.0 * n as f32);
     let sum_base: f32 = base.iter().sum::<f32>().max(1.0);
@@ -450,20 +553,27 @@ fn fit_widths(base: &[f32], content: &[f32], min: &[f32], avail: f32, spacing: f
             }
         } else {
             let room: Vec<f32> = (0..n)
-                .map(|i| (w[i] - floors[i]).max(0.0) + (floors[i] - min.get(i).copied().unwrap_or(40.0)).max(0.0))
+                .map(|i| {
+                    (w[i] - floors[i]).max(0.0)
+                        + (floors[i] - min.get(i).copied().unwrap_or(40.0)).max(0.0)
+                })
                 .collect();
             let sum_room: f32 = room.iter().sum::<f32>().max(1.0);
             let extra = over - sum_slack;
             for i in 0..n {
-                w[i] = (w[i] - sum_slack * slack[i] / sum_slack.max(1.0) - extra * room[i] / sum_room)
-                    .max(min.get(i).copied().unwrap_or(40.0));
+                w[i] =
+                    (w[i] - sum_slack * slack[i] / sum_slack.max(1.0) - extra * room[i] / sum_room)
+                        .max(min.get(i).copied().unwrap_or(40.0));
             }
         }
     }
     // exact fill: absorb rounding drift in the widest movable column
     let sum: f32 = w.iter().sum();
     let drift = inner - sum;
-    if let Some(k) = (0..n).filter(|i| base.get(*i) != base.first()).max_by_key(|i| w[*i] as i32) {
+    if let Some(k) = (0..n)
+        .filter(|i| base.get(*i) != base.first())
+        .max_by_key(|i| w[*i] as i32)
+    {
         w[k] += drift;
     }
     (w, scale)
@@ -503,7 +613,13 @@ fn apply_boundary_drag(base: &mut [f32], min: &[f32], scale: f32, i: usize, dx: 
 }
 
 /// Header label with a *drawn* sort caret (works with every font).
-fn header_cell(ui: &mut egui::Ui, active_col: usize, asc: bool, col: usize, label: &str) -> egui::Response {
+fn header_cell(
+    ui: &mut egui::Ui,
+    active_col: usize,
+    asc: bool,
+    col: usize,
+    label: &str,
+) -> egui::Response {
     let active = active_col == col;
     let mut text = egui::RichText::new(label).weak();
     if active {
@@ -534,8 +650,11 @@ fn header_cell(ui: &mut egui::Ui, active_col: usize, asc: bool, col: usize, labe
             ]
         };
         let color = ui.visuals().text_color();
-        ui.painter()
-            .add(egui::Shape::convex_polygon(pts.to_vec(), color, egui::Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(
+            pts.to_vec(),
+            color,
+            egui::Stroke::NONE,
+        ));
     }
     resp
 }
@@ -594,7 +713,11 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 .selected_text(d.provider.label())
                 .show_ui(ui, |ui| {
                     ui.label(egui::RichText::new("searchable sources").weak().small());
-                    for p in [ProviderKind::Curse, ProviderKind::WowUpHub, ProviderKind::Tukui] {
+                    for p in [
+                        ProviderKind::Curse,
+                        ProviderKind::WowUpHub,
+                        ProviderKind::Tukui,
+                    ] {
                         ui.selectable_value(&mut d.provider, p, p.label());
                     }
                 });
@@ -606,12 +729,19 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
-                .add_sized([bw, 30.0], egui::Button::new(egui::RichText::new("Search").strong()))
+                .add_sized(
+                    [bw, 30.0],
+                    egui::Button::new(egui::RichText::new("Search").strong()),
+                )
                 .clicked();
             if (clicked || enter) && d.query.trim().len() >= 2 {
                 d.searching = true;
                 d.page = 0;
-                cmds.push(Cmd::Search { provider: d.provider, query: d.query.trim().to_string(), page: 0 });
+                cmds.push(Cmd::Search {
+                    provider: d.provider,
+                    query: d.query.trim().to_string(),
+                    page: 0,
+                });
             }
         });
 
@@ -684,7 +814,11 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     4 => a.updated_at.cmp(&b.updated_at),
                     _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 };
-                if asc { ord } else { ord.reverse() }
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             });
         }
         let dcol = d.sort_col;
@@ -706,155 +840,213 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             });
         }
         if !items.is_empty() || d.searching {
-        const DISCOVER_INSTALL_W: f32 = 110.0;
-        const DISCOVER_MIN: [f32; 5] = [150.0, 80.0, 52.0, 62.0, 60.0];
-        if app.discover_cols.is_empty() {
-            app.discover_cols = vec![360.0, 120.0, 70.0, 78.0, 80.0];
-        }
-        let pad = CELL_PAD;
-        let mut content: [f32; 5] = [150.0, 80.0, 52.0, 62.0, 60.0];
-        for (slot, label) in content.iter_mut().zip(["Addon", "Author", "Size", "Downloads", "Updated"]) {
-            *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
-        }
-        for it in items.iter() {
-            content[0] = content[0].max(est_text_w(ui, &it.name, false, true) + pad);
-            content[1] = content[1].max(est_text_w(ui, it.author.as_deref().unwrap_or(""), true, false) + pad);
-            content[2] = content[2].max(est_text_w(ui, &fmt_size(it.size.unwrap_or(0)), true, false) + pad);
-            content[3] = content[3].max(est_text_w(ui, &it.downloads.map(fmt_count).unwrap_or_default(), true, false) + pad);
-            content[4] = content[4].max(est_text_w(ui, &it.updated_at.map(fmt_date).unwrap_or_default(), true, false) + pad);
-        }
-        let spacing = ui.spacing().item_spacing.x;
-        let table_avail = ui.available_width() - DISCOVER_INSTALL_W - spacing;
-        // a single marketing-titled result must not drive every column to
-        // its minimum: cap each content floor at a share of the table width
-        for c in content.iter_mut() {
-            *c = c.min(table_avail * 0.45);
-        }
-        let (dw, dscale) = fit_widths(&app.discover_cols, &content, &DISCOVER_MIN, table_avail, spacing);
-        let mut ddrag = [0.0f32; 5];
-        TableBuilder::new(ui)
-            .striped(true)
-            .id_salt("discover-table")
-            .column(Column::exact(dw[0]))
-            .column(Column::exact(dw[1]))
-            .column(Column::exact(dw[2]))
-            .column(Column::exact(dw[3]))
-            .column(Column::exact(dw[4]))
-            .column(Column::exact(DISCOVER_INSTALL_W))
-            .header(22.0, |mut h| {
-                h.col(|ui| {
-                    if header_cell(ui, dcol, dasc, 0, "Addon").clicked() {
-                        dsort = Some(0);
-                    }
-                    if let Some(dx) = resize_strip(ui) {
-                        ddrag[0] = dx;
-                    }
-                });
-                h.col(|ui| {
-                    if header_cell(ui, dcol, dasc, 1, "Author").clicked() {
-                        dsort = Some(1);
-                    }
-                    if let Some(dx) = resize_strip(ui) {
-                        ddrag[1] = dx;
-                    }
-                });
-                h.col(|ui| {
-                    if header_cell(ui, dcol, dasc, 2, "Size").clicked() {
-                        dsort = Some(2);
-                    }
-                    if let Some(dx) = resize_strip(ui) {
-                        ddrag[2] = dx;
-                    }
-                });
-                h.col(|ui| {
-                    if header_cell(ui, dcol, dasc, 3, "Downloads").clicked() {
-                        dsort = Some(3);
-                    }
-                    if let Some(dx) = resize_strip(ui) {
-                        ddrag[3] = dx;
-                    }
-                });
-                h.col(|ui| {
-                    if header_cell(ui, dcol, dasc, 4, "Updated").clicked() {
-                        dsort = Some(4);
-                    }
-                    if let Some(dx) = resize_strip(ui) {
-                        ddrag[4] = dx;
-                    }
-                });
-                h.col(|ui| { ui.weak("Install"); });
-            })
-            .body(|body| {
-                body.rows(34.0, items.len(), |mut row| {
-                    let it = &items[row.index()];
-                    let key = format!("{}:{}", it.provider.as_str(), it.external_id);
-                    let is_installed = installed.contains(&key);
-                    row.col(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&it.name).strong()).truncate().selectable(false));
-                        if let Some(desc) = it.description.as_deref().filter(|s| !s.is_empty()) {
-                            ui.add(egui::Label::new(egui::RichText::new(desc).small().weak()).truncate().selectable(false));
+            const DISCOVER_INSTALL_W: f32 = 110.0;
+            const DISCOVER_MIN: [f32; 5] = [150.0, 80.0, 52.0, 62.0, 60.0];
+            if app.discover_cols.is_empty() {
+                app.discover_cols = vec![360.0, 120.0, 70.0, 78.0, 80.0];
+            }
+            let pad = CELL_PAD;
+            let mut content: [f32; 5] = [150.0, 80.0, 52.0, 62.0, 60.0];
+            for (slot, label) in
+                content
+                    .iter_mut()
+                    .zip(["Addon", "Author", "Size", "Downloads", "Updated"])
+            {
+                *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
+            }
+            for it in items.iter() {
+                content[0] = content[0].max(est_text_w(ui, &it.name, false, true) + pad);
+                content[1] = content[1]
+                    .max(est_text_w(ui, it.author.as_deref().unwrap_or(""), true, false) + pad);
+                content[2] = content[2]
+                    .max(est_text_w(ui, &fmt_size(it.size.unwrap_or(0)), true, false) + pad);
+                content[3] = content[3].max(
+                    est_text_w(
+                        ui,
+                        &it.downloads.map(fmt_count).unwrap_or_default(),
+                        true,
+                        false,
+                    ) + pad,
+                );
+                content[4] = content[4].max(
+                    est_text_w(
+                        ui,
+                        &it.updated_at.map(fmt_date).unwrap_or_default(),
+                        true,
+                        false,
+                    ) + pad,
+                );
+            }
+            let spacing = ui.spacing().item_spacing.x;
+            let table_avail = ui.available_width() - DISCOVER_INSTALL_W - spacing;
+            // a single marketing-titled result must not drive every column to
+            // its minimum: cap each content floor at a share of the table width
+            for c in content.iter_mut() {
+                *c = c.min(table_avail * 0.45);
+            }
+            let (dw, dscale) = fit_widths(
+                &app.discover_cols,
+                &content,
+                &DISCOVER_MIN,
+                table_avail,
+                spacing,
+            );
+            let mut ddrag = [0.0f32; 5];
+            TableBuilder::new(ui)
+                .striped(true)
+                .id_salt("discover-table")
+                .column(Column::exact(dw[0]))
+                .column(Column::exact(dw[1]))
+                .column(Column::exact(dw[2]))
+                .column(Column::exact(dw[3]))
+                .column(Column::exact(dw[4]))
+                .column(Column::exact(DISCOVER_INSTALL_W))
+                .header(22.0, |mut h| {
+                    h.col(|ui| {
+                        if header_cell(ui, dcol, dasc, 0, "Addon").clicked() {
+                            dsort = Some(0);
+                        }
+                        if let Some(dx) = resize_strip(ui) {
+                            ddrag[0] = dx;
                         }
                     });
-                    row.col(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(it.author.clone().unwrap_or_default()).small()).truncate().selectable(false));
-                    });
-                    row.col(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(fmt_size(it.size.unwrap_or(0))).weak()).truncate().selectable(false));
-                    });
-                    row.col(|ui| {
-                        if let Some(n) = it.downloads {
-                            ui.add(egui::Label::new(egui::RichText::new(fmt_count(n)).weak()).truncate().selectable(false));
+                    h.col(|ui| {
+                        if header_cell(ui, dcol, dasc, 1, "Author").clicked() {
+                            dsort = Some(1);
+                        }
+                        if let Some(dx) = resize_strip(ui) {
+                            ddrag[1] = dx;
                         }
                     });
-                    row.col(|ui| {
-                        if let Some(t) = it.updated_at {
-                            ui.add(egui::Label::new(egui::RichText::new(fmt_date(t)).weak()).truncate().selectable(false));
+                    h.col(|ui| {
+                        if header_cell(ui, dcol, dasc, 2, "Size").clicked() {
+                            dsort = Some(2);
+                        }
+                        if let Some(dx) = resize_strip(ui) {
+                            ddrag[2] = dx;
                         }
                     });
-                    row.col(|ui| {
-                        if let Some((phase, frac)) = busy.get(&key) {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                if *frac > 0.0 {
-                                    ui.weak(format!("{phase} {:.0}%", frac * 100.0));
-                                } else {
-                                    ui.weak(phase.clone());
-                                }
-                            });
-                        } else {
-                            ui.horizontal(|ui| {
-                                if is_installed {
-                                    ui.weak("installed");
-                                } else if ui.button("Install").clicked() {
-                                    cmds.push(Cmd::InstallNew {
-                                        provider: it.provider,
-                                        external_id: it.external_id.clone(),
-                                        name: it.name.clone(),
-                                        channel: None,
-                                    });
-                                }
-                                if it.site_url.is_some() && ui.small_button("Web").clicked() {
-                                    if let Some(u) = &it.site_url {
-                                        let _ = open::that(u);
+                    h.col(|ui| {
+                        if header_cell(ui, dcol, dasc, 3, "Downloads").clicked() {
+                            dsort = Some(3);
+                        }
+                        if let Some(dx) = resize_strip(ui) {
+                            ddrag[3] = dx;
+                        }
+                    });
+                    h.col(|ui| {
+                        if header_cell(ui, dcol, dasc, 4, "Updated").clicked() {
+                            dsort = Some(4);
+                        }
+                        if let Some(dx) = resize_strip(ui) {
+                            ddrag[4] = dx;
+                        }
+                    });
+                    h.col(|ui| {
+                        ui.weak("Install");
+                    });
+                })
+                .body(|body| {
+                    body.rows(34.0, items.len(), |mut row| {
+                        let it = &items[row.index()];
+                        let key = format!("{}:{}", it.provider.as_str(), it.external_id);
+                        let is_installed = installed.contains(&key);
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&it.name).strong())
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                            if let Some(desc) = it.description.as_deref().filter(|s| !s.is_empty())
+                            {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(desc).small().weak())
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(it.author.clone().unwrap_or_default())
+                                        .small(),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(fmt_size(it.size.unwrap_or(0))).weak(),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        });
+                        row.col(|ui| {
+                            if let Some(n) = it.downloads {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(fmt_count(n)).weak())
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some(t) = it.updated_at {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(fmt_date(t)).weak())
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some((phase, frac)) = busy.get(&key) {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    if *frac > 0.0 {
+                                        ui.weak(format!("{phase} {:.0}%", frac * 100.0));
+                                    } else {
+                                        ui.weak(phase.clone());
                                     }
-                                }
-                            });
-                        }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    if is_installed {
+                                        ui.weak("installed");
+                                    } else if ui.button("Install").clicked() {
+                                        cmds.push(Cmd::InstallNew {
+                                            provider: it.provider,
+                                            external_id: it.external_id.clone(),
+                                            name: it.name.clone(),
+                                            channel: None,
+                                        });
+                                    }
+                                    if it.site_url.is_some() && ui.small_button("Web").clicked() {
+                                        if let Some(u) = &it.site_url {
+                                            let _ = open::that(u);
+                                        }
+                                    }
+                                });
+                            }
+                        });
                     });
                 });
-            });
-        for (i, &dx) in ddrag.iter().enumerate() {
-            if dx == 0.0 || dscale <= 0.0 {
-                continue;
+            for (i, &dx) in ddrag.iter().enumerate() {
+                if dx == 0.0 || dscale <= 0.0 {
+                    continue;
+                }
+                if i == DISCOVER_MIN.len() - 1 {
+                    // boundary against the fixed Install column: only Updated changes
+                    let floor = DISCOVER_MIN[i] / dscale;
+                    app.discover_cols[i] = (app.discover_cols[i] + dx / dscale).max(floor);
+                } else {
+                    apply_boundary_drag(&mut app.discover_cols, &DISCOVER_MIN, dscale, i, dx);
+                }
             }
-            if i == DISCOVER_MIN.len() - 1 {
-                // boundary against the fixed Install column: only Updated changes
-                let floor = DISCOVER_MIN[i] / dscale;
-                app.discover_cols[i] = (app.discover_cols[i] + dx / dscale).max(floor);
-            } else {
-                apply_boundary_drag(&mut app.discover_cols, &DISCOVER_MIN, dscale, i, dx);
-            }
-        }
         }
         if let Some(col) = dsort {
             if d.sort_col == col {
@@ -879,7 +1071,9 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut form = *app.settings_form.take().unwrap();
     let app_version = app.app_version.to_string();
     let data_dir = app.data_dir.clone();
-    let update_repo = app.update_repo().unwrap_or_else(|| "not configured - set [app] update_repo".into());
+    let update_repo = app
+        .update_repo()
+        .unwrap_or_else(|| "not configured - set [app] update_repo".into());
     let self_update_info = app.self_update_info.clone();
     let app_update_available = app.self_update_available.clone();
     let mut cmds: Vec<Cmd> = Vec::new();
@@ -1203,8 +1397,7 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         }
         ui.weak(format!("{} lines", app.logs.len()));
     });
-    let copy_pressed =
-        ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C));
+    let copy_pressed = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C));
     egui::ScrollArea::vertical()
         .stick_to_bottom(true)
         .auto_shrink([false, false])
@@ -1265,7 +1458,11 @@ mod layout_tests {
         let min = vec![120.0, 64.0, 64.0, 48.0, 56.0, 280.0];
         for avail in [820.0, 1080.0, 1600.0, 2400.0] {
             let (w, _) = fit_widths(&base, &content, &min, avail, SP);
-            assert!((sum(&w) - avail).abs() < 0.6, "avail {avail} -> sum {}", sum(&w));
+            assert!(
+                (sum(&w) - avail).abs() < 0.6,
+                "avail {avail} -> sum {}",
+                sum(&w)
+            );
         }
     }
 
@@ -1277,8 +1474,14 @@ mod layout_tests {
         let min = vec![100.0, 60.0, 60.0];
         let avail = 420.0; // less than base, more than content + spacing
         let (w, _) = fit_widths(&base, &content, &min, avail, SP);
-        assert!(w[0] >= 180.0, "content column truncated by shrinking: {w:?}");
-        assert!(w[1] >= 90.0 && w[2] >= 90.0, "content column truncated: {w:?}");
+        assert!(
+            w[0] >= 180.0,
+            "content column truncated by shrinking: {w:?}"
+        );
+        assert!(
+            w[1] >= 90.0 && w[2] >= 90.0,
+            "content column truncated: {w:?}"
+        );
         assert!((sum(&w) - avail).abs() < 0.6);
     }
 
@@ -1289,7 +1492,10 @@ mod layout_tests {
         let min = vec![120.0, 60.0, 60.0];
         let avail = 300.0; // below content sum (440 + spacing)
         let (w, _) = fit_widths(&base, &content, &min, avail, SP);
-        assert!(w.iter().zip(&min).all(|(w, m)| *w >= *m), "below min: {w:?}");
+        assert!(
+            w.iter().zip(&min).all(|(w, m)| *w >= *m),
+            "below min: {w:?}"
+        );
         assert!((sum(&w) - avail).abs() < 0.6);
         // compression is proportional: the widest column loses the most px
         assert!(w[0] < 260.0 && w[1] <= 90.0);
@@ -1305,7 +1511,10 @@ mod layout_tests {
         // with content floors met, both columns scale by ~the window factor
         let r_mid = mid[0] / (mid[0] + mid[1]);
         let r_big = big[0] / (big[0] + big[1]);
-        assert!((r_mid - r_big).abs() < 0.05, "not proportional: {r_mid} vs {r_big}");
+        assert!(
+            (r_mid - r_big).abs() < 0.05,
+            "not proportional: {r_mid} vs {r_big}"
+        );
     }
 
     #[test]
@@ -1329,7 +1538,7 @@ mod layout_tests {
         assert_eq!(base[1], 20.0);
         assert_eq!(base[2], 20.0);
         assert_eq!(base[0], 460.0); // 210 + (70-20) + (20-20) + ... conserved
-        // shrinking the boundary returns px to the widest donor
+                                    // shrinking the boundary returns px to the widest donor
         apply_boundary_drag(&mut base, &min, 2.0, 0, -40.0);
         assert_eq!(base[0], 440.0);
         assert_eq!(base[1] + base[2], 60.0);
