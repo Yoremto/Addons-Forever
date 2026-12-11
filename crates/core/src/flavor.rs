@@ -198,8 +198,19 @@ pub fn default_client_version(flavor: Flavor) -> String {
 /// `"1.60.1" -> Some(16001)`. Accepts `major.minor` (patch 0). None on a
 /// non-numeric part; AF-IMP-1: also None on overflow (a huge `game_version`
 /// from a hand-edited ini used to panic the u32 math in debug builds).
+///
+/// AF-IMP4 I-2: the trailing client label is stripped FIRST
+/// ([`crate::util::strip_flavor_suffix`], the same rule `version_cmp` uses), so
+/// the labelled forms of a version — `1.60.1-forever`, `1.60.1_wotlk`,
+/// `1.60.1 (WoW Forever)`, and surrounding whitespace — all resolve to 16001.
+/// They used to return None, and `FileSelect::from_cfg_channel`
+/// (`types.rs`, `.unwrap_or(0)`) then silently dropped the game capability.
+/// The AF-IMP-1 checked-overflow math below is untouched: a non-numeric part
+/// (`1.60.1-beta.2`) and an overflowing one (`999999.99.99`) stay None.
 pub fn version_to_interface(v: &str) -> Option<u32> {
-    let mut parts = v.trim().split('.');
+    // `strip_flavor_suffix` trims, lowercases and drops the client label
+    let cleaned = crate::util::strip_flavor_suffix(v);
+    let mut parts = cleaned.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
     let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
