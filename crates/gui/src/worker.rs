@@ -114,13 +114,169 @@ pub enum Cmd {
     /// AF-PERF Phase 2: a Stop control - cancel in-flight enrichment/check,
     /// leave the local list intact, and settle the rows to idle (not a failure).
     Stop,
+    /// AF-P3-c specs 1/6: run a native file dialog on a blocking thread. The
+    /// egui `ui()` path only sends this command; the modal dialog (and the
+    /// log-file write that follows it) run off the UI loop. The result comes
+    /// back as `Ev::DialogResult`.
+    Dialog {
+        purpose: DialogPurpose,
+    },
+    /// AF-P3-c spec 2: read the clipboard (with a retry budget) on a blocking
+    /// thread. The Paste button becomes async: the result arrives as
+    /// `Ev::ClipboardText` and fills the field that requested it.
+    ClipboardRead {
+        target: ClipboardTarget,
+    },
+}
+
+/// AF-P3-c spec 1/6: which native dialog to open, and what to do with the
+/// chosen path. Carried into the blocking task by `Cmd::Dialog`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogPurpose {
+    /// Settings "Browse...": pick the AddOns folder.
+    BrowseAddonsDir,
+    /// Settings "Export addon list...": choose the JSON manifest target.
+    ExportAddons,
+    /// Settings "Import addon list...": choose the manifest to read.
+    ImportAddons,
+    /// Log tab "Save log...": choose the text file, then write `text` to it
+    /// (spec 6: the write runs on the SAME blocking task as the dialog).
+    SaveLog { text: String },
+}
+
+/// AF-P3-c spec 1/6: the dialog outcome, returned by `Ev::DialogResult`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogOutcome {
+    /// The user cancelled the dialog.
+    Cancelled,
+    /// A path was chosen (export/import/browse).
+    Picked(std::path::PathBuf),
+    /// SaveLog: the file was written.
+    Wrote(std::path::PathBuf),
+    /// SaveLog: the write failed.
+    WriteFailed(String),
+}
+
+/// AF-P3-c spec 2: which text field an async clipboard read fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardTarget {
+    /// The Discover "Install from URL" field.
+    DiscoverUrl,
+    /// The Settings "AddOns folder" form field.
+    SettingsDir,
+}
+
+/// AF-P3-c spec 1/6: the dialog seam. The worker runs this on a blocking
+/// task (`tokio::task::spawn_blocking`), never on the UI thread. Production
+/// uses [`RfdDialogs`] (the real `rfd::FileDialog`, see its impl); tests
+/// inject a fake picker returning a canned path.
+pub trait DialogDriver: Send + Sync + 'static {
+    /// Opens the native dialog for `purpose` and returns the chosen path, or
+    /// `None` on cancel. Blocks the CALLING (non-UI) thread while the modal
+    /// native dialog is open.
+    fn pick(&self, purpose: &DialogPurpose) -> Option<std::path::PathBuf>;
+}
+
+/// AF-P3-c spec 1/6: the production dialog driver - the native `rfd` file
+/// dialogs. This is the ONLY place `rfd` is called: the four call sites the
+/// AF-P3-c brief measured in `tabs.rs` (Browse `tabs.rs:1684`, Export
+/// `:1923`, Import `:1931`, Save log `:2005` on the baseline tip) now send
+/// `Cmd::Dialog` and receive `Ev::DialogResult`, so the modal dialog and the
+/// save-log write run here, on a blocking thread.
+pub struct RfdDialogs;
+
+impl DialogDriver for RfdDialogs {
+    fn pick(&self, purpose: &DialogPurpose) -> Option<std::path::PathBuf> {
+        match purpose {
+            DialogPurpose::BrowseAddonsDir => rfd::FileDialog::new().pick_folder(),
+            DialogPurpose::ExportAddons => rfd::FileDialog::new()
+                .set_file_name("addons-forever-export.json")
+                .save_file(),
+            DialogPurpose::ImportAddons => rfd::FileDialog::new()
+                .add_filter("Addons Forever export", &["json"])
+                .pick_file(),
+            DialogPurpose::SaveLog { .. } => rfd::FileDialog::new()
+                .set_file_name("addons-forever-log.txt")
+                .save_file(),
+        }
+    }
+}
+
+/// AF-P3-c spec 2: the clipboard seam. Production reads via `arboard`;
+/// tests inject a fake. Kept behind a trait so the retry loop
+/// ([`clipboard_read_with_retry`]) is a clock-free pure function.
+pub trait ClipboardDriver: Send + Sync + 'static {
+    /// One read attempt: `Ok(text)` (possibly empty), `Err(msg)` when the
+    /// clipboard is held by another process.
+    fn try_read(&self) -> Result<String, String>;
+}
+
+/// AF-P3-c spec 2: the production clipboard driver (`arboard`). The
+/// per-attempt open+read is the OS clipboard handshake; failures are the
+/// "momentarily held" case the retry budget (12 tries) exists for.
+pub struct ArboardClipboard;
+
+impl ClipboardDriver for ArboardClipboard {
+    fn try_read(&self) -> Result<String, String> {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// AF-P3-c spec 2: the clipboard retry budget (was `tabs.rs:1085-1095` on
+/// the baseline tip: 12 tries x (arboard open+read + 10 ms sleep) run on the
+/// UI thread). The retry loop is pure: `attempts` reads, `pause` between
+/// them. The production loop runs on a blocking task with a real sleep; the
+/// tests drive it with a counting fake driver and a recording clock, so the
+/// "no sleep on the UI thread" claim is asserted, not assumed.
+pub const CLIPBOARD_ATTEMPTS: usize = 12;
+pub const CLIPBOARD_RETRY_MS: u64 = 10;
+
+pub fn clipboard_read_with_retry(
+    driver: &dyn ClipboardDriver,
+    attempts: usize,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<String, String> {
+    let mut last = String::from("no clipboard access");
+    for i in 0..attempts.max(1) {
+        match driver.try_read() {
+            Ok(text) => return Ok(text),
+            Err(e) => last = e,
+        }
+        if i + 1 < attempts {
+            pause(std::time::Duration::from_millis(CLIPBOARD_RETRY_MS));
+        }
+    }
+    Err(last)
 }
 
 #[derive(Debug, Clone)]
 pub enum Ev {
-    /// Full store snapshot after every mutation (GUI renders from this).
-    State {
+    /// AF-P3-c spec 4: FULL SYNC point - connect/reload/flavor-switch/
+    /// directory-change (the GUI replaces its store). Per-mutation emissions
+    /// use `Ev::StatePatch`; the GUI merges the patch into its store.
+    StateFull {
         addons: Vec<AddonState>,
+    },
+    /// AF-P3-c spec 4: change-set delta. `upsert` carries exactly the rows
+    /// the worker touched since the last emit (dirty set), `remove` the keys
+    /// whose rows left the store. The full store is NOT cloned per mutation.
+    StatePatch {
+        upsert: Vec<AddonState>,
+        remove: Vec<String>,
+    },
+    /// AF-P3-c specs 1/6: result of a native file dialog run on a blocking
+    /// thread (`Cmd::Dialog`). The egui loop never blocks on `rfd`.
+    DialogResult {
+        purpose: DialogPurpose,
+        outcome: DialogOutcome,
+    },
+    /// AF-P3-c spec 2: result of an off-thread clipboard read
+    /// (`Cmd::ClipboardRead`), routed back to the field that requested it.
+    ClipboardText {
+        target: ClipboardTarget,
+        result: Result<String, String>,
     },
     ScanProgress {
         folder: String,
@@ -396,8 +552,22 @@ struct Worker {
     #[cfg(test)]
     test_providers: Vec<Arc<dyn addons_forever_core::types::Provider>>,
     /// Scanned lists per flavor for this session: switching flavors shows the
-    /// known state instantly, then the rescan refreshes it.
-    flavor_cache: std::collections::HashMap<addons_forever_core::flavor::Flavor, Vec<AddonState>>,
+    /// known state instantly, then the rescan refreshes it. AF-P3-c spec 4:
+    /// the WHOLE store moves in and out (no per-switch deep clone of every
+    /// row - the switch emits one `Ev::StateFull`).
+    flavor_cache: std::collections::BTreeMap<addons_forever_core::flavor::Flavor, StateStore>,
+    /// AF-P3-c spec 4: keys touched by a store mutation since the last emit
+    /// (every mutation site adds its key). `emit_state` drains it into an
+    /// `Ev::StatePatch` carrying only those rows - per-mutation events
+    /// transfer O(touched) rows, not O(store).
+    dirty: std::collections::BTreeSet<String>,
+    /// AF-P3-c spec 4: keys whose rows left the store since the last emit
+    /// (uninstall, re-keying override). Carried in the patch's `remove`.
+    removed: std::collections::BTreeSet<String>,
+    /// AF-P3-c spec 1/6: the native-dialog seam (production: `RfdDialogs`).
+    dialogs: Arc<dyn DialogDriver>,
+    /// AF-P3-c spec 2: the clipboard seam (production: `ArboardClipboard`).
+    clipboard: Arc<dyn ClipboardDriver>,
     _watcher: Option<scan::WatcherHandle>,
     watcher_tx: mpsc::UnboundedSender<()>,
     watcher_rx: mpsc::UnboundedReceiver<()>,
@@ -421,7 +591,23 @@ impl Worker {
 
     /// Store is in-memory; user intent (auto/channel/ignored pins) goes to the
     /// ini's `[addon ...]` sections. Nothing else is written to disk.
+    /// AF-P3-c spec 4: persistence unchanged; the state emission is now a
+    /// change-set patch (`emit_state`), not a full deep clone per mutation.
     fn save_state(&mut self) {
+        self.persist_cfg();
+        self.emit_state();
+    }
+
+    /// AF-P3-c spec 4: persist + FULL SYNC. For reload points: the local-walk
+    /// commit and the scan/enrich/check results replace the store wholesale
+    /// (apply points where a row diff needs the whole store - documented in
+    /// the AF-P3-c frame-budget rig).
+    fn save_state_full(&mut self) {
+        self.persist_cfg();
+        self.emit_state_full();
+    }
+
+    fn persist_cfg(&mut self) {
         let mut c = (*self.cfg).clone();
         if self.store.write_overrides(&mut c) {
             let path = addons_forever_core::config::AppConfig::config_path(&self.data_dir);
@@ -431,13 +617,44 @@ impl Worker {
                 self.cfg = Arc::new(c);
             }
         }
-        let addons: Vec<AddonState> = self.store.addons.values().cloned().collect();
-        let _ = self.ev.send(Ev::State { addons });
     }
 
-    fn emit_state(&self) {
+    /// AF-P3-c spec 4: emit the change set (dirty rows + removed keys) and
+    /// clear it. A mutation touching one row transfers ONE row, not 300.
+    fn emit_state(&mut self) {
+        if self.dirty.is_empty() && self.removed.is_empty() {
+            return;
+        }
+        let upsert: Vec<AddonState> = self
+            .dirty
+            .iter()
+            .filter_map(|k| self.store.addons.get(k))
+            .cloned()
+            .collect();
+        let remove: Vec<String> = std::mem::take(&mut self.removed).into_iter().collect();
+        self.dirty.clear();
+        let _ = self.ev.send(Ev::StatePatch { upsert, remove });
+    }
+
+    /// AF-P3-c spec 4: full store sync (startup seed, reload, flavor switch,
+    /// directory change). Clears any pending change set.
+    fn emit_state_full(&mut self) {
+        self.dirty.clear();
+        self.removed.clear();
         let addons: Vec<AddonState> = self.store.addons.values().cloned().collect();
-        let _ = self.ev.send(Ev::State { addons });
+        let _ = self.ev.send(Ev::StateFull { addons });
+    }
+
+    /// AF-P3-c spec 4: record that the row for `key` changed.
+    fn touch(&mut self, key: &str) {
+        self.removed.remove(key);
+        self.dirty.insert(key.to_string());
+    }
+
+    /// AF-P3-c spec 4: record that the row for `key` left the store.
+    fn touch_removed(&mut self, key: &str) {
+        self.dirty.remove(key);
+        self.removed.insert(key.to_string());
     }
 
     fn setup_watcher(&mut self) {
@@ -511,24 +728,17 @@ impl Worker {
     }
 
     /// Remember the live store under `flavor` for instant switching back.
+    /// AF-P3-c spec 4: the store MOVES into the cache (no row clones); the
+    /// live store is then rebuilt from the target flavor's cached store.
     fn cache_flavor_store(&mut self, flavor: addons_forever_core::flavor::Flavor) {
-        let cur: Vec<AddonState> = self.store.addons.values().cloned().collect();
+        let cur = std::mem::take(&mut self.store);
         self.flavor_cache.insert(flavor, cur);
     }
 
     /// Swap the live store to `flavor`'s cached list, or clear it when the
-    /// flavor was not scanned this session.
+    /// flavor was not scanned this session. AF-P3-c spec 4: move, not clone.
     fn restore_flavor_store(&mut self, flavor: addons_forever_core::flavor::Flavor) {
-        self.store = match self.flavor_cache.get(&flavor) {
-            Some(list) => {
-                let mut st = StateStore::default();
-                for a in list {
-                    st.upsert(a.clone());
-                }
-                st
-            }
-            None => StateStore::default(),
-        };
+        self.store = self.flavor_cache.remove(&flavor).unwrap_or_default();
     }
 
     /// Switch the client flavor: cancel any running scan, swap to that
@@ -551,7 +761,8 @@ impl Worker {
         self.restore_flavor_store(flavor);
         self.setup_watcher();
         self.log(format!("switched to {}; rescanning", flavor.label()));
-        self.emit_state();
+        // AF-P3-c spec 4: a flavor switch is a full sync (the store swapped).
+        self.emit_state_full();
         self.start_scan();
     }
 
@@ -621,7 +832,10 @@ impl Worker {
             &scan::local_report(folders.clone()),
             &self.cfg,
         );
-        self.save_state();
+        // AF-P3-c spec 4: the local-walk commit REPLACES the view (the scan
+        // ground truth: rows join, re-key, and leave together) - a full sync
+        // point, exactly once per scan.
+        self.save_state_full();
         self.log(format!(
             "{local_count} addons listed from disk; resolving sources in the background"
         ));
@@ -801,6 +1015,8 @@ impl Worker {
         match summary {
             Ok(s) => {
                 for (key, version) in &s.updated_keys {
+                    // AF-P3-c spec 4: the applied rows are the change set.
+                    self.touch(key);
                     let name = names.get(key).cloned().unwrap_or_default();
                     let _ = ev.send(Ev::InstallDone {
                         key: key.clone(),
@@ -809,6 +1025,9 @@ impl Worker {
                     });
                 }
                 for (key, msg) in &s.failed {
+                    // AF-P3-c spec 4: a failed apply may have left partial row
+                    // state (backup/swap stages touch the store) - patch it too.
+                    self.touch(key);
                     let _ = ev.send(Ev::Failed {
                         key: key.clone(),
                         msg: msg.clone(),
@@ -938,6 +1157,8 @@ impl Worker {
                 st.size_bytes = outcome.size_bytes;
                 st.pending_update = None;
                 st.cached_remote = Some(meta.clone());
+                // AF-P3-c spec 4: this row is in the change set.
+                self.touch(&key);
             }
             for r in
                 install::cleanup_dropped_roots(&dir, &old_folders, &outcome.folders, &owned, &key)
@@ -1055,6 +1276,8 @@ impl Worker {
                 st.name = name.clone();
             }
             self.store.upsert(st);
+            // AF-P3-c spec 4: the new row is in the change set.
+            self.touch(&key);
             let _ = ev.send(Ev::InstallDone {
                 key: key.clone(),
                 name: name.clone(),
@@ -1080,6 +1303,8 @@ impl Worker {
             Ok(()) => {
                 self.log(format!("removed {}", st.name));
                 self.store.addons.remove(&key);
+                // AF-P3-c spec 4: the row left the store - a remove-only patch.
+                self.touch_removed(&key);
                 self.save_state();
             }
             Err(e) => {
@@ -1182,6 +1407,8 @@ impl Worker {
                 if let Some(ch) = entry_channel {
                     st.channel = ch;
                 }
+                // AF-P3-c spec 4: every imported row is in the change set.
+                self.touch(&key);
                 ok += 1;
             }
         }
@@ -1337,7 +1564,10 @@ impl Worker {
         self.ctx = AppCtx::new(self.cfg.clone(), self.ctx.app_version);
         // AF-UX3a spec 3: the global switch owns auto-update - every managed
         // row follows it (local pseudo-addons never auto-update and stay off).
-        sync_rows_to_global(&mut self.store, self.cfg.updates.auto_update);
+        // AF-P3-c spec 4: the synced rows are the change set of this save.
+        for key in sync_rows_to_global(&mut self.store, self.cfg.updates.auto_update) {
+            self.touch(&key);
+        }
         self.setup_watcher();
         self.log("settings saved");
         self.emit_state();
@@ -1349,7 +1579,8 @@ impl Worker {
             let f = self.cfg.app.flavor;
             self.restore_flavor_store(f);
             self.log(format!("switched to {}; rescanning", f.label()));
-            self.emit_state();
+            // AF-P3-c spec 4: flavor swap = store swap = full sync.
+            self.emit_state_full();
             self.start_scan();
         } else {
             // same flavor: a changed AddOns target is a different installation.
@@ -1363,7 +1594,8 @@ impl Worker {
                 self.gen += 1; // supersede in-flight scans of the old directory
                 self.store = StateStore::default();
                 self.log("AddOns directory changed; inventory cleared, rescanning");
-                self.emit_state();
+                // AF-P3-c spec 4: the store was cleared = full sync.
+                self.emit_state_full();
                 self.start_scan();
             }
         }
@@ -1643,10 +1875,14 @@ fn auto_update_migration_log_line(m: &AutoUpdateMigration) -> String {
 }
 
 /// AF-UX3a spec 3: sync managed store rows to the global auto-update
-/// setting. Returns the number of rows changed. Local pseudo-addons are
-/// never auto-updated and keep their flag at false.
-fn sync_rows_to_global(store: &mut addons_forever_core::store::StateStore, global: bool) -> usize {
-    let mut changed = 0;
+/// setting. Local pseudo-addons are never auto-updated and keep their flag
+/// at false. AF-P3-c spec 4: returns the keys of the rows it changed (the
+/// change set for `Cmd::SaveConfig`); the old `usize` count is just the len.
+fn sync_rows_to_global(
+    store: &mut addons_forever_core::store::StateStore,
+    global: bool,
+) -> Vec<String> {
+    let mut changed: Vec<String> = Vec::new();
     for a in store.addons.values_mut() {
         if a.provider == addons_forever_core::types::ProviderKind::Zip
             && a.external_id.starts_with("local:")
@@ -1655,7 +1891,7 @@ fn sync_rows_to_global(store: &mut addons_forever_core::store::StateStore, globa
         }
         if a.auto_update != global {
             a.auto_update = global;
-            changed += 1;
+            changed.push(a.key.clone());
         }
     }
     changed
@@ -1742,6 +1978,8 @@ async fn run(
         app_version,
         migration,
         Vec::new(),
+        None,
+        None,
     )
     .await;
     #[cfg(not(test))]
@@ -1761,6 +1999,8 @@ async fn run_inner(
     app_version: &'static str,
     migration: Option<AutoUpdateMigration>,
     #[cfg(test)] providers: Vec<Arc<dyn addons_forever_core::types::Provider>>,
+    #[cfg(test)] dialogs: Option<Arc<dyn DialogDriver>>,
+    #[cfg(test)] clipboards: Option<Arc<dyn ClipboardDriver>>,
 ) {
     // Fold legacy state.json/egui-ui.toml/logs into the ini, then delete them.
     let mut cfg = (*cfg).clone();
@@ -1774,6 +2014,17 @@ async fn run_inner(
     // recorded list, then let the scan confirm it against the disk.
     let store = StateStore::seed_from_cfg(&cfg);
     let (watcher_tx, watcher_rx) = mpsc::unbounded_channel();
+    // AF-P3-c specs 1/2/6: the dialog/clipboard seams. Production binds the
+    // real `rfd` / `arboard` drivers; tests inject fakes (dialog-seam and
+    // clock-free clipboard tests below).
+    #[cfg(test)]
+    let (dialogs_seam, clipboard_seam): (Arc<dyn DialogDriver>, Arc<dyn ClipboardDriver>) = (
+        dialogs.unwrap_or_else(|| Arc::new(RfdDialogs)),
+        clipboards.unwrap_or_else(|| Arc::new(ArboardClipboard)),
+    );
+    #[cfg(not(test))]
+    let (dialogs_seam, clipboard_seam): (Arc<dyn DialogDriver>, Arc<dyn ClipboardDriver>) =
+        (Arc::new(RfdDialogs), Arc::new(ArboardClipboard));
     let mut w = Worker {
         ev: ev.clone(),
         cmd_tx,
@@ -1790,7 +2041,11 @@ async fn run_inner(
         apply_all_pending: None,
         #[cfg(test)]
         test_providers: providers,
-        flavor_cache: std::collections::HashMap::new(),
+        flavor_cache: std::collections::BTreeMap::new(),
+        dirty: std::collections::BTreeSet::new(),
+        removed: std::collections::BTreeSet::new(),
+        dialogs: dialogs_seam,
+        clipboard: clipboard_seam,
         _watcher: None,
         watcher_tx,
         watcher_rx,
@@ -1818,7 +2073,8 @@ async fn run_inner(
             w.log(format!("auto-update migration save failed: {e}"));
         }
     }
-    w.emit_state();
+    // AF-P3-c spec 4: the startup seed (ini rows) is the connect full sync.
+    w.emit_state_full();
 
     // AF-PERF Phase 2: the command loop starts immediately. The provider scan
     // and update check are background jobs, launched here, that the loop
@@ -1926,7 +2182,9 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                 let matched = report.matched.len();
                 let unmatched = report.unmatched.len();
                 scan::apply_scan_report(&mut w.store, &report, &w.cfg);
-                w.save_state();
+                // AF-P3-c spec 4: a provider-scan report re-keys/commits the
+                // whole view -> full sync (measured in the frame-budget rig).
+                w.save_state_full();
                 w.log(format!(
                     "scan done: {matched} matched, {unmatched} unmanaged"
                 ));
@@ -1951,7 +2209,8 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                 w.pending_folders = folders.clone();
                 scan::apply_scan_report(&mut w.store, &report, &w.cfg);
                 w.merge_hints(&report);
-                w.save_state();
+                // AF-P3-c spec 4: enrichment settles the whole view -> full.
+                w.save_state_full();
                 let resolved = report.matched.len();
                 let unresolved = report.unmatched.len();
                 w.log(format!(
@@ -1989,7 +2248,9 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                 // the job cloned it: the checked state (cached metadata,
                 // pending updates, last_check) merges back wholesale.
                 w.store = *store;
-                w.save_state();
+                // AF-P3-c spec 4: the checked store merges back wholesale
+                // (every row's cached metadata/last_check moved) -> full.
+                w.save_state_full();
                 if !outcome.updates.is_empty() {
                     w.log(format!("{} update(s) available", outcome.updates.len()));
                 }
@@ -2104,6 +2365,8 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                     st.channel = c;
                 }
             }
+            // AF-P3-c spec 4: one flag change = one row transferred.
+            w.touch(&key);
             w.save_state();
         }
         Cmd::Override {
@@ -2117,7 +2380,12 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                 st.key = AddonState::key(provider, &external_id);
                 st.manual = true;
                 st.cached_remote = None;
+                let new_key = st.key.clone();
                 w.store.upsert(st);
+                // AF-P3-c spec 4: re-keying = remove the old key, upsert the
+                // new one - a 1+1 patch, not a full snapshot.
+                w.touch_removed(&key);
+                w.touch(&new_key);
                 w.save_state();
                 w.log(format!(
                     "source set to {}/{}",
@@ -2146,6 +2414,40 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
             // local list intact, and settle every row to idle - a Stop is a
             // user choice, not a failure.
             w.stop_background_jobs();
+        }
+        Cmd::Dialog { purpose } => {
+            // AF-P3-c specs 1/6: the native modal dialog (rfd) runs on a
+            // blocking thread, so it can never freeze an egui frame; the
+            // save-log write runs on the SAME task, right after the dialog.
+            let driver = w.dialogs.clone();
+            let ev = w.ev.clone();
+            tokio::task::spawn_blocking(move || {
+                let outcome = match driver.pick(&purpose) {
+                    None => DialogOutcome::Cancelled,
+                    Some(path) => match &purpose {
+                        DialogPurpose::SaveLog { text } => match std::fs::write(&path, text) {
+                            Ok(()) => DialogOutcome::Wrote(path),
+                            Err(e) => DialogOutcome::WriteFailed(format!("{e}")),
+                        },
+                        _ => DialogOutcome::Picked(path),
+                    },
+                };
+                let _ = ev.send(Ev::DialogResult { purpose, outcome });
+            });
+        }
+        Cmd::ClipboardRead { target } => {
+            // AF-P3-c spec 2: the retry budget (12 x 10 ms) runs on a
+            // blocking task - the UI thread never sleeps on the clipboard.
+            let driver = w.clipboard.clone();
+            let ev = w.ev.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = clipboard_read_with_retry(
+                    driver.as_ref(),
+                    CLIPBOARD_ATTEMPTS,
+                    std::thread::sleep,
+                );
+                let _ = ev.send(Ev::ClipboardText { target, result });
+            });
         }
     }
     d
@@ -2544,12 +2846,18 @@ mod tests {
         for st in [managed_on, managed_off, local] {
             store.upsert(st);
         }
-        assert_eq!(sync_rows_to_global(&mut store, true), 1);
+        assert_eq!(
+            sync_rows_to_global(&mut store, true),
+            vec!["curse:2".to_string()]
+        );
         assert!(store.addons["curse:1"].auto_update);
         assert!(store.addons["curse:2"].auto_update);
         assert!(!store.addons["zip:local:Foo"].auto_update);
-        assert_eq!(sync_rows_to_global(&mut store, true), 0, "idempotent");
-        assert_eq!(sync_rows_to_global(&mut store, false), 2);
+        assert!(
+            sync_rows_to_global(&mut store, true).is_empty(),
+            "idempotent"
+        );
+        assert_eq!(sync_rows_to_global(&mut store, false).len(), 2);
         assert!(!store.addons["curse:1"].auto_update);
         assert!(!store.addons["zip:local:Foo"].auto_update);
     }
@@ -2770,6 +3078,8 @@ mod startup_profile {
                     "profile",
                     None,
                     providers,
+                    None,
+                    None,
                 ));
             })
             .expect("spawn profile worker");
@@ -2783,7 +3093,8 @@ mod startup_profile {
     /// Timestamped event stream until the startup chain settles.
     #[derive(Debug, Default)]
     struct Timeline {
-        /// First `Ev::State` carrying rows the GUI can render.
+        /// First `Ev::StateFull` carrying rows the GUI can render
+        /// (AF-P3-c: the startup seed is the full sync; mutations patch).
         t_list: Option<Duration>,
         t_scan_done: Option<Duration>,
         t_check_done: Option<Duration>,
@@ -2815,7 +3126,7 @@ mod startup_profile {
                     let Some(ev) = ev else { break };
                     let at = t0.elapsed();
                     match ev {
-                        Ev::State { addons } => {
+                        Ev::StateFull { addons } => {
                             if out.t_list.is_none() && !addons.is_empty() {
                                 out.t_list = Some(at);
                                 out.rows_at_list = addons.len();

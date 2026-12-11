@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Which World of Warcraft client the manager (and its file selection) targets.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+// AF-P3-c spec 4: `Ord` (declaration order, fieldless enum - deterministic)
+// so the worker can key its per-flavor store cache by `BTreeMap`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum Flavor {
