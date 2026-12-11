@@ -542,7 +542,17 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
                     .unwrap_or(false),
                 manual: ov.map(|o| o.pinned).unwrap_or(false)
                     || old.map(|o| o.manual).unwrap_or(false),
-                cached_remote: Some(m.meta.clone()),
+                // AF-FIX V-3: a hint-bound scan row is a SHELL (its meta has
+                // no files: the binding was made locally, not over the wire).
+                // Never clobber a previously-full cached meta with that shell
+                // - a fresh row decides its update state from this cache, and
+                // a fileless cache silently clears the detected update.
+                cached_remote: if m.meta.files.is_empty() {
+                    old.and_then(|o| o.cached_remote.clone())
+                        .or_else(|| Some(m.meta.clone()))
+                } else {
+                    Some(m.meta.clone())
+                },
                 cached_at: Some(report.scanned_at),
                 // AF-PERF-c: a provider claim's meta came off the network NOW, so
                 // the row is "just checked" - the freshness window lets the startup
