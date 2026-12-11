@@ -208,7 +208,126 @@ pub fn version_parts(v: &str) -> Vec<(u64, String)> {
     out
 }
 
+/// The letter tag of a core segment packed big-endian (lowercased, first 8
+/// bytes, zero padded) so a numeric `u64` compare is a byte-wise string
+/// compare: `""` -> 0, `"c"` -> 0x63_00…, `"rc1"` -> 0x726331_00…
+fn pack_tag(tag: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..tag.len().min(8)].copy_from_slice(&tag[..tag.len().min(8)]);
+    for b in buf.iter_mut() {
+        *b = b.to_ascii_lowercase();
+    }
+    u64::from_be_bytes(buf)
+}
+
+/// True when an alphanumeric run follows `at` (does the string continue past
+/// the qualifier boundary? the packed twin of `collapse_qualifier`).
+fn has_more_alnum(b: &[u8], at: usize) -> bool {
+    b[at..].iter().any(|c| c.is_ascii_alphanumeric())
+}
+
+/// AF-IMP4 I-1: the packed, allocation-light form of [`version_parts`] for
+/// per-row SORT keys — `[n0, tag0, n1, tag1, …]`, where `tagN` is that
+/// segment's lowercased letter tag packed by [`pack_tag`].
+///
+/// It implements exactly the AF-FIX V-1 core walk above, so the lexicographic
+/// `Vec<u64>` order equals [`version_cmp`]'s for every tag that fits 8 bytes
+/// (`c`, `d`, `rc1`, `beta2`, …): the letter tag is ORDERING DATA, not a
+/// string afterthought, and a `v`/product prefix stays identity
+/// (`v1.0.0` keys equal to `1.0.0`).
+///
+/// Why not just call [`version_parts`]? A `(u64, String)` per segment is an
+/// allocation per segment on top of the `Vec`; the GUI caches one key per row
+/// per sort, and at 300 rows x 300 frames that tripled the frame-path wall
+/// time and blew the AF-P3-c frame budget. This is ONE `Vec<u64>` per row,
+/// like [`version_key`] — plus the tags `version_key` throws away.
+///
+/// The documented limits, identical to `version_parts`/`version_cmp` except:
+/// a tag LONGER than 8 bytes is truncated, so two versions differing only
+/// past byte 8 key equal (the caller's final string tiebreak decides, and
+/// `version_cmp` remains the authority); digits-only parsing matches
+/// `version_parts` (a `u64`-overflowing core number is 0, the AF-FIX V-1 rule
+/// for this walk — see [`version_key`] for the saturating token key).
+///
+/// It does NOT call [`strip_flavor_suffix`]: the core walk stops at the first
+/// non-`.` separator, so a trailing client label (`1.60.28-forever`,
+/// `OpenMap v0.8.13 (WoW Forever)`) only earns the collapse placeholder, and
+/// [`trim_neutral_tail`] removes it — byte-identical to the stripped key, with
+/// no per-key String. Pinned against `version_cmp` over the flavor-suffix
+/// corpus in the tests.
+pub fn version_sort_key(v: &str) -> Vec<u64> {
+    let b = v.as_bytes();
+    let mut out: Vec<u64> = Vec::with_capacity(6);
+    let mut core_started = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        let start = i;
+        while i < b.len() && b[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        if start == i {
+            i += 1; // a separator: `version_tokens` keeps the runs, drops these
+            continue;
+        }
+        let seg = &b[start..i];
+        let mut t = 0usize;
+        while t < seg.len() && seg[t].is_ascii_alphabetic() {
+            t += 1;
+        }
+        let mut d = t;
+        while d < seg.len() && seg[d].is_ascii_digit() {
+            d += 1;
+        }
+        let has_digits = d > t;
+        if !has_digits && !core_started {
+            // text-only leading segment: a product-name prefix carries no
+            // ordering information and must not shift the positional compare
+            continue;
+        }
+        // a core group is `digits[letters]`; the leading letter tag is allowed
+        // only on the FIRST group. Anything else opens the qualifier.
+        if !has_digits || (t > 0 && core_started) {
+            if has_more_alnum(b, i) {
+                out.push(0);
+                out.push(0); // the neutral (0, "") placeholder
+            }
+            return trim_neutral_tail(&mut out);
+        }
+        let number = std::str::from_utf8(&seg[t..d])
+            .ok()
+            .and_then(|t| t.parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push(number);
+        out.push(pack_tag(&seg[d..]));
+        core_started = true;
+        if b.get(i) != Some(&b'.') {
+            // a non-`.` separator (or the end of the string) closes the core
+            if has_more_alnum(b, i) {
+                out.push(0);
+                out.push(0);
+            }
+            return trim_neutral_tail(&mut out);
+        }
+        i += 1;
+    }
+    trim_neutral_tail(&mut out)
+}
+
+/// Drop the trailing `(0, "")` padding pairs: a shorter version is padded with
+/// exactly that, so `1`, `1.0` and `1.0.0` are EQUAL under [`version_cmp`] and
+/// must key equal here too. The qualifier placeholder is the same pair, which
+/// is exactly the point (a collapsed tail is identity).
+fn trim_neutral_tail(out: &mut Vec<u64>) -> Vec<u64> {
+    while out.len() >= 2 && out[out.len() - 2] == 0 && out[out.len() - 1] == 0 {
+        out.truncate(out.len() - 2);
+    }
+    std::mem::take(out)
+}
+
 /// Compare two version strings with letter suffixes honored.
+///
+/// AF-IMP4 I-1: [`version_sort_key`] is the packed, allocation-light key form
+/// of this ordering (the GUI caches one per row).
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (mut pa, mut pb) = (version_parts(a), version_parts(b));
     let n = pa.len().max(pb.len());
@@ -339,6 +458,63 @@ mod tests {
         assert_eq!(version_key("1.60.1-beta.2"), vec![1, 60, 1, 2]);
         assert_eq!(version_key("v427.8"), vec![427, 8]);
         assert!(version_key("").is_empty(), "empty in, empty out");
+    }
+
+    /// AF-IMP4 I-1: the packed GUI sort key must rank EXACTLY like
+    /// `version_cmp`, letter tags included (this is what the Installed and
+    /// Available columns are ordered by).
+    #[test]
+    fn version_sort_key_agrees_with_version_cmp() {
+        let corpus = [
+            "1.0.0",
+            "1.0.0b",
+            "1.0.0c",
+            "1.0.0d",
+            "1.0.1",
+            "1.0.10",
+            "1.0",
+            "v1.0.0",
+            "ver1.0.0",
+            "1.0.0-rc1",
+            "1.0.0-beta2",
+            "1.60.28-forever",
+            "1.60.28",
+            "2.0.0b-WOTLK",
+            "2.0.0b",
+            "OpenMap v0.8.13 (WoW Forever)",
+            "v0.8.10",
+            "0.8.13",
+            "16001-45",
+            "Attune-Forever-v16001-45.zip",
+            "1.0.0c-forever",
+            "OpenMap v0.8.13",
+            "1.2.3.wotlk",
+            "1.2.3",
+            "1.0.0-beta-forever",
+            "1",
+            "v1.0",
+            "WoW",
+            "",
+        ];
+        for a in corpus {
+            for b in corpus {
+                assert_eq!(
+                    version_sort_key(a).cmp(&version_sort_key(b)),
+                    version_cmp(a, b),
+                    "the packed key must order {a:?} against {b:?} exactly like \
+                     version_cmp: {:?}",
+                    version_cmp(a, b)
+                );
+            }
+        }
+        // the packed form of the AF-IMP4 I-1 corpus (the tag is the lowercased
+        // ASCII bytes, big-endian, so a numeric compare is a byte-wise compare)
+        assert_eq!(
+            version_sort_key("1.0.0c"),
+            vec![1, 0, 0, 0, 0, 0x6300_0000_0000_0000]
+        );
+        assert_eq!(version_sort_key("v1.0.0"), version_sort_key("1.0.0"));
+        assert_eq!(version_sort_key("1.0.0-rc1"), version_sort_key("1.0.0"));
     }
 
     #[test]

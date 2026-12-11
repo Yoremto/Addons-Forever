@@ -54,8 +54,18 @@ enum Act {
 
 /// AF-P3-c spec 5: the per-column sort key, computed ONCE per row (was: a
 /// full `versionish()` version parse + lowercase String per side per
-/// COMPARISON - O(n log n) parses). Same ordering semantics as the baseline
-/// comparator (parity-tested over shuffled fixtures in `layout_tests`).
+/// COMPARISON - O(n log n) parses).
+///
+/// AF-IMP4 I-1: the Version key carries the LETTER TAG as ordering data via
+/// `addons_forever_core::util::version_sort_key` - the packed, allocation-light
+/// form of the AF-FIX V-1 `version_parts` walk - so the column agrees with
+/// `version_cmp`: `1.0.0c` ranks above `1.0.0`, `1.0.1` above `1.0.0c`, and
+/// `v1.0.0` ties `1.0.0` (the leading tag is stripped exactly as
+/// `version_cmp` strips it). The old key used `version_key`, which keeps
+/// digits only, and fell back to a raw lowercase string - a lexicographic
+/// tiebreak that INVERTS the version order for version-shaped strings
+/// (`1.0.0c` below `v1.0.0`). The lowercased raw string stays as the FINAL
+/// tiebreak, so equal cores keep a deterministic order.
 pub fn addon_sort_key(a: &addons_forever_core::store::AddonState, col: usize) -> AddonSortKey {
     let versionish = |available: bool| -> (Vec<u64>, String) {
         let v = if available {
@@ -71,7 +81,10 @@ pub fn addon_sort_key(a: &addons_forever_core::store::AddonState, col: usize) ->
             a.installed_version.clone()
         }
         .unwrap_or_default();
-        (addons_forever_core::util::version_key(&v), v.to_lowercase())
+        (
+            addons_forever_core::util::version_sort_key(&v),
+            v.to_lowercase(),
+        )
     };
     match col {
         1 => AddonSortKey::Version(versionish(false)),
@@ -86,6 +99,8 @@ pub fn addon_sort_key(a: &addons_forever_core::store::AddonState, col: usize) ->
 pub enum AddonSortKey {
     // variants never mix (one column per sort), declaration order is irrelevant
     Name(String),
+    /// `(packed version run with letter tags, lowercased raw string)` - the tag
+    /// is ordering data (AF-IMP4 I-1), the raw string only breaks exact ties.
     Version((Vec<u64>, String)),
     Size(u64),
     Source(String, String),
@@ -3074,6 +3089,27 @@ mod p3c_sort_tests {
             r.installed_version = Some(format!("1.{}", i));
             rows.push(r);
         }
+        // AF-IMP4 I-1: letter-tagged and v-prefixed versions. These are the
+        // rows the OLD key (digits-only + raw-string tiebreak) ordered wrong,
+        // so the golden rig now pins the FIXED order.
+        for (i, v) in ["1.0.0", "1.0.0c", "1.0.0b", "v1.0.0", "1.0.10c", "2.0-rc1"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut r = row(
+                &format!("curse:tag{i}"),
+                &format!("tagged addon {i}"),
+                ProviderKind::Curse,
+            );
+            r.installed_version = Some(v.into());
+            if i % 2 == 0 {
+                r.pending_update = Some(PendingUpdate {
+                    file_id: format!("u{i}"),
+                    version: v.into(),
+                });
+            }
+            rows.push(r);
+        }
         rows
     }
 
@@ -3138,10 +3174,10 @@ mod p3c_sort_tests {
                     a.installed_version.as_deref().unwrap(),
                     b.installed_version.as_deref().unwrap(),
                 );
-                assert_eq!(
+                assert_ne!(
                     addons_forever_core::util::version_cmp(va, vb),
-                    std::cmp::Ordering::Greater,
-                    "descending column must list {va} before {vb}"
+                    std::cmp::Ordering::Less,
+                    "descending column must never list {va} before an older {vb}"
                 );
             }
         }
@@ -3164,6 +3200,12 @@ mod p3c_sort_tests {
     /// The BASELINE comparator (the code AF-P3-c replaced, verbatim): the
     /// golden reference for the parity test - recomputing `versionish()` and
     /// `to_lowercase()` per side per comparison.
+    ///
+    /// AF-IMP4 I-1: its Version key is the FIXED one (`version_sort_key`, the
+    /// tags as ordering data, lowercased raw string as the final tiebreak).
+    /// This is an intentional behavior change to the golden: the rig used to
+    /// pin the digits-only key, which ranked a letter-tagged version below a
+    /// `v`-prefixed one of the same core and so disagreed with `version_cmp`.
     fn legacy_sort_addons(rows: &mut [AddonState], col: usize, asc: bool) {
         use addons_forever_core::store::AddonState as A;
         fn versionish(a: &A, available: bool) -> (Vec<u64>, String) {
@@ -3180,7 +3222,10 @@ mod p3c_sort_tests {
                 a.installed_version.clone()
             }
             .unwrap_or_default();
-            (addons_forever_core::util::version_key(&v), v.to_lowercase())
+            (
+                addons_forever_core::util::version_sort_key(&v),
+                v.to_lowercase(),
+            )
         }
         rows.sort_by(|a, b| {
             let ord = match col {
