@@ -14,8 +14,12 @@ use addons_forever_core::providers::Registry;
 use addons_forever_core::store::{AddonState, StateStore};
 use addons_forever_core::types::{AppCtx, Channel, FileSelect, ProviderKind, SearchItem};
 
-/// Self-update source: a GitHub `owner/repo` (optional, set via `[app] update_repo`).
+/// AF-P3-b spec 4: the cap on search results the worker fetches (all pages,
+/// up to this many). The Discover tab's "showing N of M" line is built from
+/// this constant, so it lives here, next to the fetch loop that enforces it.
+pub const SEARCH_CAP: usize = 500;
 
+/// Self-update source: a GitHub `owner/repo` (optional, set via `[app] update_repo`).
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Rescan,
@@ -1189,7 +1193,9 @@ impl Worker {
     /// result list, not just one server page.
     async fn do_search(&mut self, provider: ProviderKind, query: String, _page: u32) {
         const PER: usize = 50;
-        const CAP: usize = 500;
+        // AF-P3-b spec 4: the cap constant is module-level (the UI's
+        // "showing N of M" line reads the same number the fetch enforces).
+        const CAP: usize = SEARCH_CAP;
         let reg = Registry::new(&self.ctx);
         let sel = self.sel(self.cfg.updates.channel);
         let mut all: Vec<SearchItem> = Vec::new();
