@@ -1734,11 +1734,13 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // The button shows the open state and cannot double-open.
                 let browse_open =
                     app.dialog_open.as_ref() == Some(&DialogPurpose::BrowseAddonsDir);
+                let can_pick = app.dialog_open.is_none();
                 let browse_lbl = if browse_open { "Browse\u{2026}" } else { "Browse..." };
-                let browse = ui.add_enabled(!browse_open, egui::Button::new(browse_lbl));
-                set_a11y_label(&browse, egui::Role::Button, !browse_open, "Browse for the AddOns folder".into());
-                if browse.clicked() {
-                    app.dialog_open = Some(DialogPurpose::BrowseAddonsDir);
+                let browse = ui.add_enabled(can_pick, egui::Button::new(browse_lbl));
+                set_a11y_label(&browse, egui::Role::Button, can_pick, "Browse for the AddOns folder".into());
+                if browse.clicked()
+                    && crate::app::dialog_click_arms(&mut app.dialog_open, DialogPurpose::BrowseAddonsDir)
+                {
                     cmds.push(Cmd::Dialog {
                         purpose: DialogPurpose::BrowseAddonsDir,
                     });
@@ -1747,11 +1749,13 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // budget (was std::thread::sleep on the UI thread) ->
                 // Cmd::ClipboardRead, result arrives as Ev::ClipboardText.
                 let paste_open = app.clipboard_busy == Some(ClipboardTarget::SettingsDir);
+                let can_paste = app.clipboard_busy.is_none();
                 let paste_lbl = if paste_open { "Paste\u{2026}" } else { "Paste" };
-                let paste = ui.add_enabled(!paste_open, egui::Button::new(paste_lbl));
-                set_a11y_label(&paste, egui::Role::Button, !paste_open, "Paste the AddOns folder path".into());
-                if paste.clicked() {
-                    app.clipboard_busy = Some(ClipboardTarget::SettingsDir);
+                let paste = ui.add_enabled(can_paste, egui::Button::new(paste_lbl));
+                set_a11y_label(&paste, egui::Role::Button, can_paste, "Paste the AddOns folder path".into());
+                if paste.clicked()
+                    && crate::app::clipboard_click_arms(&mut app.clipboard_busy, ClipboardTarget::SettingsDir)
+                {
                     cmds.push(Cmd::ClipboardRead {
                         target: ClipboardTarget::SettingsDir,
                     });
@@ -2005,22 +2009,25 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // and is forwarded to Cmd::ExportAddons / Cmd::ImportAddons).
                 let export_open =
                     app.dialog_open.as_ref() == Some(&DialogPurpose::ExportAddons);
+                let import_open =
+                    app.dialog_open.as_ref() == Some(&DialogPurpose::ImportAddons);
+                let can_pick = app.dialog_open.is_none();
                 let export_lbl = if export_open { "Export addon list\u{2026}" } else { "Export addon list..." };
-                let export = ui.add_enabled(!export_open, egui::Button::new(export_lbl));
-                set_a11y_label(&export, egui::Role::Button, !export_open, "Export the addon list to a JSON manifest".into());
-                if export.clicked() {
-                    app.dialog_open = Some(DialogPurpose::ExportAddons);
+                let export = ui.add_enabled(can_pick, egui::Button::new(export_lbl));
+                set_a11y_label(&export, egui::Role::Button, can_pick, "Export the addon list to a JSON manifest".into());
+                if export.clicked()
+                    && crate::app::dialog_click_arms(&mut app.dialog_open, DialogPurpose::ExportAddons)
+                {
                     cmds.push(Cmd::Dialog {
                         purpose: DialogPurpose::ExportAddons,
                     });
                 }
-                let import_open =
-                    app.dialog_open.as_ref() == Some(&DialogPurpose::ImportAddons);
                 let import_lbl = if import_open { "Import addon list\u{2026}" } else { "Import addon list..." };
-                let import = ui.add_enabled(!import_open, egui::Button::new(import_lbl));
-                set_a11y_label(&import, egui::Role::Button, !import_open, "Import addons from a JSON manifest".into());
-                if import.clicked() {
-                    app.dialog_open = Some(DialogPurpose::ImportAddons);
+                let import = ui.add_enabled(can_pick, egui::Button::new(import_lbl));
+                set_a11y_label(&import, egui::Role::Button, can_pick, "Import addons from a JSON manifest".into());
+                if import.clicked()
+                    && crate::app::dialog_click_arms(&mut app.dialog_open, DialogPurpose::ImportAddons)
+                {
                     cmds.push(Cmd::Dialog {
                         purpose: DialogPurpose::ImportAddons,
                     });
@@ -2961,5 +2968,313 @@ mod af_ux3b_resize_matrix_tests {
             "sum {}",
             sum(&cw)
         );
+    }
+}
+
+/// AF-P3-c spec 5/7: the sort model tests - ordering parity vs the baseline
+/// comparator (golden over a shuffled fixture), the key-computation count
+/// (the `perf.rs` request-count model applied to sorting), the autodetect
+/// cache, and the dialog/clipboard click guards.
+#[cfg(test)]
+mod p3c_sort_tests {
+    use super::{
+        addon_sort_key, autodetect_preview, sort_addons, sort_addons_by_key, AddonSortKey,
+    };
+    use addons_forever_core::flavor::Flavor;
+    use addons_forever_core::store::{AddonState, PendingUpdate};
+    use addons_forever_core::types::{Channel, ProviderKind, RemoteFile, RemoteMeta};
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    fn meta_version(v: &str) -> Option<RemoteMeta> {
+        Some(RemoteMeta {
+            provider: ProviderKind::Curse,
+            external_id: "1".into(),
+            name: "n".into(),
+            author: None,
+            site_url: None,
+            repo_url: None,
+            description: None,
+            icon_url: None,
+            downloads: None,
+            updated_at: None,
+            files: vec![RemoteFile {
+                file_id: "f".into(),
+                version: v.into(),
+                channel: Channel::Stable,
+                file_name: "f.zip".into(),
+                url: "https://example.invalid/f.zip".into(),
+                headers: Default::default(),
+                flavors: vec![],
+                flavor_meta: false,
+                date: None,
+                size: None,
+                md5: None,
+                sha1: None,
+                changelog_url: None,
+            }],
+        })
+    }
+
+    fn row(key: &str, name: &str, provider: ProviderKind) -> AddonState {
+        AddonState {
+            key: key.into(),
+            provider,
+            external_id: key.split(':').nth(1).unwrap_or("x").into(),
+            name: name.into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![name.into()],
+            fingerprints: vec![],
+            installed_version: None,
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    /// A fixture that stresses every sort dimension: case-mixed names,
+    /// multi-digit versions (where naive string sort differs), sizes,
+    /// providers, pending updates and cached-first-file versions.
+    fn fixture() -> Vec<AddonState> {
+        let mut rows: Vec<AddonState> = Vec::new();
+        for i in 0..40usize {
+            let mut r = row(
+                &format!("curse:{}", 1000 + i),
+                &format!("{}addon {:02}", if i % 3 == 0 { "Zed" } else { "alpha" }, i),
+                ProviderKind::Curse,
+            );
+            r.installed_version = Some(format!("{}.{}.{}", i % 7, (i * 13) % 11, 100 - i));
+            r.size_bytes = (i as u64 * 7919) % 64;
+            if i % 5 == 0 {
+                r.pending_update = Some(PendingUpdate {
+                    file_id: "u".into(),
+                    version: format!("9.{}", 40 - i),
+                });
+            }
+            if i % 4 == 0 {
+                r.cached_remote = meta_version(&format!("5.{}", (i * 3) % 17));
+            }
+            rows.push(r);
+        }
+        for (i, p) in [ProviderKind::Tukui, ProviderKind::GitHub]
+            .iter()
+            .enumerate()
+        {
+            let mut r = row(&format!("{}:x{}", p.as_str(), i), "beta addon 07", *p);
+            r.installed_version = Some(format!("1.{}", i));
+            rows.push(r);
+        }
+        rows
+    }
+
+    fn shuffle(rows: &mut [AddonState], seed: u64) {
+        let mut h = seed | 1;
+        let mut rnd = move || {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            h
+        };
+        for i in (1..rows.len()).rev() {
+            let j = (rnd() % (i as u64 + 1)) as usize;
+            rows.swap(i, j);
+        }
+    }
+
+    /// The BASELINE comparator (the code AF-P3-c replaced, verbatim): the
+    /// golden reference for the parity test - recomputing `versionish()` and
+    /// `to_lowercase()` per side per comparison.
+    fn legacy_sort_addons(rows: &mut [AddonState], col: usize, asc: bool) {
+        use addons_forever_core::store::AddonState as A;
+        fn versionish(a: &A, available: bool) -> (Vec<u64>, String) {
+            let v = if available {
+                a.pending_update
+                    .as_ref()
+                    .map(|p| p.version.clone())
+                    .or_else(|| {
+                        a.cached_remote
+                            .as_ref()
+                            .and_then(|m| m.files.first().map(|f| f.version.clone()))
+                    })
+            } else {
+                a.installed_version.clone()
+            }
+            .unwrap_or_default();
+            (addons_forever_core::util::version_key(&v), v.to_lowercase())
+        }
+        rows.sort_by(|a, b| {
+            let ord = match col {
+                1 => versionish(a, false).cmp(&versionish(b, false)),
+                2 => versionish(a, true).cmp(&versionish(b, true)),
+                3 => a.size_bytes.cmp(&b.size_bytes),
+                4 => (a.provider.as_str(), a.name.to_lowercase())
+                    .cmp(&(b.provider.as_str(), b.name.to_lowercase())),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            if asc {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+    }
+
+    #[test]
+    fn sort_addons_parity_golden_all_columns_all_directions() {
+        // AF-P3-c spec 5: the cached-key sort returns EXACTLY the baseline
+        // order (stable-sort ties included) over shuffled fixtures.
+        for seed in [1u64, 7, 99, 12345, 20261211] {
+            for col in 0..5 {
+                for asc in [true, false] {
+                    let mut legacy = fixture();
+                    let mut fast = legacy.clone();
+                    shuffle(&mut legacy, seed);
+                    shuffle(&mut fast, seed);
+                    legacy_sort_addons(&mut legacy, col, asc);
+                    let mut refs: Vec<&AddonState> = fast.iter().collect();
+                    sort_addons(&mut refs, col, asc);
+                    let got: Vec<String> = refs.iter().map(|a| a.key.clone()).collect();
+                    let want: Vec<String> = legacy.iter().map(|a| a.key.clone()).collect();
+                    assert_eq!(got, want, "seed {seed}, col {col}, asc {asc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_key_sort_computes_the_key_once_per_row() {
+        // AF-P3-c spec 7(c): O(n) key computations, not O(n log n) - the
+        // counting key fn is the instrument (perf.rs request-count model).
+        let rows = fixture();
+        let n = rows.len();
+        let mut refs: Vec<&AddonState> = rows.iter().collect();
+        let count = Cell::new(0usize);
+        sort_addons_by_key(&mut refs, true, |a| {
+            count.set(count.get() + 1);
+            addon_sort_key(a, 2)
+        });
+        assert_eq!(count.get(), n, "exactly one key computation per row");
+        // ...the legacy comparator pays per COMPARISON: instrument it.
+        let mut legacy = rows.clone();
+        let cmp = Cell::new(0usize);
+        legacy.sort_by(|a, b| {
+            cmp.set(cmp.get() + 1);
+            let ka = addon_sort_key(a, 2);
+            let kb = addon_sort_key(b, 2);
+            match (ka, kb) {
+                (AddonSortKey::Version(x), AddonSortKey::Version(y)) => x.cmp(&y),
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+        assert!(
+            cmp.get() > n,
+            "the old comparator computed keys per comparison: {} >= n rows",
+            cmp.get()
+        );
+    }
+
+    #[test]
+    fn autodetect_preview_runs_once_per_arm_not_per_frame() {
+        // AF-P3-c spec 3: at most ONE disk scan per (tab-open, flavor-change,
+        // rescan). Counting probe, 10 renders per arming.
+        let calls = Cell::new(0usize);
+        let probe = |f: Flavor| {
+            calls.set(calls.get() + 1);
+            Some(PathBuf::from(format!("/wow/{}/AddOns", f.label())))
+        };
+        let mut cache = None;
+        let mut dirty = true; // tab open arms
+        for _ in 0..10 {
+            let got = autodetect_preview(&mut cache, &mut dirty, Flavor::Forever, &probe);
+            assert_eq!(got, Some(PathBuf::from("/wow/WoW: Forever/AddOns")));
+        }
+        assert_eq!(calls.get(), 1, "10 frames, one scan");
+        // flavor change (the tab arms + drops the cache)
+        cache = None;
+        dirty = true;
+        for _ in 0..5 {
+            autodetect_preview(&mut cache, &mut dirty, Flavor::Retail, &probe);
+        }
+        assert_eq!(calls.get(), 2, "flavor change re-arms exactly once");
+        // explicit rescan
+        dirty = true;
+        autodetect_preview(&mut cache, &mut dirty, Flavor::Retail, &probe);
+        autodetect_preview(&mut cache, &mut dirty, Flavor::Retail, &probe);
+        assert_eq!(calls.get(), 3, "rescan recomputes once, then caches");
+    }
+
+    #[test]
+    fn preview_cache_keeps_a_negative_result() {
+        // "nothing auto-detected" is a COMPUTED result (Some(None)): the
+        // cache must not re-probe every frame after a miss.
+        let calls = Cell::new(0usize);
+        let probe = |_f: Flavor| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let mut cache = None;
+        let mut dirty = true;
+        for _ in 0..4 {
+            assert_eq!(
+                autodetect_preview(&mut cache, &mut dirty, Flavor::Tbc, &probe),
+                None
+            );
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn dialog_and_paste_clicks_cannot_double_open() {
+        use crate::app::{clipboard_click_arms, dialog_click_arms};
+        use crate::worker::{ClipboardTarget, DialogPurpose};
+        let mut open = None;
+        assert!(dialog_click_arms(&mut open, DialogPurpose::BrowseAddonsDir));
+        // second click while open: no command (no double-open)
+        assert!(!dialog_click_arms(
+            &mut open,
+            DialogPurpose::BrowseAddonsDir
+        ));
+        assert!(!dialog_click_arms(
+            &mut open,
+            DialogPurpose::SaveLog { text: "x".into() }
+        ));
+        open = None; // Ev::DialogResult clears
+        assert!(dialog_click_arms(
+            &mut open,
+            DialogPurpose::SaveLog { text: "x".into() }
+        ));
+        let mut busy = None;
+        assert!(clipboard_click_arms(
+            &mut busy,
+            ClipboardTarget::DiscoverUrl
+        ));
+        assert!(!clipboard_click_arms(
+            &mut busy,
+            ClipboardTarget::SettingsDir
+        ));
+        busy = None; // Ev::ClipboardText clears
+        assert!(clipboard_click_arms(
+            &mut busy,
+            ClipboardTarget::SettingsDir
+        ));
+    }
+
+    #[test]
+    fn tab_open_arms_the_preview_only_on_entry() {
+        use crate::app::{tab_switch_arms_autodetect, Tab};
+        assert!(tab_switch_arms_autodetect(Tab::Addons, Tab::Settings));
+        assert!(tab_switch_arms_autodetect(Tab::Log, Tab::Settings));
+        assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Settings));
+        assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Addons));
     }
 }
