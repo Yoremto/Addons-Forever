@@ -1820,6 +1820,48 @@ mod tests {
         assert_eq!(json_of(&out)["code"], json!(2));
     }
 
+    /// AF-IMP4 I-4 (AF-QA2 I-4) audit repro, end to end: a user appends a
+    /// second `[network]` block with `offline = true` to the end of the ini
+    /// (the natural hand-edit: you add, you do not go hunting). rust-ini keeps
+    /// both `[network]` instances and `Ini::section()` returns the FIRST, so the
+    /// appended privacy setting was silently dropped and `cli check` stayed
+    /// ONLINE. The load must honour the last block, so every network command
+    /// must hit the documented offline gate (exit 2, zero requests).
+    #[test]
+    fn appended_duplicate_network_section_enforces_the_offline_gate() {
+        let e = env();
+        write_addon_folder(&e.addons, "Bartender");
+        let path = AppConfig::config_path(&e.data);
+        std::fs::write(
+            &path,
+            format!(
+                "[app]\naddons_dir = {}\nauto_detect = false\n\n[network]\noffline = false\n\n[network]\noffline = true\n",
+                e.addons.display()
+            ),
+        )
+        .expect("ini");
+        // the config the real entry point would get from this file
+        let cfg = Arc::new(AppConfig::load(&path).expect("load the duplicated ini"));
+        assert!(
+            cfg.network.offline,
+            "the appended [network] block must win (privacy setting silently dropped)"
+        );
+        let (code, _, err) = cli(&e, cfg.clone(), &["search", "bags"]);
+        assert_eq!(
+            code,
+            exit::OFFLINE,
+            "the loaded config is offline, so `search` must refuse with 2: {err}"
+        );
+        assert!(err.contains("offline"), "names the gate: {err}");
+        assert!(
+            err.contains("zero requests"),
+            "asserts the zero-request boundary: {err}"
+        );
+        let (code, out, _) = cli(&e, cfg, &["check", "--json"]);
+        assert_eq!(code, exit::OK, "cache-only check works offline: {out}");
+        assert_eq!(json_of(&out)["offline"], json!(true), "the json says so");
+    }
+
     #[test]
     fn check_offline_is_cache_only_and_exit_zero() {
         let e = env();

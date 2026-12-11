@@ -224,12 +224,28 @@ impl Default for UiSection {
 /// global `[updates] auto_update` setting on ini load. The flags are read (user
 /// data is not lost: it decides the global value) and cleared in memory, so the
 /// next save writes no per-addon auto flags at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AutoUpdateMigration {
     /// Count of `[addon ...]` sections that carried an `auto_update` flag.
     pub flags_found: usize,
     /// The global setting after the collapse (`true` iff any flag was on).
     pub global_on: bool,
+    /// AF-IMP4 I-4: every section name that appears MORE THAN ONCE in the ini
+    /// (sorted, deduped), e.g. `"network"`, `"addon curse:2382"`, `"hint Bag"`.
+    /// Empty when the file has no duplicate section. The loader makes a later
+    /// block of the same name win key-by-key, so the setting the user appended
+    /// is honoured; the name is reported so the caller can say so out loud
+    /// (a duplicated section is almost always an accident worth fixing).
+    pub duplicate_sections: Vec<String>,
+}
+
+impl AutoUpdateMigration {
+    /// AF-IMP4 I-4: the report carries two independent facts (the legacy
+    /// flag collapse and duplicate sections), so the loader reports it when
+    /// EITHER is present.
+    pub fn is_noop(&self) -> bool {
+        self.flags_found == 0 && self.duplicate_sections.is_empty()
+    }
 }
 
 /// `[addon <provider>:<external_id>]` sections — user-defined source pinning.
@@ -629,6 +645,7 @@ fn collapse_per_addon_auto_flags(cfg: &mut AppConfig) -> Option<AutoUpdateMigrat
     Some(AutoUpdateMigration {
         flags_found: flags.len(),
         global_on: global,
+        ..Default::default()
     })
 }
 
@@ -1108,6 +1125,79 @@ pinned = true
         let cfg3 = AppConfig::load(&p).unwrap();
         assert_eq!(cfg3.app.addons_dir.as_deref(), Some(win_path));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// AF-IMP4 I-4 (AF-QA2): rust-ini keeps duplicate `[section]` blocks as
+    /// separate instances and `Ini::section()` returns only the FIRST, so a
+    /// privacy setting appended at the end of the ini (`[network] offline =
+    /// true` under a second `[network]` heading) was silently ignored. The
+    /// LAST block must win, key by key.
+    #[test]
+    fn duplicate_network_sections_last_wins() {
+        let ini = Ini::load_from_str_noescape(
+            "[network]\ncurse_api_key = first\noffline = false\n[network]\noffline = true\n",
+        )
+        .unwrap();
+        let cfg = cfg_from_ini(&ini).unwrap();
+        assert!(
+            cfg.network.offline,
+            "the appended [network] block sets offline = true; the load must honour it"
+        );
+        // key-level merge, not whole-section replacement: a key ONLY the first
+        // block carries is preserved (nothing the user wrote is dropped).
+        assert_eq!(cfg.network.curse_api_key, "first");
+    }
+
+    /// AF-IMP4 I-4: a duplicated section merges KEY BY KEY (keys present only
+    /// in an earlier instance survive) and is NAMED by the load report, so the
+    /// GUI can log it. Dynamic `[addon]` / `[hint]` duplicates keep
+    /// last-wins-REPLACING and are named too.
+    #[test]
+    fn duplicate_sections_merge_keywise_and_warn() {
+        let ini = Ini::load_from_str_noescape(
+            "[ui]\nsort_col = 3\n[ui]\nsort_dir = false\n\
+             [addon curse:1]\nname = First\n[addon curse:1]\nname = Second\n\
+             [hint Bag]\nprovider = curse\nexternal_id = 9\n\
+             [hint Bag]\nprovider = curse\nexternal_id = 9\n",
+        )
+        .unwrap();
+        let (cfg, report) = cfg_from_ini_with_report(&ini).unwrap();
+        assert_eq!(
+            cfg.ui.sort_col, 3,
+            "a key only the FIRST [ui] block carries survives the merge"
+        );
+        assert!(
+            !cfg.ui.sort_dir,
+            "the LATER [ui] block wins on the key it sets"
+        );
+        assert_eq!(
+            cfg.addons
+                .get("curse:1")
+                .and_then(|o| o.name.as_deref())
+                .map(str::to_string),
+            Some("Second".to_string()),
+            "dynamic [addon] sections keep last-wins REPLACING (unchanged behavior)"
+        );
+        assert_eq!(cfg.hints.len(), 1, "a duplicated [hint] is one hint");
+        let rep = report.expect("a duplicated section is reported");
+        assert_eq!(
+            rep.duplicate_sections,
+            vec![
+                "addon curse:1".to_string(),
+                "hint Bag".to_string(),
+                "ui".to_string(),
+            ],
+            "every duplicated section name is named, sorted and deduped"
+        );
+        // a clean ini names nothing
+        let clean = Ini::load_from_str_noescape("[ui]\nsort_col = 3\n").unwrap();
+        let (_, rep) = cfg_from_ini_with_report(&clean).unwrap();
+        assert!(
+            rep.map(|r| r.duplicate_sections)
+                .unwrap_or_default()
+                .is_empty(),
+            "no duplicates, no warning"
+        );
     }
 
     /// A quoted path (common Windows ini habit) parses to the bare path when
