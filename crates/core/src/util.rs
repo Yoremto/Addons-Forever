@@ -53,12 +53,37 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Loose, provider-agnostic version comparison key: leading numbers.
 /// `"1.60.1-beta.2" -> [1, 60, 1, 2]` (non-numeric segments dropped).
+///
+/// AF-IMP4 O-2: a digit run too long for `u64` SATURATES at `u64::MAX` in
+/// place. It used to fail `token.parse::<u64>()` and be silently dropped,
+/// shifting every later token into an earlier position, so
+/// `1.<21 digits>.2` keyed as `[1, 2]` — identical to `1.2` — and the
+/// collision fed `pick_generic`, `file_rank` and the GUI sort keys. A clamped
+/// token keeps its position and always compares >= any representable number.
 pub fn version_key(v: &str) -> Vec<u64> {
     let mut out = Vec::new();
     for token in v.split(|c: char| !c.is_ascii_digit()) {
-        if let Ok(n) = token.parse::<u64>() {
-            out.push(n);
+        if token.is_empty() {
+            continue;
         }
+        // checked accumulation (a 40-digit run overflows even u128): clamp
+        let mut n: u128 = 0;
+        let mut clamped = false;
+        for b in token.as_bytes() {
+            let d = (b - b'0') as u128;
+            match n.checked_mul(10).and_then(|m| m.checked_add(d)) {
+                Some(x) => n = x,
+                None => {
+                    clamped = true;
+                    break;
+                }
+            }
+        }
+        out.push(if clamped || n > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            n as u64
+        });
     }
     out
 }
