@@ -2045,6 +2045,131 @@ mod tests {
         assert_eq!(a.name, "Fresh");
     }
 
+    /// AF-IMP4 I-5 (AF-QA2 I-5): the user updates an addon ON DISK (drops the
+    /// new folder in by hand) and presses Scan, not Check. The scan re-reads
+    /// the TOC into `installed_version`, but it carried the previous
+    /// `pending_update` badge verbatim — so Available showed the version that
+    /// was now installed, "Update" was offered for what is installed, and the
+    /// row stayed that way until the next Check. A scan must re-evaluate the
+    /// badge it carries.
+    #[test]
+    fn scan_clears_stale_pending_update_after_manual_on_disk_update() {
+        fn report_with_toc_version(version: &str) -> ScanReport {
+            ScanReport {
+                matched: vec![ScanMatch {
+                    provider: ProviderKind::Curse,
+                    external_id: "2382".into(),
+                    folders: vec!["Alpha".into()],
+                    meta: RemoteMeta {
+                        provider: ProviderKind::Curse,
+                        external_id: "2382".into(),
+                        name: "Alpha".into(),
+                        author: None,
+                        site_url: None,
+                        repo_url: None,
+                        description: None,
+                        icon_url: None,
+                        downloads: None,
+                        updated_at: None,
+                        files: vec![],
+                    },
+                    installed_version: Some(version.into()),
+                }],
+                unmatched: vec![],
+                scanned_at: 1_700_000_000,
+                folder_sizes: Default::default(),
+            }
+        }
+        fn state_with_badge() -> StateStore {
+            let mut store = StateStore::default();
+            store.upsert(AddonState {
+                key: AddonState::key(ProviderKind::Curse, "2382"),
+                provider: ProviderKind::Curse,
+                external_id: "2382".into(),
+                name: "Alpha".into(),
+                site_url: None,
+                repo_url: None,
+                icon_url: None,
+                folders: vec!["Alpha".into()],
+                fingerprints: vec![],
+                installed_version: Some("1.0.0".into()),
+                size_bytes: 0,
+                installed_file_id: Some("file-9".into()),
+                channel: crate::types::Channel::Stable,
+                auto_update: false,
+                ignored: false,
+                manual: false,
+                cached_remote: None,
+                cached_at: None,
+                last_checked: Some(123),
+                provider_data: serde_json::Value::Null,
+                pending_update: Some(crate::store::PendingUpdate {
+                    file_id: "file-11".into(),
+                    version: "1.1.0".into(),
+                }),
+            });
+            store
+        }
+        let cfg = AppConfig::default();
+
+        // the badge target (1.1.0) is what the TOC now says: stale
+        let mut store = state_with_badge();
+        apply_scan_report(&mut store, &report_with_toc_version("1.1.0"), &cfg);
+        let a = store.get(ProviderKind::Curse, "2382").unwrap();
+        assert_eq!(
+            a.installed_version.as_deref(),
+            Some("1.1.0"),
+            "the scan reads the new TOC version"
+        );
+        assert!(
+            a.pending_update.is_none(),
+            "a badge whose target is now installed must not survive the scan"
+        );
+
+        // an older target is stale the same way (the user rolled back by hand)
+        let mut store = state_with_badge();
+        apply_scan_report(&mut store, &report_with_toc_version("1.2.0"), &cfg);
+        assert!(
+            store
+                .get(ProviderKind::Curse, "2382")
+                .unwrap()
+                .pending_update
+                .is_none(),
+            "installed 1.2.0 outranks the 1.1.0 badge"
+        );
+
+        // companion (unchanged on disk): the badge is still an update, keep it
+        let mut store = state_with_badge();
+        apply_scan_report(&mut store, &report_with_toc_version("1.0.0"), &cfg);
+        let a = store.get(ProviderKind::Curse, "2382").unwrap();
+        assert_eq!(
+            a.installed_version.as_deref(),
+            Some("1.0.0"),
+            "nothing changed on disk"
+        );
+        assert_eq!(
+            a.pending_update
+                .as_ref()
+                .map(|p| p.version.as_str())
+                .unwrap_or_default(),
+            "1.1.0",
+            "the update is still pending: the badge survives, exactly as before"
+        );
+
+        // a row with no installed version cannot be judged: leave the badge
+        let mut store = state_with_badge();
+        store
+            .addons
+            .values_mut()
+            .for_each(|s| s.installed_version = None);
+        apply_scan_report(&mut store, &report_with_toc_version(""), &cfg);
+        let a = store.get(ProviderKind::Curse, "2382").unwrap();
+        assert!(
+            a.pending_update.is_some(),
+            "nothing to compare against: the badge is kept (a Check owns that row)"
+        );
+    }
+
     #[test]
     fn watcher_fires_on_new_folder() {
         let tmp = tempfile::tempdir().unwrap();
