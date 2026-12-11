@@ -5,18 +5,29 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 
 /// Directory the app keeps its data in: next to the executable (portable app).
-/// Overridable with `ADDONS_FOREVER_DATA_DIR` (used by tests and CLI `--data-dir`).
+/// Precedence: the `--data-dir <dir>` CLI/GUI flag (passed to
+/// [`data_dir_with_override`] by `main.rs`) wins over `ADDONS_FOREVER_DATA_DIR`,
+/// which wins over the executable directory. The flag wins because the caller
+/// typed it for this exact invocation; the env var is the ambient fallback.
 pub fn data_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("ADDONS_FOREVER_DATA_DIR") {
-        let p = PathBuf::from(dir);
-        std::fs::create_dir_all(&p)?;
-        return Ok(p);
-    }
-    let exe = std::env::current_exe().map_err(|e| Error::Config(format!("current_exe: {e}")))?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| Error::Config("exe has no parent dir".into()))?
-        .to_path_buf();
+    data_dir_with_override(None)
+}
+
+/// [`data_dir`] with the `--data-dir` override applied first.
+pub fn data_dir_with_override(override_dir: Option<&Path>) -> Result<PathBuf> {
+    let dir = match override_dir {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::var("ADDONS_FOREVER_DATA_DIR") {
+            Ok(dir) => PathBuf::from(dir),
+            Err(_) => {
+                let exe = std::env::current_exe()
+                    .map_err(|e| Error::Config(format!("current_exe: {e}")))?;
+                exe.parent()
+                    .ok_or_else(|| Error::Config("exe has no parent dir".into()))?
+                    .to_path_buf()
+            }
+        },
+    };
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -180,6 +191,36 @@ pub fn lookup_ci(base: &Path, rel: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AF-P3-a: `--data-dir` flag (override) beats `ADDONS_FOREVER_DATA_DIR`,
+    /// which beats the executable directory. Serialized: the env var is
+    /// process-global state.
+    #[test]
+    fn data_dir_precedence_flag_beats_env() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("fa-data-dir-prec-{}", std::process::id()));
+        let env_dir = root.join("env");
+        let flag_dir = root.join("flag");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::env::set_var("ADDONS_FOREVER_DATA_DIR", &env_dir);
+        // env var alone
+        assert_eq!(data_dir().unwrap(), env_dir);
+        // the flag wins over the env var
+        assert_eq!(data_dir_with_override(Some(&flag_dir)).unwrap(), flag_dir);
+        assert!(flag_dir.is_dir(), "the resolved dir is created");
+        // and data_dir() keeps honoring the env var
+        assert_eq!(data_dir().unwrap(), env_dir);
+        std::env::remove_var("ADDONS_FOREVER_DATA_DIR");
+        // with neither, the fallback is the executable's directory
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(data_dir().unwrap(), exe_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn version_keys() {
