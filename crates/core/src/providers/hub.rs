@@ -130,6 +130,7 @@ pub(crate) struct HubGameVersion {
     /// live API and the test fixture send it as a **string**; numbers are
     /// tolerated, non-numeric degrades to `None`. Capability metadata: kept
     /// for capability use, never used as `RemoteFile::version` (AF-IMP4 I-3).
+    #[allow(dead_code)] // parsed and pinned by tests; the consumer is capability use
     #[serde(default, deserialize_with = "de_opt_u32_loose")]
     pub interface: Option<u32>,
 }
@@ -747,9 +748,14 @@ mod tests {
         .expect("hub addon parses");
         let meta = build_meta(&addon).expect("meta");
         assert_eq!(meta.files.len(), 2);
-        assert_eq!(meta.files[0].version, "1.1.1", "files sort newest date first");
+        assert_eq!(
+            meta.files[0].version, "1.1.1",
+            "files sort newest date first"
+        );
 
-        let picked = HubProvider.pick(&meta, &test_sel()).expect("a Forever file");
+        let picked = HubProvider
+            .pick(&meta, &test_sel())
+            .expect("a Forever file");
         assert_eq!(
             picked.version, "1.2.0",
             "Hub pick offered {picked:?}: the later-dated 1.1.1 hotfix outranked the newest release"
@@ -779,7 +785,10 @@ mod tests {
             "the tag-style release version must win over the interface number (version {:?})",
             meta.files[0].version
         );
-        assert_eq!(meta.files[0].file_id, "1.4.9", "file_id stays tag_name-based");
+        assert_eq!(
+            meta.files[0].file_id, "1.4.9",
+            "file_id stays tag_name-based"
+        );
         assert_eq!(
             addon.releases[0].game_versions[0].interface,
             Some(11502),
@@ -804,7 +813,10 @@ mod tests {
         )
         .expect("hub addon parses");
         let meta = build_meta(&addon).expect("meta");
-        assert_eq!(meta.files[0].version, "16001", "fallback (e) keeps the interface number");
+        assert_eq!(
+            meta.files[0].version, "16001",
+            "fallback (e) keeps the interface number"
+        );
         assert_eq!(
             addon.releases[0].game_versions[0].interface,
             Some(16001),

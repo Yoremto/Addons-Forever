@@ -462,7 +462,13 @@ mod pick_tests {
         );
     }
 
-    fn rf_v(id: &str, version: &str, flavors: &[Flavor], flavor_meta: bool, date: i64) -> RemoteFile {
+    fn rf_v(
+        id: &str,
+        version: &str,
+        flavors: &[Flavor],
+        flavor_meta: bool,
+        date: i64,
+    ) -> RemoteFile {
         RemoteFile {
             version: version.into(),
             ..rf(id, flavors, flavor_meta, date)

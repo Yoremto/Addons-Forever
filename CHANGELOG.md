@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
 AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4), built and verified locally; the offline
-suite is 294 tests (168 core + 126 GUI) with 12 ignored live/profiling tests.
+suite is 305 tests (179 core + 126 GUI) with 12 ignored live/profiling tests.
 
 ### Added
 
@@ -176,6 +176,23 @@ suite is 294 tests (168 core + 126 GUI) with 12 ignored live/profiling tests.
   version it now has. The badge is kept iff it is still an update by the same
   rule the check used (`update::is_update`, factored out of `update_needed` so
   the two cannot drift); a row the scan read no version for keeps its badge.
+- AF-IMP4 O-1: the file pick ranks by VERSION first, publish date only as the
+  tiebreak (`pick_generic`, and the GitHub `file_rank` after the flavor-compat
+  score). A hotfix published later on an OLD line (1.1.1, date 300) used to
+  outrank the newest release (1.2.0, date 200), so the app offered a DOWNGRADE
+  of an installed 1.1.0 as an "update". Regression-pinned through every
+  provider's real parse path: core, CurseForge, Tukui, WoWInterface, GitHub and
+  WowUp Hub.
+- AF-IMP4 I-3: the WowUp Hub provider takes the TAG-STYLE version
+  (`X.Y`/`X.Y.Z`, optional `v`) for `RemoteFile::version` — `tag_name` first,
+  then a tag-style `toc_version`, then the raw values as documented fallbacks
+  (spec §5). The hub publishes raw interface numbers (`11502`) as
+  `toc_version` on GitHub-sourced addons; as a version they compare far above
+  the dotted TOC version (`11502 > 1.4.9`), fabricating a bogus one-shot
+  "update" for Hub-bound addons and displaying a different version than the
+  GitHub binding of the same release. Interface numbers are now parsed into
+  `HubGameVersion::interface` for capability use and never surface as the
+  version when a tag-style one exists; `file_id` stays `tag_name`-based.
 
 ## [0.3.11] - 2026-11-26
 
