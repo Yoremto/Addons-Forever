@@ -689,6 +689,33 @@ mod tests {
     }
 
     #[test]
+    fn o1_hub_prefers_newest_version_over_newer_dated_hotfix() {
+        // AF-IMP4 O-1 matrix: releases 1.2.0 (published_at epoch 200) and a
+        // 1.1.1 hotfix on the old line (epoch 300) through the hub parse
+        // path. Provider::pick must return 1.2.0, not the later-dated hotfix.
+        let addon: HubAddon = serde_json::from_str(
+            r#"{"id":501,"repository_name":"X","releases":[
+                {"download_url":"https://hub.wowup.io/dl/a.zip","name":"x-1.2.0.zip",
+                 "tag_name":"1.2.0","toc_version":"1.2.0","game_type":"forever",
+                 "prerelease":false,"published_at":"1970-01-01T00:03:20Z"},
+                {"download_url":"https://hub.wowup.io/dl/b.zip","name":"x-1.1.1.zip",
+                 "tag_name":"1.1.1","toc_version":"1.1.1","game_type":"forever",
+                 "prerelease":false,"published_at":"1970-01-01T00:05:00Z"}
+            ]}"#,
+        )
+        .expect("hub addon parses");
+        let meta = build_meta(&addon).expect("meta");
+        assert_eq!(meta.files.len(), 2);
+        assert_eq!(meta.files[0].version, "1.1.1", "files sort newest date first");
+
+        let picked = HubProvider.pick(&meta, &test_sel()).expect("a Forever file");
+        assert_eq!(
+            picked.version, "1.2.0",
+            "Hub pick offered {picked:?}: the later-dated 1.1.1 hotfix outranked the newest release"
+        );
+    }
+
+    #[test]
     fn parse_single_addon_and_list_shapes() {
         // /addons/{id} returns {"addon": {…}} (live); bare object tolerated
         let wrapped: HubSingleResp = serde_json::from_str(

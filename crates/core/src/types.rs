@@ -455,6 +455,31 @@ mod pick_tests {
         );
     }
 
+    fn rf_v(id: &str, version: &str, flavors: &[Flavor], flavor_meta: bool, date: i64) -> RemoteFile {
+        RemoteFile {
+            version: version.into(),
+            ..rf(id, flavors, flavor_meta, date)
+        }
+    }
+
+    #[test]
+    fn pick_prefers_newest_version_over_newer_dated_hotfix() {
+        // AF-IMP4 O-1: a hotfix published on the OLD line (1.1.1, date 300)
+        // must not outrank the newest release (1.2.0, date 200): the pick
+        // ranks by version-newness FIRST, publish date is only the tiebreak.
+        // Picking 1.1.1 here offers a downgrade of an installed 1.1.0 as an
+        // "update".
+        let meta = meta_of(vec![
+            rf_v("f120", "1.2.0", &[Flavor::Retail], true, 200),
+            rf_v("f111", "1.1.1", &[Flavor::Retail], true, 300),
+        ]);
+        let picked = pick_generic(&meta, &sel(Flavor::Retail)).expect("retail stable file");
+        assert_eq!(
+            picked.version, "1.2.0",
+            "the newest version must win over a later-dated hotfix on an old line"
+        );
+    }
+
     #[test]
     fn flavor_match_beats_foreign_tags_and_untagged() {
         let meta = meta_of(vec![

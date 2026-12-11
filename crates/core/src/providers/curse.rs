@@ -1299,6 +1299,45 @@ mod tests {
         assert_eq!(picked.file_id, "9299959");
     }
 
+    #[test]
+    fn o1_curse_prefers_newest_version_over_newer_dated_hotfix() {
+        // AF-IMP4 O-1 matrix: files 1.2.0 (pubDate epoch 200) and a hotfix
+        // 1.1.1 on the old line (epoch 300), parsed through the real files
+        // endpoint path. Provider::pick must return 1.2.0.
+        let c = ctx();
+        let m: ModResp = serde_json::from_str(MOD_JSON).expect("mod parses");
+        const TWO_LINES: &str = r#"{
+          "pagination":{"index":0,"pageSize":50,"resultCount":2,"totalCount":2},
+          "data":[
+            {"id":501,"modId":2382,"isAvailable":true,"displayName":"1.2.0",
+             "fileName":"X-1.2.0.zip","releaseType":1,
+             "fileDate":"1970-01-01T00:03:20.000Z",
+             "downloadUrl":"https://edge.forgecdn.net/files/5/1/X-1.2.0.zip",
+             "sortableGameVersions":[{"gameVersionTypeId":88568,"gameVersion":"1.60.1"}]},
+            {"id":502,"modId":2382,"isAvailable":true,"displayName":"1.1.1",
+             "fileName":"X-1.1.1.zip","releaseType":1,
+             "fileDate":"1970-01-01T00:05:00.000Z",
+             "downloadUrl":"https://edge.forgecdn.net/files/5/2/X-1.1.1.zip",
+             "sortableGameVersions":[{"gameVersionTypeId":88568,"gameVersion":"1.60.1"}]}
+          ]}"#;
+        let fr: FilesResp = serde_json::from_str(TWO_LINES).expect("files parse");
+        let files: Vec<RemoteFile> = normalize_files(fr.data)
+            .into_iter()
+            .map(|f| remote_file(&c, &m.data, &f))
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].file_id, "502", "feed order: newest date first");
+        let meta = meta_shell(&m.data, files);
+
+        let picked = CurseProvider
+            .pick(&meta, &sel())
+            .expect("a Forever-compatible stable file");
+        assert_eq!(
+            picked.version, "1.2.0",
+            "Curse pick offered {picked:?}: the later-dated 1.1.1 hotfix outranked the newest release"
+        );
+    }
+
     const FP_JSON: &str = r#"{
       "data":{"isCacheBuilt":true,
         "exactFingerprints":[1111111111],
