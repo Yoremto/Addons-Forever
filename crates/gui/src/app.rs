@@ -1119,8 +1119,10 @@ impl AppGui {
                         }
                     ));
                     ui.label(format!(
+                        // AF-P3-b spec 5: the honest source label (unmanaged
+                        // local folders are not "Zip URL")
                         "Source: {} - {}",
-                        a.provider.label(),
+                        tabs::source_label(a.provider, &a.external_id),
                         a.external_id
                     ));
                     ui.separator();

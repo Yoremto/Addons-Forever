@@ -196,7 +196,8 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             ) + pad,
         );
         content[3] = content[3].max(est_text_w(ui, &fmt_size(a.size_bytes), true, false) + pad);
-        content[4] = content[4].max(est_text_w(ui, a.provider.label(), true, false) + pad);
+        content[4] = content[4]
+            .max(est_text_w(ui, &source_label(a.provider, &a.external_id), true, false) + pad);
     }
 
     let spacing = ui.spacing().item_spacing.x;
@@ -493,8 +494,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 });
 
                 row.col(|ui| {
+                    // AF-P3-b spec 5: unmanaged local folders read "Unmanaged
+                    // (local folder)"; real installs keep the provider label.
+                    let lbl = source_label(a.provider, &a.external_id);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(a.provider.label()).small().weak())
+                        egui::Label::new(egui::RichText::new(lbl).small().weak())
                             .truncate()
                             .selectable(false),
                     );
@@ -1090,6 +1094,44 @@ pub fn sort_indicator(active_col: usize, col: usize, asc: bool) -> Option<bool> 
     }
 }
 
+/// AF-P3-b spec 5: an unmanaged row is a folder no provider claimed; the scan
+/// marks it `ProviderKind::Zip` with `external_id = "local:<folder>"` (see
+/// `core/src/engine/scan.rs`). Downstream code keys on the Zip provider, so the
+/// fix lives in the LABEL only, never in the enum.
+pub fn is_unmanaged_local(provider: ProviderKind, external_id: &str) -> bool {
+    provider == ProviderKind::Zip && external_id.starts_with("local:")
+}
+
+/// AF-P3-b spec 5: the Source column / tooltip label of an addon row. Real
+/// zip installs keep `ProviderKind::label()` ("Zip URL"); unmanaged local
+/// folders were never installed from a URL, so "Zip URL" was a lie.
+pub fn source_label(provider: ProviderKind, external_id: &str) -> String {
+    if is_unmanaged_local(provider, external_id) {
+        "Unmanaged (local folder)".to_string()
+    } else {
+        provider.label().to_string()
+    }
+}
+
+/// AF-P3-b spec 4: the Discover results line. The search fetches all pages up
+/// to `cap` (the worker's `SEARCH_CAP`); when results are capped the line says
+/// so, with the provider-reported total when it is known. `total == 0` means
+/// the provider meta carried no count.
+pub fn discover_results_text(shown: usize, total: u32, cap: usize) -> String {
+    let known_total = total as usize;
+    if known_total > shown {
+        format!("Showing {shown} of {known_total} results - refine your query to see more.")
+    } else if shown >= cap {
+        format!("Showing first {shown} results - the provider caps search results.")
+    } else {
+        format!(
+            "{} result{}. Click a column header to sort all of them.",
+            shown,
+            if shown == 1 { "" } else { "s" }
+        )
+    }
+}
+
 /// Clipboard read with a retry budget. egui's own Ctrl+V swallows the
 /// keypress silently when the OS clipboard is momentarily held by another
 /// process (clipboard managers, remote desktop agents); this button is the
@@ -1203,12 +1245,17 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 ui.spinner();
                 ui.weak("loading all results…");
             } else if !d.items.is_empty() {
-                let shown = d.items.len();
-                ui.weak(format!(
-                    "{} result{}. Click a column header to sort all of them.",
-                    shown,
-                    if shown == 1 { "" } else { "s" }
-                ));
+                // AF-P3-b spec 4: a capped fetch says "showing N of M" (the
+                // provider total when it reports one, the cap when it does
+                // not) - the old line claimed every result.
+                let txt = discover_results_text(d.items.len(), d.total, crate::worker::SEARCH_CAP);
+                let capped =
+                    d.total as usize > d.items.len() || d.items.len() >= crate::worker::SEARCH_CAP;
+                if capped {
+                    ui.weak(egui::RichText::new(txt).color(tone(ui, Tone::Warn)));
+                } else {
+                    ui.weak(txt);
+                }
             }
         });
 
@@ -2210,7 +2257,11 @@ mod layout_tests {
 mod af_ux3b_text_tests {
     //! AF-UX3b spec 6: middle ellipsis, folder sub-line dedupe, sort marker.
 
-    use super::{middle_ellipsis, sort_indicator, sub_line, VERSION_MAX_CHARS};
+    use super::{
+        discover_results_text, is_unmanaged_local, middle_ellipsis, sort_indicator, source_label,
+        sub_line, VERSION_MAX_CHARS,
+    };
+    use addons_forever_core::types::ProviderKind;
 
     #[test]
     fn middle_ellipsis_keeps_head_and_tail_of_a_long_version() {
@@ -2308,6 +2359,71 @@ mod af_ux3b_text_tests {
         assert_eq!(sort_indicator(1, 1, false), Some(false), "active desc");
         assert_eq!(sort_indicator(1, 0, true), None, "inactive column");
         assert_eq!(sort_indicator(0, 5, false), None);
+    }
+
+    // ---- AF-P3-b spec 5: the source label ----
+
+    #[test]
+    fn unmanaged_local_folders_read_unmanaged_never_zip_url() {
+        // the scan's unmanaged marker (engine/scan.rs: ProviderKind::Zip +
+        // external_id "local:<folder>") renders the honest label
+        assert_eq!(
+            source_label(ProviderKind::Zip, "local:Some Folder"),
+            "Unmanaged (local folder)"
+        );
+        assert!(is_unmanaged_local(ProviderKind::Zip, "local:x"));
+        // a real zip install keeps the provider label
+        assert_eq!(
+            source_label(ProviderKind::Zip, "https://x.test/a.zip"),
+            "Zip URL",
+            "ProviderKind::label() unchanged for real zip installs"
+        );
+        assert!(!is_unmanaged_local(
+            ProviderKind::Zip,
+            "https://x.test/a.zip"
+        ));
+        // other providers never match, even with a "local:" id (not produced)
+        assert!(!is_unmanaged_local(ProviderKind::Curse, "local:2382"));
+        assert_eq!(source_label(ProviderKind::Curse, "2382"), "CurseForge");
+        // a folder literally named "x" in an id without the prefix is managed
+        assert!(!is_unmanaged_local(ProviderKind::Zip, "my:local thing"));
+    }
+
+    // ---- AF-P3-b spec 4: the Discover cap line ----
+
+    #[test]
+    fn discover_results_text_reports_the_cap_honestly() {
+        let cap = 500;
+        // known provider total, capped list: "showing N of M"
+        assert_eq!(
+            discover_results_text(500, 1234, cap),
+            "Showing 500 of 1234 results - refine your query to see more."
+        );
+        // total known and below the list (provider quirk): not capped
+        assert_eq!(
+            discover_results_text(12, 12, cap),
+            "12 results. Click a column header to sort all of them."
+        );
+        // total unknown (0) and the list fills the cap: name the cap
+        assert_eq!(
+            discover_results_text(500, 0, cap),
+            "Showing first 500 results - the provider caps search results."
+        );
+        // under the cap, total unknown: the plain line
+        assert_eq!(
+            discover_results_text(3, 0, cap),
+            "3 results. Click a column header to sort all of them."
+        );
+        // the singular form of the plain line
+        assert_eq!(
+            discover_results_text(1, 1, cap),
+            "1 result. Click a column header to sort all of them."
+        );
+        // known total above the cap even when the list is short (early error)
+        assert_eq!(
+            discover_results_text(50, 900, cap),
+            "Showing 50 of 900 results - refine your query to see more."
+        );
     }
 }
 
