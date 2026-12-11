@@ -679,6 +679,53 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
     }
     // folders gone from disk → dropped with `previous`
 
+    // AF-IMP4 I-5 (AF-QA2 I-5): re-evaluate every CARRIED `pending_update`
+    // badge against the state this scan just read from disk.
+    //
+    // The badge is a Check result, and `apply_scan_report` used to carry it
+    // verbatim, so the user who updates an addon by hand (a new folder on
+    // disk, TOC now `1.1.0`) and presses Scan — not Check — kept a row whose
+    // Available equals its Installed and whose "Update" offers what is
+    // already installed, until the next Check. A scan knows the installed
+    // version right now, so it owns the badge's continued validity: keep it
+    // iff it is still an update by the SAME rule the check used
+    // (`update::is_update`), clear it otherwise.
+    //
+    // A row the scan read no version for (no TOC version, an addon a Check
+    // never resolved) is left alone: there is nothing to judge the badge
+    // against, and dropping a real pending update on the floor is worse than
+    // keeping it one more cycle.
+    for s in next.values_mut() {
+        let Some(pending) = s.pending_update.clone() else {
+            continue;
+        };
+        let Some(installed) = s
+            .installed_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if crate::engine::update::is_update(
+            s.installed_file_id.as_deref(),
+            Some(installed),
+            &pending.file_id,
+            &pending.version,
+            None,
+        ) {
+            continue; // still a real update: the badge is accurate
+        }
+        tracing::debug!(
+            key = %s.key,
+            installed,
+            target = %pending.version,
+            "scan: cleared a stale pending_update (the target is not newer than \
+             the version just read from disk)"
+        );
+        s.pending_update = None;
+    }
+
     store.addons = next;
     store.last_scan = Some(report.scanned_at);
 }
