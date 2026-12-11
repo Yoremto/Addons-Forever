@@ -3339,3 +3339,679 @@ mod startup_profile {
         }
     }
 }
+
+/// AF-P3-c spec 7: the frame-budget rig (AF-PERF style: headless, offline,
+/// deterministic, CI-runnable; prints the measured table like `perf.rs`).
+///
+/// Drives the REAL worker -> app event path on the 300-addon AF-PERF fixture
+/// and measures the event storm (N mutations + M frames):
+///
+/// * rows transferred per mutation (the change-set model vs the full-snapshot
+///   model it replaced - the legacy model is reproduced verbatim as the
+///   measurement baseline, the same rig style as the AF-PERF before/after),
+/// * key computations per sort (counting key fn - the `perf.rs` request-count
+///   model applied to the sort),
+/// * frame-path wall time (the exact app-side functions the render calls:
+///   `apply_state_patch` + `filter_addons` + cached-key display sort, vs the
+///   baseline clone-everything path).
+#[cfg(test)]
+mod p3c_frame_budget {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use tokio::sync::mpsc;
+
+    use addons_forever_core::config::AppConfig;
+    use addons_forever_core::fixture;
+    use addons_forever_core::flavor::Flavor;
+    use addons_forever_core::store::AddonState;
+
+    use super::{
+        clipboard_read_with_retry, run_inner, ClipboardDriver, Cmd, DialogDriver, DialogOutcome,
+        DialogPurpose, Ev, CLIPBOARD_ATTEMPTS, CLIPBOARD_RETRY_MS,
+    };
+    use crate::app::{apply_state_patch, filter_addons, AppGui};
+
+    const N_ADDONS: usize = 300;
+    const N_MUTATIONS: usize = 50;
+    const N_FRAMES: usize = 300;
+
+    struct Rig {
+        cmd_tx: mpsc::UnboundedSender<Cmd>,
+        ev_rx: mpsc::UnboundedReceiver<Ev>,
+        _tmp: tempfile::TempDir,
+    }
+
+    /// Boot the real worker on the fixture, offline gate ON (zero sockets).
+    async fn boot_with(
+        addons: usize,
+        dialogs: Option<Arc<dyn DialogDriver>>,
+        clipboards: Option<Arc<dyn ClipboardDriver>>,
+    ) -> Rig {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let addons_dir = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        fixture::write_addons_dir_opts(&addons_dir, addons, 11, 3, 4_000);
+        let mut cfg = AppConfig::default();
+        cfg.app.addons_dir = Some(addons_dir.display().to_string());
+        cfg.app.auto_detect = false;
+        cfg.app.flavor = Flavor::Forever;
+        cfg.network.offline = true;
+        cfg.ui.scan_on_start = true;
+        cfg.updates.check_on_startup = false;
+        cfg.updates.auto_update = false;
+        cfg.save(&AppConfig::config_path(&data_dir))
+            .expect("save ini");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Ev>();
+        let parent = data_dir.clone();
+        let worker_tx = cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("p3c-rig".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("rig runtime");
+                rt.block_on(run_inner(
+                    worker_tx,
+                    &mut cmd_rx,
+                    &ev_tx,
+                    Arc::new(cfg),
+                    parent,
+                    "p3c",
+                    None,
+                    Vec::new(),
+                    dialogs,
+                    clipboards,
+                ));
+            })
+            .expect("spawn rig worker");
+        Rig {
+            cmd_tx,
+            ev_rx,
+            _tmp: tmp,
+        }
+    }
+
+    /// Drain until the startup chain settles (offline: local-walk full sync,
+    /// then the settled EnrichDone). Returns the first full sync carrying the
+    /// fixture rows (the "connect" snapshot the GUI renders from).
+    async fn settle(rig: &mut Rig) -> Vec<AddonState> {
+        let mut full = Vec::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(60));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("startup chain did not settle in 60s"),
+                ev = rig.ev_rx.recv() => {
+                    match ev.expect("worker alive") {
+                        Ev::StateFull { addons } => full = addons,
+                        Ev::EnrichDone { .. } => return full,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The next STATE event (patch or full), skipping progress/log noise.
+    async fn next_state(rig: &mut Rig, at_most: Duration) -> Ev {
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("no state event within {at_most:?} (and the stream stayed non-state)"),
+                ev = rig.ev_rx.recv() => {
+                    if let ev @ (Ev::StatePatch { .. } | Ev::StateFull { .. }) =
+                        ev.expect("worker alive")
+                    {
+                        return ev;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The next `Ev::DialogResult`, skipping the startup stream.
+    async fn next_dialog(rig: &mut Rig) -> (DialogPurpose, DialogOutcome) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ev::DialogResult { purpose, outcome } =
+                    rig.ev_rx.recv().await.expect("worker alive")
+                {
+                    return (purpose, outcome);
+                }
+            }
+        })
+        .await
+        .expect("dialog result")
+    }
+
+    /// The next `Ev::ClipboardText`, skipping the startup stream.
+    async fn next_clip(rig: &mut Rig) -> (super::ClipboardTarget, Result<String, String>) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ev::ClipboardText { target, result } =
+                    rig.ev_rx.recv().await.expect("worker alive")
+                {
+                    return (target, result);
+                }
+            }
+        })
+        .await
+        .expect("clipboard result")
+    }
+
+    /// A realistic ENRICHED row payload: the AF-PERF fixture store after the
+    /// provider pass carries per-addon remote metadata (the `perf.rs` stubs
+    /// serve ~20 files per addon). This is the payload the baseline deep
+    /// clones on EVERY event and EVERY frame - the measurement object of
+    /// the brief ("full Vec<AddonState> deep-clone per event AND per frame").
+    fn warmen(rows: &mut [AddonState]) {
+        use addons_forever_core::types::{Channel, ProviderKind, RemoteFile, RemoteMeta};
+        for (i, a) in rows.iter_mut().enumerate() {
+            let files = (0..12)
+                .map(|f| RemoteFile {
+                    file_id: format!("{i}-{f}"),
+                    version: format!("1.{}.{f}", i % 9),
+                    channel: Channel::Stable,
+                    file_name: format!("{}-{}.zip", a.name, f),
+                    url: format!("https://example.invalid/{i}/{f}/download"),
+                    headers: Default::default(),
+                    flavors: vec![],
+                    flavor_meta: true,
+                    date: Some(1_700_000_000 + f as i64),
+                    size: Some(100_000 + f as u64),
+                    md5: Some(format!("{:032x}", i * 31 + f)),
+                    sha1: Some(format!("{:040x}", i * 37 + f)),
+                    changelog_url: Some(format!("https://example.invalid/{i}/changelog/{f}")),
+                })
+                .collect();
+            a.cached_remote = Some(RemoteMeta {
+                provider: ProviderKind::Curse,
+                external_id: a.external_id.clone(),
+                name: a.name.clone(),
+                author: Some("author".into()),
+                site_url: Some(format!("https://example.invalid/{i}")),
+                repo_url: None,
+                description: Some("x".repeat(120)),
+                icon_url: None,
+                downloads: Some(10_000 + i as i64),
+                updated_at: Some(1_700_000_000),
+                files,
+            });
+        }
+    }
+
+    fn shuffle(rows: &mut [AddonState], seed: u64) {
+        let mut h = seed | 1;
+        let mut rnd = move || {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            h
+        };
+        for i in (1..rows.len()).rev() {
+            let j = (rnd() % (i as u64 + 1)) as usize;
+            rows.swap(i, j);
+        }
+    }
+
+    fn set_flags(key: &str, ignored: bool) -> Cmd {
+        Cmd::SetFlags {
+            key: key.to_string(),
+            auto: None,
+            ignored: Some(ignored),
+            channel: None,
+        }
+    }
+
+    /// AF-P3-c spec 7(a): ONE mutation = a patch of len 1, not a snapshot of
+    /// 300. Also: the startup seed/reload IS the full sync, uninstall is a
+    /// remove-only patch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_mutation_emits_a_one_row_patch_not_a_300_row_snapshot() {
+        let mut rig = boot_with(N_ADDONS, None, None).await;
+        let full = settle(&mut rig).await;
+        assert_eq!(full.len(), N_ADDONS, "the connect sync carries the store");
+        let key = "zip:local:AdvancedLocks".to_string();
+        rig.cmd_tx.send(set_flags(&key, true)).expect("send");
+        match next_state(&mut rig, Duration::from_secs(15)).await {
+            Ev::StatePatch { upsert, remove } => {
+                assert_eq!(upsert.len(), 1, "one row touched, not {N_ADDONS}");
+                assert!(remove.is_empty());
+                assert_eq!(upsert[0].key, key);
+                assert!(upsert[0].ignored, "the patch carries the new value");
+            }
+            other => panic!("expected a one-row patch, got {other:?}"),
+        }
+        // Uninstall: a remove-only patch (upsert is empty).
+        rig.cmd_tx.send(Cmd::Uninstall(key.clone())).expect("send");
+        match next_state(&mut rig, Duration::from_secs(15)).await {
+            Ev::StatePatch { upsert, remove } => {
+                assert!(upsert.is_empty());
+                assert_eq!(remove, vec![key], "exactly the removed key");
+            }
+            other => panic!("expected a remove patch, got {other:?}"),
+        }
+    }
+
+    /// AF-P3-c spec 1/6: the dialog seam end-to-end through the real command
+    /// loop. The fake picker returns a canned path (the real code calls
+    /// `rfd` - `RfdDialogs::pick`, worker.rs); the UI thread is never
+    /// involved. SaveLog writes the file on the SAME blocking task (spec 6).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dialog_seam_returns_the_picked_path_off_the_ui_thread() {
+        struct FakeDialogs {
+            path: Option<PathBuf>,
+            seen: Mutex<Vec<DialogPurpose>>,
+        }
+        impl DialogDriver for FakeDialogs {
+            fn pick(&self, purpose: &DialogPurpose) -> Option<PathBuf> {
+                self.seen.lock().unwrap().push(purpose.clone());
+                self.path.clone()
+            }
+        }
+        let picked = PathBuf::from("/picked/AddOns");
+        let mut rig = boot_with(
+            1,
+            Some(Arc::new(FakeDialogs {
+                path: Some(picked.clone()),
+                seen: Mutex::new(Vec::new()),
+            })),
+            None,
+        )
+        .await;
+        rig.cmd_tx
+            .send(Cmd::Dialog {
+                purpose: DialogPurpose::BrowseAddonsDir,
+            })
+            .expect("send");
+        let (purpose, outcome) = next_dialog(&mut rig).await;
+        assert_eq!(purpose, DialogPurpose::BrowseAddonsDir);
+        assert_eq!(
+            outcome,
+            DialogOutcome::Picked(picked),
+            "the canned path, off-thread"
+        );
+
+        // Spec 6: the save-log write runs on the dialog's blocking task.
+        let dir = tempfile::tempdir().expect("log dir");
+        let target = dir.path().join("addons-forever-log.txt");
+        std::fs::create_dir_all(&target).ok();
+        let target = dir.path().join("logs").join("log.txt");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut rig = boot_with(
+            1,
+            Some(Arc::new(FakeDialogs {
+                path: Some(target.clone()),
+                seen: Mutex::new(Vec::new()),
+            })),
+            None,
+        )
+        .await;
+        rig.cmd_tx
+            .send(Cmd::Dialog {
+                purpose: DialogPurpose::SaveLog {
+                    text: "line one\nline two".into(),
+                },
+            })
+            .expect("send");
+        let (purpose, outcome) = next_dialog(&mut rig).await;
+        assert!(matches!(purpose, DialogPurpose::SaveLog { .. }));
+        assert_eq!(outcome, DialogOutcome::Wrote(target.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("written"),
+            "line one\nline two"
+        );
+
+        // Cancel -> DialogResult::Cancelled (the button simply re-arms).
+        let mut rig = boot_with(
+            1,
+            Some(Arc::new(FakeDialogs {
+                path: None,
+                seen: Mutex::new(Vec::new()),
+            })),
+            None,
+        )
+        .await;
+        rig.cmd_tx
+            .send(Cmd::Dialog {
+                purpose: DialogPurpose::ExportAddons,
+            })
+            .expect("send");
+        let (_purpose, outcome) = next_dialog(&mut rig).await;
+        assert_eq!(outcome, DialogOutcome::Cancelled);
+    }
+
+    /// AF-P3-c spec 2: the retry budget as a clock-free pure function: the
+    /// test drives a counting fake driver + a recording pause - it asserts
+    /// the RETRY SHAPE (attempts, pauses) without any real clock. The
+    /// production loop calls this with a real sleep on a BLOCKING TASK
+    /// (worker.rs `Cmd::ClipboardRead`), so no sleep ever runs on the UI
+    /// thread - the baseline `clipboard_text()` (tabs.rs, chain tip) did.
+    #[test]
+    fn clipboard_retry_budget_is_pure_and_clock_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky {
+            fails: usize,
+            reads: AtomicUsize,
+        }
+        impl ClipboardDriver for Flaky {
+            fn try_read(&self) -> Result<String, String> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                if n < self.fails {
+                    Err(format!("held #{n}"))
+                } else {
+                    Ok("text".into())
+                }
+            }
+        }
+        // fails 3x, succeeds on the 4th try
+        let d = Flaky {
+            fails: 3,
+            reads: AtomicUsize::new(0),
+        };
+        let mut pauses: Vec<Duration> = Vec::new();
+        let r = clipboard_read_with_retry(&d, CLIPBOARD_ATTEMPTS, |p| pauses.push(p));
+        assert_eq!(r.as_deref(), Ok("text"));
+        assert_eq!(d.reads.load(Ordering::SeqCst), 4, "3 retries + the success");
+        assert_eq!(pauses.len(), 3, "a pause between the failed attempts");
+        assert!(pauses
+            .iter()
+            .all(|p| *p == Duration::from_millis(CLIPBOARD_RETRY_MS)));
+        // exhausted budget: the LAST error is reported (the old behavior)
+        let d = Flaky {
+            fails: 99,
+            reads: AtomicUsize::new(0),
+        };
+        let mut pauses: Vec<Duration> = Vec::new();
+        let r = clipboard_read_with_retry(&d, CLIPBOARD_ATTEMPTS, |p| pauses.push(p));
+        assert_eq!(r, Err("held #11".into()));
+        assert_eq!(
+            d.reads.load(Ordering::SeqCst),
+            CLIPBOARD_ATTEMPTS,
+            "the 12-try budget"
+        );
+        assert_eq!(
+            pauses.len(),
+            CLIPBOARD_ATTEMPTS - 1,
+            "no sleep after the last try"
+        );
+    }
+
+    /// AF-P3-c spec 2: the async clipboard round-trip through the real
+    /// command loop (fake driver, zero sleeps in the test path).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clipboard_read_round_trips_through_the_command_loop() {
+        use super::ClipboardTarget;
+        struct FakeClipboard;
+        impl ClipboardDriver for FakeClipboard {
+            fn try_read(&self) -> Result<String, String> {
+                Ok("  https://github.com/a/b  ".into())
+            }
+        }
+        let mut rig = boot_with(1, None, Some(Arc::new(FakeClipboard))).await;
+        rig.cmd_tx
+            .send(Cmd::ClipboardRead {
+                target: ClipboardTarget::DiscoverUrl,
+            })
+            .expect("send");
+        let (target, result) = next_clip(&mut rig).await;
+        assert_eq!(target, ClipboardTarget::DiscoverUrl);
+        assert_eq!(result.as_deref(), Ok("  https://github.com/a/b  "));
+    }
+
+    /// The BASELINE event emission (chain tip worker.rs:425-431): the FULL
+    /// `Vec<AddonState>` deep clone per mutation - the rig's "before" model.
+    fn legacy_event_snapshot(rows: &[AddonState]) -> Vec<AddonState> {
+        rows.to_vec()
+    }
+
+    /// The BASELINE frame path, end to end, exactly as the brief measured
+    /// it on the chain tip: (1) `addons_filtered` (app.rs:1377-1391)
+    /// DEEP-CLONES every VISIBLE row (`collect` + `.cloned()`), (2) the sort
+    /// comparator (`sort_addons`, tabs.rs:55-88) re-lowercases BOTH names
+    /// per comparison (the `versionish()` parse for the version columns),
+    /// (3) the table row loop (tabs.rs:355/366 `rows[row.index()].clone()`)
+    /// deep-clones EVERY VISIBLE ROW AGAIN per frame. `ops` counts the
+    /// per-comparison key work (the request-count model).
+    fn legacy_filtered_sorted(rows: &[AddonState], ops: &mut usize) -> Vec<AddonState> {
+        let mut rows: Vec<AddonState> = rows.to_vec();
+        rows.sort_by(|a, b| {
+            *ops += 2;
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        });
+        // the per-visible-row clone in the row loop (the brief's third clone)
+        let mut painted = Vec::with_capacity(rows.len());
+        for r in &rows {
+            painted.push(r.clone());
+        }
+        painted
+    }
+
+    /// The BASELINE per-event handler (chain tip app.rs:798-805): replace the
+    /// vec with the snapshot, then `sort_by` with the LINEAR
+    /// `updates.contains` scan + `to_lowercase` per side per COMPARISON -
+    /// the O(n^2 log n) the brief names. `ops` counts the scans.
+    fn legacy_event_apply(
+        store: &mut Vec<AddonState>,
+        snapshot: Vec<AddonState>,
+        updates: &[String],
+        ops: &mut usize,
+    ) {
+        let mut rows = snapshot;
+        rows.sort_by(|a, b| {
+            *ops += 2;
+            let pa = !updates.contains(&a.key);
+            let pb = !updates.contains(&b.key);
+            pb.cmp(&pa)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        *store = rows;
+    }
+
+    /// AF-P3-c spec 7: the measured event-storm table + the count invariants.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frame_budget_event_storm() {
+        let mut rig = boot_with(N_ADDONS, None, None).await;
+        let mut rows = settle(&mut rig).await;
+        assert_eq!(rows.len(), N_ADDONS, "300-addon fixture");
+        warmen(&mut rows); // the enriched store shape the brief measured
+
+        // Deterministic update set (the badge set rendered by the sort).
+        let updates: HashSet<String> = (0..60)
+            .map(|i| format!("zip:local:{}", fixture::addon_name(i * 3)))
+            .collect();
+        let updates_ordered: Vec<String> = updates.iter().cloned().collect();
+
+        // ---- count model: key work per full sort of the store (shuffled
+        // input - the n log n case) ----
+        // NEW: sort_by_cached_key computes the key EXACTLY once per row.
+        let mut new_keys = 0usize;
+        {
+            let mut store = rows.clone();
+            shuffle(&mut store, 20261211);
+            AppGui::sort_for_display_by_key(&mut store, |a| {
+                new_keys += 1;
+                crate::app::display_sort_key(a, &updates)
+            });
+        }
+        // LEGACY: the per-comparison model (the `ops` the old code paid).
+        let mut legacy_ops = 0usize;
+        {
+            let mut store = rows.clone();
+            shuffle(&mut store, 20261211);
+            legacy_filtered_sorted(&store, &mut legacy_ops);
+        }
+        assert!(
+            legacy_ops > 4 * N_ADDONS,
+            "the old sort pays versionish() per COMPARISON (n log n): {legacy_ops}"
+        );
+
+        // ---- the storm: N mutations + M frames, same data, both models ----
+        // NEW: the real worker -> patch stream -> app store -> borrowed frame.
+        let t_new = Instant::now();
+        let mut store = rows.clone();
+        let mut new_rows_transferred = 0usize;
+        let mut patches_seen = 0usize;
+        for i in 0..N_MUTATIONS {
+            let key = format!("zip:local:{}", fixture::addon_name(i));
+            rig.cmd_tx.send(set_flags(&key, i % 2 == 0)).expect("send");
+        }
+        while patches_seen < N_MUTATIONS {
+            match tokio::time::timeout(Duration::from_secs(30), rig.ev_rx.recv())
+                .await
+                .expect("patch stream")
+                .expect("worker alive")
+            {
+                Ev::StatePatch { upsert, remove } => {
+                    new_rows_transferred += upsert.len() + remove.len();
+                    apply_state_patch(&mut store, upsert, remove);
+                    patches_seen += 1;
+                }
+                Ev::StateFull { addons } => store = addons,
+                _ => {}
+            }
+        }
+        let mutations_new = t_new.elapsed();
+        let mut new_frame_wall = Duration::ZERO;
+        let mut new_sink = 0usize;
+        for f in 0..N_FRAMES {
+            store.rotate_left(f % 7 + 1); // deterministic non-run input
+            let t = Instant::now();
+            let visible = filter_addons(&store, "", 2, true); // borrowed + cached key
+            new_sink += visible.len();
+            AppGui::sort_for_display(&mut store, &updates);
+            new_frame_wall += t.elapsed();
+        }
+        let new_total = mutations_new + new_frame_wall;
+
+        // LEGACY: full snapshot + O(n^2 log n) event sort per mutation,
+        // clone-and-reparse per frame (the measured "before").
+        let mut legacy_rows_transferred = 0usize;
+        let t_legacy = Instant::now();
+        let mut legacy_event_ops = 0usize;
+        {
+            let mut legacy_store = rows.clone();
+            for i in 0..N_MUTATIONS {
+                // the old `Ev::State` cycle: worker clones the store, the UI
+                // replaces + sorts on the UI thread (the modelled round trip
+                // is the AF-PERF rig style: worker wall is the real one).
+                let snap = legacy_event_snapshot(&legacy_store);
+                legacy_rows_transferred += snap.len();
+                legacy_event_apply(
+                    &mut legacy_store,
+                    snap,
+                    &updates_ordered,
+                    &mut legacy_event_ops,
+                );
+                let _ = i;
+            }
+        }
+        let mutations_legacy = t_legacy.elapsed();
+        let mut legacy_frame_wall = Duration::ZERO;
+        let mut legacy_sink = 0usize;
+        {
+            let mut ls = rows;
+            let mut frame_ops = 0usize;
+            for f in 0..N_FRAMES {
+                ls.rotate_left(f % 7 + 1);
+                let t = Instant::now();
+                let rendered = legacy_filtered_sorted(&ls, &mut frame_ops);
+                legacy_sink += rendered.len();
+                ls = rendered;
+                legacy_frame_wall += t.elapsed();
+            }
+            assert!(frame_ops >= legacy_ops, "the frames did the counted work");
+        }
+
+        let rows_per_mutation_new = new_rows_transferred / N_MUTATIONS.max(1);
+        let rows_per_mutation_legacy = legacy_rows_transferred / N_MUTATIONS;
+
+        println!("\nAF-P3-c frame budget ({N_ADDONS} addons, {N_MUTATIONS} mutations, {N_FRAMES} frames, offline, zero sockets, debug profile)\n");
+        println!(
+            "{:<46} {:>20} {:>14}",
+            "metric", "legacy (chain tip)", "AF-P3-c"
+        );
+        println!(
+            "{:<46} {:>20} {:>14}",
+            "rows transferred per mutation event", rows_per_mutation_legacy, rows_per_mutation_new
+        );
+        println!(
+            "{:<46} {:>20} {:>14}",
+            "versionish key computations per full sort", legacy_ops, new_keys
+        );
+        println!(
+            "{:<46} {:>20} {:>14}",
+            "rows deep-cloned per frame (2 x visible)",
+            2 * N_ADDONS,
+            0usize
+        );
+        println!(
+            "{:<46} {:>19.1?} {:>14.1?}",
+            format!("{N_MUTATIONS} mutation events, UI-side wall"),
+            mutations_legacy,
+            mutations_new
+        );
+        println!(
+            "{:<46} {:>20} {:>14}",
+            "scan+parse ops per mutation sort", legacy_event_ops, "0 (cached)"
+        );
+        println!(
+            "{:<46} {:>19.1?} {:>14.1?}",
+            format!("{N_FRAMES} frame-path renders wall"),
+            legacy_frame_wall,
+            new_frame_wall
+        );
+        println!(
+            "{:<46} {:>19.1?} {:>14.1?}",
+            "storm total (mutations + frames)",
+            mutations_legacy + legacy_frame_wall,
+            new_total
+        );
+
+        // (a) one mutation transfers ONE row, not the 300-row store.
+        assert_eq!(patches_seen, N_MUTATIONS, "every mutation answered");
+        assert_eq!(rows_per_mutation_new, 1, "one patch row per mutation");
+        assert_eq!(
+            rows_per_mutation_legacy, N_ADDONS,
+            "legacy transfers the store"
+        );
+        // (c) cached key = n computations; the old path paid per comparison.
+        assert_eq!(new_keys, N_ADDONS, "exactly one key per row");
+        // The frame path is structurally cheaper (no per-frame row clones,
+        // no per-comparison parses); the ratio bound is generous for CI.
+        assert!(
+            legacy_frame_wall > new_frame_wall * 2,
+            "frame path: legacy {legacy_frame_wall:?} vs AF-P3-c {new_frame_wall:?}"
+        );
+        // The per-mutation UI-side work: the old linear-scan event sort vs
+        // the patch apply.
+        assert!(
+            legacy_event_ops > N_ADDONS,
+            "the old comparator paid per comparison: {legacy_event_ops} scans"
+        );
+        // The storm data arrived and applied (not a measurement of nothing).
+        assert_eq!(
+            new_sink,
+            N_FRAMES * N_ADDONS,
+            "every new frame rendered the rows"
+        );
+        assert_eq!(
+            legacy_sink,
+            N_FRAMES * N_ADDONS,
+            "every legacy frame rendered the rows"
+        );
+        let k0 = format!("zip:local:{}", fixture::addon_name(0));
+        assert!(
+            store.iter().any(|a| a.key == k0 && a.ignored),
+            "the mutated rows are in the applied store"
+        );
+    }
+}

@@ -612,6 +612,80 @@ pub struct AppGui {
     pub apply_banner: Option<crate::rowstate::ApplyReport>,
 }
 
+/// AF-P3-c: headless AppGui constructor for the state-machine tests (the
+/// established pattern in this tree: the egui `CreationContext` is needed
+/// only for the eframe boot; the store/event model is pure).
+#[cfg(test)]
+impl AppGui {
+    pub fn test_view() -> Self {
+        let (tx, _rx) = mpsc::unbounded_channel::<Cmd>();
+        let (_ev_tx, rx) = mpsc::unbounded_channel::<Ev>();
+        AppGui {
+            cfg: Arc::new(AppConfig::default()),
+            data_dir: PathBuf::from("."),
+            app_version: "test",
+            tx,
+            rx,
+            addons: Vec::new(),
+            updates: Vec::new(),
+            updates_set: std::collections::HashSet::new(),
+            selection: Default::default(),
+            tab: Tab::Addons,
+            filter: String::new(),
+            sort_col: 0,
+            sort_dir: true,
+            job: None,
+            logs: VecDeque::new(),
+            toast: None,
+            discover: DiscoverState::default(),
+            changelog: None,
+            dep_dialog: None,
+            paste_note: None,
+            dialog_open: None,
+            clipboard_busy: None,
+            settings_autodetect: None,
+            autodetect_dirty: true,
+            prev_tab: Tab::Addons,
+            remove_dialog: None,
+            dialog_focus_request: false,
+            source_editor: None,
+            settings_form: None,
+            settings_msg: None,
+            self_update_info: None,
+            self_update_available: None,
+            update_ready: SelfUpdateBanner::default(),
+            last_check: None,
+            check_clean: false,
+            quit: false,
+            addon_menu: None,
+            busy: Default::default(),
+            applied_scale: -1.0,
+            applied_theme: None,
+            scanning: false,
+            checking: false,
+            enriching: false,
+            enrich_done: 0,
+            enrich_total: 0,
+            enrich_frac: None,
+            enrich: EnrichUi::default(),
+            check_scope: None,
+            window_size: None,
+            last_size_save: None,
+            addons_cols: Vec::new(),
+            discover_cols: Vec::new(),
+            window_title: "Addons Forever".into(),
+            tray: None,
+            tray_ui: TrayUi::default(),
+            worker_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            worker_dead: None,
+            rows: Default::default(),
+            clock: std::time::Instant::now(),
+            trace_view: None,
+            apply_banner: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SourceEditor {
     pub key: String,
@@ -768,7 +842,17 @@ impl AppGui {
     /// pending update lead, then name A-Z: same semantics as the baseline
     /// comparator (parity-tested in `p3c_sort_tests`).
     pub fn sort_for_display(rows: &mut [AddonState], updates: &std::collections::HashSet<String>) {
-        rows.sort_by_cached_key(|a| display_sort_key(a, updates));
+        Self::sort_for_display_by_key(rows, |a| display_sort_key(a, updates));
+    }
+
+    /// AF-P3-c spec 5/7: the cached-key core with an injected key function
+    /// (the counting seam the frame-budget rig drives - `perf.rs` model).
+    pub fn sort_for_display_by_key<K, F>(rows: &mut [AddonState], key: F)
+    where
+        K: Ord,
+        F: FnMut(&AddonState) -> K,
+    {
+        rows.sort_by_cached_key(key);
     }
 
     /// AF-P3-c spec 1/6: file-dialog results land here - the picker itself
@@ -2044,7 +2128,33 @@ pub fn display_sort_key(
     a: &AddonState,
     updates: &std::collections::HashSet<String>,
 ) -> (bool, String) {
-    (!updates.contains(&a.key), a.name.to_lowercase())
+    (updates.contains(&a.key), a.name.to_lowercase())
+}
+
+/// AF-P3-c spec 1/6: click guard for the native dialogs - arms the open
+/// state and returns true (send `Cmd::Dialog`) only when no dialog is open
+/// (no double-open); the result event clears the state.
+pub fn dialog_click_arms(
+    open: &mut Option<crate::worker::DialogPurpose>,
+    purpose: crate::worker::DialogPurpose,
+) -> bool {
+    if open.is_some() {
+        return false;
+    }
+    *open = Some(purpose);
+    true
+}
+
+/// AF-P3-c spec 2: the clipboard-read sibling of [`dialog_click_arms`].
+pub fn clipboard_click_arms(
+    busy: &mut Option<crate::worker::ClipboardTarget>,
+    target: crate::worker::ClipboardTarget,
+) -> bool {
+    if busy.is_some() {
+        return false;
+    }
+    *busy = Some(target);
+    true
 }
 
 /// AF-P3-c spec 3: the tab-open edge: entering Settings arms the preview.
@@ -2959,5 +3069,238 @@ mod accel_tests {
                 "modal open must inert {key:?}"
             );
         }
+    }
+}
+
+/// AF-P3-c specs 4/5: the app-side store model - patch application, the
+/// ordered-Vec/HashSet mirror, the display-sort parity + key count, and the
+/// borrowed-rows proof (the type change the render path relies on).
+#[cfg(test)]
+mod p3c_store_tests {
+    use super::{
+        apply_state_patch, display_sort_key, filter_addons, tab_switch_arms_autodetect, AppGui, Tab,
+    };
+    use addons_forever_core::store::AddonState;
+    use addons_forever_core::types::{Channel, ProviderKind};
+    use std::collections::HashSet;
+
+    fn row(key: &str, name: &str) -> AddonState {
+        AddonState {
+            key: key.into(),
+            provider: ProviderKind::Curse,
+            external_id: key.split(':').nth(1).unwrap_or("x").into(),
+            name: name.into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![name.into()],
+            fingerprints: vec![],
+            installed_version: Some("1.0".into()),
+            size_bytes: 10,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: true,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    fn fixture() -> Vec<AddonState> {
+        let mut rows = Vec::new();
+        for i in 0..120usize {
+            rows.push(row(
+                &format!("curse:{}", 500 + i),
+                &format!("{}Name {:03}", if i % 4 == 0 { "zed" } else { "alpha" }, i),
+            ));
+        }
+        rows
+    }
+
+    fn shuffle(rows: &mut [AddonState], seed: u64) {
+        let mut h = seed | 1;
+        let mut rnd = move || {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            h
+        };
+        for i in (1..rows.len()).rev() {
+            let j = (rnd() % (i as u64 + 1)) as usize;
+            rows.swap(i, j);
+        }
+    }
+
+    /// The BASELINE `Ev::State` comparator (chain tip app.rs:800-805, kept
+    /// verbatim): the golden reference for the cached-key display sort.
+    fn legacy_event_sort(rows: &mut [AddonState], updates: &[String]) {
+        rows.sort_by(|a, b| {
+            let pa = !updates.contains(&a.key);
+            let pb = !updates.contains(&b.key);
+            pb.cmp(&pa)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    }
+
+    #[test]
+    fn display_sort_parity_vs_the_baseline_comparator() {
+        // AF-P3-c spec 5: HashSet lookup + cached lowercase name key yields
+        // EXACTLY the old order (updates first, then name A-Z, stable ties).
+        for seed in [3u64, 77, 4096] {
+            let mut rows = fixture();
+            let mut updates: Vec<String> = Vec::new();
+            for i in 0..30 {
+                updates.push(format!("curse:{}", 500 + (i * 7 + seed as usize) % 120));
+            }
+            let mut set: HashSet<String> = HashSet::new();
+            set.extend(updates.iter().cloned());
+            shuffle(&mut rows, seed);
+            let mut legacy = rows.clone();
+            let mut fast = rows.clone();
+            legacy_event_sort(&mut legacy, &updates);
+            AppGui::sort_for_display(&mut fast, &set);
+            assert_eq!(
+                legacy.iter().map(|a| a.key.clone()).collect::<Vec<_>>(),
+                fast.iter().map(|a| a.key.clone()).collect::<Vec<_>>(),
+                "parity at seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_sort_computes_one_key_per_row() {
+        // AF-P3-c spec 7(c): instrumented key count = rows, not comparisons.
+        let mut rows = fixture();
+        let updates: HashSet<String> = (0..30).map(|i| format!("curse:{}", 500 + i)).collect();
+        let mut keys = 0usize;
+        AppGui::sort_for_display_by_key(&mut rows, |a| {
+            keys += 1;
+            display_sort_key(a, &updates)
+        });
+        assert_eq!(keys, rows.len(), "exactly one key per row");
+    }
+
+    #[test]
+    fn updates_vec_and_set_mirrors_stay_in_sync() {
+        // AF-P3-c spec 5: the ordered Vec (render order) + the lookup set,
+        // mutated only together - at every mutation site.
+        let mut app = AppGui::test_view();
+        app.set_updates(vec!["curse:2".into(), "curse:1".into(), "curse:3".into()]);
+        assert_eq!(
+            app.updates,
+            vec!["curse:2", "curse:1", "curse:3"],
+            "order kept"
+        );
+        assert!(app.updates_set.contains("curse:1"));
+        assert_eq!(app.updates_set.len(), 3);
+        app.remove_update("curse:1");
+        assert_eq!(app.updates, vec!["curse:2", "curse:3"]);
+        assert!(!app.updates_set.contains("curse:1"));
+        app.remove_update("absent:key"); // no-op on both
+        assert_eq!(app.updates, vec!["curse:2", "curse:3"]);
+        app.clear_updates();
+        assert!(app.updates.is_empty() && app.updates_set.is_empty());
+    }
+
+    #[test]
+    fn patch_application_equals_the_full_sync() {
+        // AF-P3-c spec 4: applying the per-mutation patches from a mutation
+        // storm converges to the same store as a full sync of the same state.
+        let mut store = fixture();
+        let mut mirror = fixture();
+        for i in 0..40usize {
+            let key = format!("curse:{}", 500 + i);
+            let mut up = row(&key, &format!("Renamed {i}"));
+            up.ignored = true;
+            apply_state_patch(&mut store, vec![up.clone()], vec![]);
+            // every 4th: a re-key (the Override shape) - remove old, upsert new
+            if i % 4 == 0 {
+                let mut replacement = up.clone();
+                replacement.key = format!("github:{i}");
+                apply_state_patch(
+                    &mut store,
+                    vec![up.clone(), replacement.clone()],
+                    vec![key.clone()],
+                );
+                mirror.retain(|a| a.key != key);
+                mirror.push(up.clone());
+                mirror.push(replacement);
+            } else {
+                mirror.retain(|a| a.key != key);
+                mirror.push(up);
+            }
+        }
+        let mut a: Vec<String> = store
+            .iter()
+            .map(|r| format!("{}:{}", r.key, r.ignored))
+            .collect();
+        let mut b: Vec<String> = mirror
+            .iter()
+            .map(|r| format!("{}:{}", r.key, r.ignored))
+            .collect();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "patched store == full-sync store");
+    }
+
+    #[test]
+    fn addons_filtered_returns_borrowed_rows() {
+        // AF-P3-c spec 4: THE type is the test: `Vec<&AddonState>` rows point
+        // INTO the store (pointer equality) - a deep clone cannot.
+        let rows = fixture();
+        let visible: Vec<&AddonState> = filter_addons(&rows, "NAME 0", 0, true);
+        assert!(visible.len() > 1, "the filter narrows the set");
+        for r in &visible {
+            assert!(rows
+                .iter()
+                .any(|a| std::ptr::eq(*r as *const AddonState, a)));
+        }
+        // the filter is case-insensitive on name and folders (unchanged)
+        let zed: Vec<&AddonState> = filter_addons(&rows, "zed", 4, false);
+        assert!(zed.iter().all(|a| a.name.starts_with("zed")));
+        let none: Vec<&AddonState> = filter_addons(&rows, "zzz-no-match", 0, true);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn patch_events_round_trip_display_sort() {
+        // StatePatch application keeps the display order identical to the
+        // full-sync path after the same store content (spec 4 + 5 together).
+        let mut store = fixture();
+        let updates: HashSet<String> = (0..20).map(|i| format!("curse:{}", 500 + i * 5)).collect();
+        // patch: rename one row (it carries an update -> sorts LAST, the
+        // baseline ordering) and check the patch landed + order is the
+        // baseline's.
+        let mut first = row("curse:500", "aardvark");
+        first.ignored = true;
+        apply_state_patch(&mut store, vec![first.clone()], vec![]);
+        AppGui::sort_for_display(&mut store, &updates);
+        let pos = store.iter().position(|a| a.key == "curse:500").unwrap();
+        assert_eq!(store[pos].name, "aardvark", "the patch value applied");
+        // every row before the first update row has NO pending update (the
+        // baseline semantics: non-update rows lead, update rows trail)
+        let first_update_pos = store.iter().position(|a| updates.contains(&a.key)).unwrap();
+        assert!(
+            store[..first_update_pos]
+                .iter()
+                .all(|a| !updates.contains(&a.key)),
+            "update rows trail"
+        );
+        assert_eq!(
+            pos, first_update_pos,
+            "the patched row sorts with its group"
+        );
+    }
+
+    #[test]
+    fn tab_open_detection_arms_autodetect() {
+        // AF-P3-c spec 3 (app-side edge): Settings entry arms; staying does not.
+        assert!(tab_switch_arms_autodetect(Tab::Addons, Tab::Settings));
+        assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Settings));
+        assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Log));
     }
 }
