@@ -9,8 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b), built and verified locally; the offline suite is 260 tests (157 core
-+ 103 GUI) with 12 ignored live/profiling tests.
+AF-P3-b, AF-P3-c), built and verified locally; the offline suite is 278 tests
+(157 core + 121 GUI) with 12 ignored live/profiling tests.
 
 ### Added
 
@@ -58,6 +58,16 @@ AF-P3-b), built and verified locally; the offline suite is 260 tests (157 core
   persistent banner ("Update installed - vX is ready") with Restart now /
   Later; the relaunch spawns the GUI detached after the close is
   requested, so the single-instance lock transfers cleanly.
+- Frame-budget rig (AF-P3-c spec 7): headless, offline event-storm measurement
+  on the 300-addon fixture (50 mutations + 300 frames) through the real
+  worker -> app event path with the baseline path modelled as the before
+  column; prints the measured table (rows per mutation, key work per sort,
+  frame wall time).
+- Async file dialogs and clipboard paste (AF-P3-c specs 1/2/6): the four
+  native pickers (Browse, Export, Import, Save log) and the log-file write
+  run on a blocking thread behind a `DialogDriver` seam; the Paste buttons
+  (Discover, Settings) fill their field from an event, the 12x10 ms retry
+  budget runs off the UI thread.
 - Discover reports a capped search honestly (AF-P3-b spec 4): "Showing N of
   M - refine your query" with the provider total, "Showing first N results"
   when the count is unknown.
@@ -66,6 +76,20 @@ AF-P3-b), built and verified locally; the offline suite is 260 tests (157 core
 
 ### Changed
 
+- Change-set state updates (AF-P3-c spec 4): per-mutation worker emissions are
+  `Ev::StatePatch { upsert, remove }` (dirty-key tracked at every mutation
+  site) - one edited row transfers one row, not a 300-row deep clone;
+  connect/reload/flavor-switch stay full syncs (`Ev::StateFull`), the flavor
+  cache stores whole stores (moved, not cloned), and the render path borrows
+  the rows - no per-frame deep clone of the visible set.
+- Sorts are O(n log n) with cached keys (AF-P3-c spec 5): the pending-updates
+  list keeps its render order in a `Vec` mirrored by a `HashSet` for lookup;
+  the event comparator and the table `sort_addons` compute each row's key
+  once (the old comparators re-parsed versions and re-lowercased per
+  comparison); ordering semantics are parity-tested against the baseline.
+- The Settings auto-detected-folder preview runs its disk scan at most on tab
+  open, flavor change, or an explicit Rescan press - cached in tab state,
+  never per frame (AF-P3-c spec 3).
 - Scan split into a local walk plus deferred enrichment: the addon list is
   committed and rendered before providers are contacted (AF-PERF p1).
 - Provider network loops collapsed: lazy CurseForge download-URL resolution
