@@ -1041,6 +1041,45 @@ mod tests {
     }
 
     #[test]
+    fn o1_github_prefers_newest_version_over_newer_dated_hotfix() {
+        // AF-IMP4 O-1 matrix: 1.2.0 published at epoch 200, hotfix 1.1.1 at
+        // epoch 300 on the old line. The GitHub pick must offer 1.2.0 — the
+        // newest version — not the later-dated hotfix.
+        let mut newest = release_fixture();
+        newest.id = 9100;
+        newest.tag_name = "v1.2.0".into();
+        newest.published_at = Some("1970-01-01T00:03:20Z".into()); // epoch 200
+        newest.assets = vec![GhAsset {
+            id: 1,
+            name: "Name-1.2.0.zip".into(),
+            content_type: "application/zip".into(),
+            ..Default::default()
+        }];
+        let mut hotfix = release_fixture();
+        hotfix.id = 9101;
+        hotfix.tag_name = "v1.1.1".into();
+        hotfix.published_at = Some("1970-01-01T00:05:00Z".into()); // epoch 300
+        hotfix.assets = vec![GhAsset {
+            id: 2,
+            name: "Name-1.1.1.zip".into(),
+            content_type: "application/zip".into(),
+            ..Default::default()
+        }];
+        let mut meta = build_meta("o/r", &GhRepo::default(), &[]);
+        let mut files = release_files("o/r", &newest, None);
+        files.extend(release_files("o/r", &hotfix, None));
+        meta.files = files;
+
+        let picked = GitHubProvider
+            .pick(&meta, &sel(Flavor::Retail, Channel::Stable))
+            .expect("untagged assets install on retail");
+        assert_eq!(
+            picked.version, "1.2.0",
+            "GitHub pick offered {picked:?}: a later-dated hotfix on the 1.1 line outranked the newest release"
+        );
+    }
+
+    #[test]
     fn draft_releases_produce_no_files_and_sorting() {
         let mut rel = release_fixture();
         rel.draft = true;
