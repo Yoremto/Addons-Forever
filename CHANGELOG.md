@@ -9,8 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c), built and verified locally; the offline suite is 278 tests
-(157 core + 121 GUI) with 12 ignored live/profiling tests.
+AF-P3-b, AF-P3-c, AF-FIX), built and verified locally; the offline suite is
+285 tests (162 core + 123 GUI) with 12 ignored live/profiling tests.
 
 ### Added
 
@@ -118,6 +118,24 @@ AF-P3-b, AF-P3-c), built and verified locally; the offline suite is 278 tests
 - AF-IMP-2: scan claim consistency (one folder, one owner), update
   bookkeeping, staged-download/temp hygiene, interrupted-download sweeps.
 - AF-21: partial update/import batches no longer exit 0 (now exit code 5).
+- AF-FIX V-1: the version comparator no longer orders digit-bearing qualifier
+  suffixes (`1.0.0-rc1`, `1.0.0-beta2`, git-describe `1.60.28-2-g6eb1eac`)
+  above the bare stable release: only the leading dotted numeric core carries
+  ordering, and everything after the first non-`.` separator collapses to the
+  neutral placeholder (the documented rule: text after a number carries no
+  ordering). Prereleases/git-describe strings stop surfacing as stable-channel
+  updates, and an installed prerelease no longer masks its stable supersede.
+- AF-FIX V-2: `[hint]` sections persist from the first-ever binding (the
+  bootstrap insert no longer leaves the config marked unchanged), earning the
+  AF-PERF warm-start claim: the two-run rig measures cold 311 -> warm 11
+  requests with zero Hub name-search requests on the 300-addon fixture.
+- AF-FIX V-3: a hint-bound scan row (a meta shell, `files: []`) no longer
+  clobbers a previously-full `cached_remote`; a detected update survives the
+  freshness window instead of being re-picked from the shell and reported
+  "all addons are up to date".
+- AF-FIX V-4: an offline check no longer advances `last_checked` - offline
+  runs do not consume freshness, so the first online check after connectivity
+  is unconditional and cannot answer "up to date" from a stale cache.
 
 ## [0.3.11] - 2026-11-26
 

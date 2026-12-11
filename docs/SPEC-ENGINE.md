@@ -72,6 +72,18 @@ pub fn auto_update_targets(store: &StateStore, updates: &[UpdateInfo]) -> Vec<Up
   Update when: no installed_file_id, OR target.file_id != installed_file_id AND
   version_is_newer(target.version, installed) (also flag when file_id differs and
   versions incomparable — date newer). Set state.pending_update.
+- Version comparator (`util::version_cmp` / `version_parts`): ordering lives ONLY
+  in the leading dotted numeric core — the maximal leading run of
+  `digits[letter-suffix]` groups joined by `.`; the FIRST group may carry a
+  leading letter tag (`v1.2.3`, a product word). A letter suffix on a core
+  number orders (`1.0.0d` > `1.0.0c`). The first non-`.` separator (`-`, `_`,
+  space, `+`) closes the core and everything after it is a qualifier carrying
+  NO ordering (the documented rule): `1.0.0-rc1` == `1.0.0` ==
+  `1.60.28-2-g6eb1eac` (prerelease/git-describe/file-name tails fabricate no
+  update and mask no supersede; AF-FIX V-1). Flavor suffixes (`-forever`,
+  `-wotlk`, …) are stripped before comparing. The result is a total preorder
+  (reflexive, antisymmetric, transitive) — property-tested over a corpus that
+  covers every qualifier class.
 - apply_updates: sequential (concurrency 1 is fine, avoids zip storms), calls
   install::install, on success updates state (installed_file_id, installed_version,
   folders, size_bytes from outcome), on failure records and continues. Prune backup dir
