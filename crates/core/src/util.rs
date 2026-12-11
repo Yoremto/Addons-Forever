@@ -284,6 +284,39 @@ mod tests {
         );
     }
 
+    /// AF-FIX V-1: a digit-bearing qualifier (`rc1`, `beta2`, a git-describe
+    /// `2-g6eb1eac`) must NOT expose its digits as ordering data: text after a
+    /// number carries no ordering information, so `1.0.0-rc1` is not "newer"
+    /// than `1.0.0` (the old code stripped the leading letters of a text
+    /// segment and promoted the trailing digits, surfacing prereleases and
+    /// git-describe strings as stable updates).
+    ///
+    /// NB: the original QA paste-in asserted `version_cmp("1.0.0", "1.0.0-rc1")
+    /// == Greater` alongside `version_cmp("1.0.0-rc1", "1.0.0") == Equal`; the
+    /// two are contradictory under the antisymmetry law the comparator must
+    /// satisfy (see `version_cmp_is_a_total_preorder`). "Carries no ordering"
+    /// means Equal in both directions, which is also what the green corpus
+    /// requires (`1.0.0-beta == 1.0.0`, `1.60.28 == 1.60.28-forever`).
+    #[test]
+    fn digit_qualifier_suffixes_carry_no_ordering() {
+        for q in ["rc1", "beta2", "alpha1", "dev3", "build5", "2-g6eb1eac"] {
+            assert_eq!(version_cmp(&format!("1.0.0-{q}"), "1.0.0"), std::cmp::Ordering::Equal,
+                "documented rule: text after a number carries no ordering");
+            assert_eq!(version_cmp("1.0.0", &format!("1.0.0-{q}")), std::cmp::Ordering::Equal,
+                "the qualifier carries no ordering, so neither side supersedes the other");
+        }
+        // git-describe example from the plan
+        assert_eq!(
+            version_cmp("1.60.28-2-g6eb1eac", "1.60.28"),
+            std::cmp::Ordering::Equal,
+            "git-describe counts are not ordering data"
+        );
+        assert_eq!(
+            version_cmp("1.60.28", "1.60.28-2-g6eb1eac"),
+            std::cmp::Ordering::Equal
+        );
+    }
+
     #[test]
     fn write_atomic_concurrent_writers_never_share_a_tmp() {
         // AF-IMP-1 regression: many writers on one path. With a shared tmp
