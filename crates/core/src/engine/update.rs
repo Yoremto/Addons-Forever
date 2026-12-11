@@ -1251,10 +1251,7 @@ mod tests {
             "offline makes no network calls"
         );
         assert_eq!(
-            store
-                .get(ProviderKind::Curse, "2382")
-                .unwrap()
-                .last_checked,
+            store.get(ProviderKind::Curse, "2382").unwrap().last_checked,
             Some(now_unix() - 86_400),
             "AF-FIX V-4: an offline check must not advance last_checked"
         );
@@ -1300,10 +1297,7 @@ mod tests {
         assert_eq!(out_on.updates[0].target.file_id, "new");
         // the genuine network answer DOES stamp the row
         assert_eq!(
-            store
-                .get(ProviderKind::Curse, "2382")
-                .unwrap()
-                .last_checked,
+            store.get(ProviderKind::Curse, "2382").unwrap().last_checked,
             Some(now_unix()),
             "a fresh network answer earns the stamp"
         );

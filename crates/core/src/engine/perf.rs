@@ -386,11 +386,8 @@ impl Provider for Stub {
         // documented warm number counts).
         let n = self.scan_requests(req.folders.len(), self.claims.len());
         self.charge(n).await;
-        let present: std::collections::HashSet<String> = req
-            .folders
-            .iter()
-            .map(|f| f.name.to_lowercase())
-            .collect();
+        let present: std::collections::HashSet<String> =
+            req.folders.iter().map(|f| f.name.to_lowercase()).collect();
         Ok(self
             .claims
             .iter()
@@ -1034,8 +1031,7 @@ mod tests {
     #[tokio::test]
     async fn two_run_cold_warm_startup_persists_hints_at_the_documented_warm_count() {
         use crate::config::FolderHint;
-        static NO_CANCEL: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
+        static NO_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("AddOns");
         let specs = crate::fixture::write_addons_dir(&dir, 300, 11);
@@ -1046,7 +1042,10 @@ mod tests {
             std::array::from_fn(|i| c[i].load(Ordering::Relaxed))
         };
         fn check_map(stubs: &[Stub]) -> BTreeMap<ProviderKind, &dyn Provider> {
-            stubs.iter().map(|s| (s.kind(), s as &dyn Provider)).collect()
+            stubs
+                .iter()
+                .map(|s| (s.kind(), s as &dyn Provider))
+                .collect()
         }
 
         // ---------- run 1: COLD (fresh install: no hints, no cache) --------
@@ -1162,7 +1161,10 @@ mod tests {
             cold_check.iter().sum::<usize>(),
             Model2::scan_requests_curse(curse > 0, curse, specs.len(), false)
         );
-        println!("  ini after run 1: {} persisted [hint] sections", cfg2.hints.len());
+        println!(
+            "  ini after run 1: {} persisted [hint] sections",
+            cfg2.hints.len()
+        );
         println!(
             "run 2 WARM: scan {:?} = {} req, check {:?} = {} req (documented warm {} = scan {} + check {})",
             warm_scan,
