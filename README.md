@@ -64,6 +64,14 @@ Windows, Linux and macOS; only the macOS app bundles are signed, and only
 ad-hoc (no Developer ID certificate, see the header of the script for
 cross-compilation requirements).
 
+## Keyboard
+
+The GUI is operable from the keyboard: `Alt+1..4` switch tabs, `Ctrl+Tab`
+cycles, `F5` / `Ctrl+R` scan, `Ctrl+U` check updates, `Ctrl+Shift+U` update
+all, `Ctrl +/-` zoom, `Escape` closes dialogs (the Remove dialog's confirm
+button is deliberately mouse-only). `Ctrl` is `Cmd` on macOS. Full table and
+the dialog/accessibility model: [docs/KEYBOARD.md](docs/KEYBOARD.md).
+
 ## CLI
 
 Headless mode lives in the same binary. Every invocation below is copy-paste

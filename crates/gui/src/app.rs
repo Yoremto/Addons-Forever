@@ -14,12 +14,107 @@ use addons_forever_core::types::{Channel, ProviderKind, SearchItem};
 use crate::tabs;
 use crate::worker::{Cmd, Ev, WorkerHandle};
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Tab {
     Addons,
     Discover,
     Settings,
     Log,
+}
+
+/// AF-P3-b spec 1: the accelerator modifier key named for the platform
+/// (tooltips + About text): Cmd on macOS, Ctrl on Windows/Linux.
+pub const MOD_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+
+impl Tab {
+    /// AF-P3-b spec 1: the tab order, for the Ctrl/Cmd+Tab cycle and `Alt+1..4`.
+    pub const ALL: [Tab; 4] = [Tab::Addons, Tab::Discover, Tab::Settings, Tab::Log];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Addons => "My Addons",
+            Tab::Discover => "Discover",
+            Tab::Settings => "Settings",
+            Tab::Log => "Log",
+        }
+    }
+}
+
+/// AF-P3-b spec 1: the pure keyboard-accelerator model, in the headless state
+/// machine style of this tree (the egui layer only translates key events into
+/// this shape and applies the result; all dispatch rules are unit-tested).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyMods {
+    /// Cmd on macOS, Ctrl elsewhere (egui's `Modifiers::command`)
+    pub command: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl KeyMods {
+    pub const NONE: KeyMods = KeyMods {
+        command: false,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccelKey {
+    /// the top-row digit 1..=4 (`Alt+1..4` = the tab bar)
+    Num(u8),
+    Tab,
+    F5,
+    R,
+    U,
+}
+
+/// The action an accelerator selects. `Tab`/`Cycle` change `AppGui::tab`; the
+/// rest dispatch the SAME `Cmd` the top-bar buttons send, under the same
+/// enable guards (the caller enforces them, mirroring the button state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accel {
+    Tab(Tab),
+    Cycle,
+    Rescan,
+    Check,
+    ApplyAll,
+}
+
+/// AF-P3-b spec 1: the accelerator table. Inert while a modal dialog is open
+/// (`modal_open` - Escape/Enter belong to the dialog). Exact-modifier matching:
+/// extra modifiers disqualify (`Ctrl+Shift+U` is Update-all, plain `Ctrl+U` is
+/// Check, `Alt+Shift+2` is not a shortcut).
+pub fn dispatch_accelerator(mods: KeyMods, key: AccelKey, modal_open: bool) -> Option<Accel> {
+    if modal_open {
+        return None;
+    }
+    match (key, mods) {
+        (AccelKey::Num(n), m)
+            if m.alt && !m.command && !m.ctrl && !m.shift && (1..=4).contains(&n) =>
+        {
+            Some(Accel::Tab(Tab::ALL[n as usize - 1]))
+        }
+        (AccelKey::Tab, m) if m.command && !m.alt && !m.ctrl && !m.shift => Some(Accel::Cycle),
+        (AccelKey::F5, m) if !m.command && !m.alt && !m.ctrl && !m.shift => Some(Accel::Rescan),
+        (AccelKey::R, m) if m.command && !m.alt && !m.ctrl && !m.shift => Some(Accel::Rescan),
+        (AccelKey::U, m) if m.command && m.shift && !m.alt && !m.ctrl => Some(Accel::ApplyAll),
+        (AccelKey::U, m) if m.command && !m.alt && !m.ctrl && !m.shift => Some(Accel::Check),
+        _ => None,
+    }
+}
+
+/// AF-P3-b spec 1: the Ctrl/Cmd+Tab cycle order (Addons -> Discover ->
+/// Settings -> Log -> Addons).
+pub fn next_tab(cur: Tab) -> Tab {
+    let i = Tab::ALL.iter().position(|t| *t == cur).unwrap_or(0);
+    Tab::ALL[(i + 1) % Tab::ALL.len()]
 }
 
 #[derive(Clone)]
@@ -825,7 +920,7 @@ impl AppGui {
                     !scanning,
                     egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, 30.0)),
                 )
-                .on_hover_text("Re-scan the AddOns folder")
+                .on_hover_text(format!("Re-scan the AddOns folder  -  F5 or {MOD_KEY}+R"))
                 .clicked()
             {
                 self.scanning = true;
@@ -842,7 +937,7 @@ impl AppGui {
                     !checking,
                     egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, 30.0)),
                 )
-                .on_hover_text("Check for addon updates")
+                .on_hover_text(format!("Check for addon updates  -  {MOD_KEY}+U"))
                 .clicked()
             {
                 self.checking = true;
@@ -877,7 +972,9 @@ impl AppGui {
                     n > 0,
                     egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)),
                 )
-                .on_hover_text("Install all available updates")
+                .on_hover_text(format!(
+                    "Install all available updates  -  {MOD_KEY}+Shift+U"
+                ))
                 .clicked()
             {
                 cmds.push(Cmd::ApplyAll);
@@ -1007,11 +1104,20 @@ impl AppGui {
         } else {
             "Settings"
         };
+        // AF-P3-b spec 1 + 3: every tab button names its accelerator (tooltip)
+        // and its text label is the accessible name egui emits to the platform
+        // screen-reader layer (a SENSIBLE MINIMUM: labeled widgets, not a full
+        // AT UX audit; limits documented in tabs.rs row_a11y_text + docs).
+        let tip = |label: &str, n: u8| format!("{label}  -  Alt+{n} ({MOD_KEY}+Tab cycles tabs)");
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Addons, "My Addons");
-            ui.selectable_value(&mut self.tab, Tab::Discover, "Discover");
-            ui.selectable_value(&mut self.tab, Tab::Settings, badge);
-            ui.selectable_value(&mut self.tab, Tab::Log, "Log");
+            ui.selectable_value(&mut self.tab, Tab::Addons, Tab::Addons.label())
+                .on_hover_text(tip(Tab::Addons.label(), 1));
+            ui.selectable_value(&mut self.tab, Tab::Discover, Tab::Discover.label())
+                .on_hover_text(tip(Tab::Discover.label(), 2));
+            ui.selectable_value(&mut self.tab, Tab::Settings, badge)
+                .on_hover_text(tip(Tab::Settings.label(), 3));
+            ui.selectable_value(&mut self.tab, Tab::Log, Tab::Log.label())
+                .on_hover_text(tip(Tab::Log.label(), 4));
         });
     }
 
@@ -1481,6 +1587,149 @@ impl AppGui {
         self.applied_theme = Some(theme);
     }
 
+    /// AF-P3-b spec 1/2: a modal window is open, so it owns the keyboard
+    /// (accelerators are inert, Escape/Enter belong to the dialog).
+    pub fn modal_open(&self) -> bool {
+        self.remove_dialog.is_some()
+            || self.source_editor.is_some()
+            || self.dep_dialog.is_some()
+            || self.addon_menu.is_some()
+            || self.changelog.as_ref().is_some_and(|c| c.open)
+            || self.trace_view.is_some()
+    }
+
+    /// AF-P3-b spec 1: the global keyboard accelerators, registered once per
+    /// frame exactly like [`Self::zoom_shortcuts`]. The key rules live in the
+    /// pure [`dispatch_accelerator`]; this method consumes the key events,
+    /// applies the SAME command and enable/busy guards as the top-bar buttons
+    /// (Scan = `!scanning`, Check = `!checking`, Update all = updates present -
+    /// enrichment/check runs set those flags, matching the disabled buttons),
+    /// and switches tabs. Inert while a modal dialog is open: the keys belong
+    /// to the dialog (Escape/Enter), so nothing is consumed there.
+    pub fn accelerators(&mut self, ctx: &egui::Context) {
+        if self.modal_open() {
+            return;
+        }
+        // (required modifiers, egui key, accelerator key); consumed on a match
+        // so a recognized accelerator never leaks to a focused text field.
+        let cmd = egui::Modifiers::COMMAND;
+        let patterns: [(egui::Modifiers, egui::Key, KeyMods, AccelKey); 9] = [
+            (
+                cmd | egui::Modifiers::SHIFT,
+                egui::Key::U,
+                KeyMods {
+                    command: true,
+                    shift: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::U,
+            ),
+            (
+                cmd,
+                egui::Key::U,
+                KeyMods {
+                    command: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::U,
+            ),
+            (
+                cmd,
+                egui::Key::R,
+                KeyMods {
+                    command: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::R,
+            ),
+            (
+                egui::Modifiers::NONE,
+                egui::Key::F5,
+                KeyMods::NONE,
+                AccelKey::F5,
+            ),
+            (
+                egui::Modifiers::ALT,
+                egui::Key::Num1,
+                KeyMods {
+                    alt: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::Num(1),
+            ),
+            (
+                egui::Modifiers::ALT,
+                egui::Key::Num2,
+                KeyMods {
+                    alt: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::Num(2),
+            ),
+            (
+                egui::Modifiers::ALT,
+                egui::Key::Num3,
+                KeyMods {
+                    alt: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::Num(3),
+            ),
+            (
+                egui::Modifiers::ALT,
+                egui::Key::Num4,
+                KeyMods {
+                    alt: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::Num(4),
+            ),
+            (
+                cmd,
+                egui::Key::Tab,
+                KeyMods {
+                    command: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::Tab,
+            ),
+        ];
+        let hit = ctx.input_mut(|i| {
+            for (m, k, mods, akey) in &patterns {
+                if i.consume_key(*m, *k) {
+                    return Some((*mods, *akey));
+                }
+            }
+            None
+        });
+        let Some((mods, akey)) = hit else { return };
+        // modal_open was checked before consuming; the pure fn owns the table
+        let Some(accel) = dispatch_accelerator(mods, akey, false) else {
+            return;
+        };
+        match accel {
+            Accel::Tab(t) => self.tab = t,
+            Accel::Cycle => self.tab = next_tab(self.tab),
+            Accel::Rescan => {
+                if !self.scanning {
+                    self.scanning = true;
+                    self.send(Cmd::Rescan);
+                }
+            }
+            Accel::Check => {
+                if !self.checking {
+                    self.checking = true;
+                    self.send(Cmd::Check);
+                }
+            }
+            Accel::ApplyAll => {
+                if !self.updates.is_empty() {
+                    self.send(Cmd::ApplyAll);
+                }
+            }
+        }
+    }
+
     /// Ctrl+= / Ctrl+- live zoom, persisted through the worker.
     pub fn zoom_shortcuts(&mut self, ctx: &egui::Context) {
         let delta = ctx.input_mut(|i| {
@@ -1599,6 +1848,8 @@ impl eframe::App for AppGui {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.zoom_shortcuts(&ui.ctx().clone());
+        // AF-P3-b spec 1: global accelerators, once per frame like the zoom keys
+        self.accelerators(&ui.ctx().clone());
         self.worker_banner(ui);
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
@@ -1787,5 +2038,130 @@ mod enrich_ui_tests {
         assert_eq!(ui.header_text().as_deref(), Some("Enriching 300 / 300"));
         ui.finish();
         assert!(!ui.checking);
+    }
+}
+
+/// AF-P3-b spec 1: the accelerator table, pure and headless (the egui layer
+/// is a thin translator; every rule the spec names is covered here).
+#[cfg(test)]
+mod accel_tests {
+    use super::{dispatch_accelerator, next_tab, Accel, AccelKey, KeyMods, Tab};
+
+    fn m(command: bool, ctrl: bool, alt: bool, shift: bool) -> KeyMods {
+        KeyMods {
+            command,
+            ctrl,
+            alt,
+            shift,
+        }
+    }
+
+    #[test]
+    fn alt_digits_select_the_tabs_in_bar_order() {
+        assert_eq!(
+            dispatch_accelerator(m(false, false, true, false), AccelKey::Num(1), false),
+            Some(Accel::Tab(Tab::Addons))
+        );
+        assert_eq!(
+            dispatch_accelerator(m(false, false, true, false), AccelKey::Num(2), false),
+            Some(Accel::Tab(Tab::Discover))
+        );
+        assert_eq!(
+            dispatch_accelerator(m(false, false, true, false), AccelKey::Num(3), false),
+            Some(Accel::Tab(Tab::Settings))
+        );
+        assert_eq!(
+            dispatch_accelerator(m(false, false, true, false), AccelKey::Num(4), false),
+            Some(Accel::Tab(Tab::Log))
+        );
+        // 0 and 5 are not tabs; bare digits never select
+        assert_eq!(
+            dispatch_accelerator(m(false, false, true, false), AccelKey::Num(0), false),
+            None
+        );
+        assert_eq!(
+            dispatch_accelerator(KeyMods::NONE, AccelKey::Num(2), false),
+            None
+        );
+        // Ctrl+Alt+2 is not the shortcut (exact modifiers)
+        assert_eq!(
+            dispatch_accelerator(m(false, true, true, false), AccelKey::Num(2), false),
+            None
+        );
+    }
+
+    #[test]
+    fn command_tab_cycles_in_bar_order() {
+        assert_eq!(
+            dispatch_accelerator(m(true, false, false, false), AccelKey::Tab, false),
+            Some(Accel::Cycle)
+        );
+        // Shift+Ctrl+Tab is the reverse-navigation convention: not bound here
+        assert_eq!(
+            dispatch_accelerator(m(true, false, false, true), AccelKey::Tab, false),
+            None
+        );
+        assert_eq!(next_tab(Tab::Addons), Tab::Discover);
+        assert_eq!(next_tab(Tab::Discover), Tab::Settings);
+        assert_eq!(next_tab(Tab::Settings), Tab::Log);
+        assert_eq!(next_tab(Tab::Log), Tab::Addons, "the cycle wraps");
+    }
+
+    #[test]
+    fn scan_check_update_all_dispatch_their_accelerators() {
+        // Scan: F5 and Ctrl/Cmd+R (the same Cmds as the top-bar buttons)
+        assert_eq!(
+            dispatch_accelerator(KeyMods::NONE, AccelKey::F5, false),
+            Some(Accel::Rescan)
+        );
+        assert_eq!(
+            dispatch_accelerator(m(true, false, false, false), AccelKey::R, false),
+            Some(Accel::Rescan)
+        );
+        // Check: Ctrl/Cmd+U
+        assert_eq!(
+            dispatch_accelerator(m(true, false, false, false), AccelKey::U, false),
+            Some(Accel::Check)
+        );
+        // Update-all: Ctrl/Cmd+Shift+U
+        assert_eq!(
+            dispatch_accelerator(m(true, false, false, true), AccelKey::U, false),
+            Some(Accel::ApplyAll)
+        );
+        // Alt+F5 / Ctrl+F5 are not F5 (exact modifiers)
+        assert_eq!(
+            dispatch_accelerator(m(false, false, true, false), AccelKey::F5, false),
+            None
+        );
+        // plain U / R type as text
+        assert_eq!(
+            dispatch_accelerator(KeyMods::NONE, AccelKey::U, false),
+            None
+        );
+        assert_eq!(
+            dispatch_accelerator(KeyMods::NONE, AccelKey::R, false),
+            None
+        );
+    }
+
+    #[test]
+    fn accelerators_are_inert_while_a_modal_dialog_is_open() {
+        // Every accelerator, with a modal open: None (Escape/Enter belong to
+        // the dialog; the egui layer consumes nothing in that state).
+        let cases = [
+            (m(false, false, true, false), AccelKey::Num(1)),
+            (m(true, false, false, false), AccelKey::Tab),
+            (KeyMods::NONE, AccelKey::F5),
+            (m(true, false, false, false), AccelKey::R),
+            (m(true, false, false, false), AccelKey::U),
+            (m(true, false, false, true), AccelKey::U),
+        ];
+        for (mods, key) in cases {
+            assert_eq!(
+                dispatch_accelerator(mods, key, true),
+                None,
+                "modal open must inert {key:?}"
+            );
+        }
     }
 }
