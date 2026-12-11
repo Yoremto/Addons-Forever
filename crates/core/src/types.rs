@@ -352,13 +352,20 @@ pub trait Provider: Send + Sync {
     }
 }
 
-/// Generic file selection: compatible flavor, channel, newest date then highest version.
+/// Generic file selection: compatible flavor, channel, newest version then
+/// newest date. AF-IMP4 O-1: version-newness is the primary key and the
+/// publish date only breaks ties — a hotfix published later on an OLD line
+/// (1.1.1, date 300) must never outrank the newest release (1.2.0, date 200)
+/// and offer a downgrade as an "update". The key is the digits-only
+/// `version_key` (flavor-suffix-blind: tag `v1.0-forever` keys `[1,0]`),
+/// which is enough to order release lines; the full comparator (`version_cmp`,
+/// letter tags included) drives update-needed, not the ranking key.
 pub fn pick_generic(meta: &RemoteMeta, sel: &FileSelect) -> Option<RemoteFile> {
     let best = |files: &[&RemoteFile]| -> Option<RemoteFile> {
         files
             .iter()
             .copied()
-            .max_by_key(|f| (f.date.unwrap_or(0), crate::util::version_key(&f.version)))
+            .max_by_key(|f| (crate::util::version_key(&f.version), f.date.unwrap_or(0)))
             .cloned()
     };
     let candidates: Vec<&RemoteFile> = meta
