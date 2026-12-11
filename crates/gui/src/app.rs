@@ -356,6 +356,58 @@ fn key_activation_fires(resp: &egui::Response, outcome: &str) -> bool {
     keyboard_activated && outcome == "apply"
 }
 
+/// AF-P3-b spec 6: tray mode announces itself. Minimize-to-tray was invisible
+/// (no notification, and on Linux - where the tray is not linked - the
+/// configured close-to-tray silently quit the app). Pure one-shot transitions,
+/// unit-tested headless; AppGui owns the instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayUi {
+    /// the tray-mode toast has been shown this session (one-shot)
+    tray_announced: bool,
+    /// the "tray not available" notice has been shown this session (one-shot)
+    no_tray_announced: bool,
+    /// the tray tooltip currently says "running in the tray"
+    pub tooltip_in_tray: bool,
+}
+
+pub const TRAY_MINIMIZED_TOAST: &str =
+    "Addons Forever is running in the tray. Use the tray icon menu to restore or Quit.";
+pub const NO_TRAY_CLOSE_TOAST: &str =
+    "System tray is not available on this platform; closing quits the app.";
+pub const TRAY_TOOLTIP_TRAY: &str = "Addons Forever - running in the tray";
+pub const TRAY_TOOLTIP_NORMAL: &str = "Addons Forever - WoW: Forever addon manager";
+
+impl TrayUi {
+    /// Minimized to the tray: Some(toast) on the FIRST minimize in a session,
+    /// None afterwards. The tooltip switches to the tray text (call site).
+    pub fn on_minimize(&mut self) -> Option<&'static str> {
+        self.tooltip_in_tray = true;
+        if self.tray_announced {
+            return None;
+        }
+        self.tray_announced = true;
+        Some(TRAY_MINIMIZED_TOAST)
+    }
+
+    /// Restored from the tray: true when the tooltip must be restored (the
+    /// session toast is NOT re-armed - "first minimize" is the spec).
+    pub fn on_restore(&mut self) -> bool {
+        let was = self.tooltip_in_tray;
+        self.tooltip_in_tray = false;
+        was
+    }
+
+    /// `minimize_to_tray` is on but this platform has no tray: the close must
+    /// QUIT (never cancel-close into invisibility) with a one-time notice.
+    pub fn on_close_without_tray(&mut self) -> Option<&'static str> {
+        if self.no_tray_announced {
+            return None;
+        }
+        self.no_tray_announced = true;
+        Some(NO_TRAY_CLOSE_TOAST)
+    }
+}
+
 pub struct AppGui {
     pub cfg: Arc<AppConfig>,
     pub data_dir: PathBuf,
@@ -438,6 +490,8 @@ pub struct AppGui {
     window_title: String,
 
     pub tray: Option<crate::tray::TrayCtl>,
+    /// AF-P3-b spec 6: the tray one-shot announcement state (pure model)
+    pub tray_ui: TrayUi,
     /// AF-IMP-1: worker liveness. `worker_dead` carries the banner text; the
     /// flag is the worker thread's own exit signal, so a crashed worker shows
     /// a banner instead of silently ignoring every button.
@@ -542,6 +596,7 @@ impl AppGui {
             addons_cols: Vec::new(),
             discover_cols: Vec::new(),
             tray: None,
+            tray_ui: TrayUi::default(),
             worker_alive: worker.alive,
             worker_dead: None,
             rows: Default::default(),
@@ -1946,7 +2001,13 @@ impl eframe::App for AppGui {
 
         if let Some(tray) = &self.tray {
             match tray.pump() {
-                crate::tray::TrayAction::Show => self.show_window(ctx),
+                crate::tray::TrayAction::Show => {
+                    self.show_window(ctx);
+                    // AF-P3-b spec 6: restore the normal tooltip from the tray one
+                    if self.tray_ui.on_restore() {
+                        tray.set_tooltip(TRAY_TOOLTIP_NORMAL);
+                    }
+                }
                 crate::tray::TrayAction::Check => self.send(Cmd::Check),
                 crate::tray::TrayAction::Quit => {
                     self.quit = true;
@@ -1964,6 +2025,28 @@ impl eframe::App for AppGui {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // AF-P3-b spec 6: tray mode announces itself - a one-time toast
+            // (recorded in the Log, so it is readable on restore) plus the
+            // tray tooltip change on Windows/macOS.
+            if let Some(msg) = self.tray_ui.on_minimize() {
+                self.push_log(msg);
+                self.toast = Some((msg.to_string(), std::time::Instant::now()));
+            }
+            if let Some(tray) = &self.tray {
+                tray.set_tooltip(TRAY_TOOLTIP_TRAY);
+            }
+        }
+        // AF-P3-b spec 6: `minimize_to_tray` on a platform WITHOUT a tray
+        // (Linux: setup fails, tray.rs) must never cancel-close into
+        // invisibility: the close quits, announced once.
+        if !self.quit
+            && self.tray.is_none()
+            && self.cfg.ui.minimize_to_tray
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            if let Some(msg) = self.tray_ui.on_close_without_tray() {
+                self.push_log(msg);
+            }
         }
 
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
@@ -2164,6 +2247,49 @@ mod enrich_ui_tests {
         assert_eq!(ui.header_text().as_deref(), Some("Enriching 300 / 300"));
         ui.finish();
         assert!(!ui.checking);
+    }
+}
+
+/// AF-P3-b spec 6: the tray announcement one-shots, pure.
+#[cfg(test)]
+mod tray_tests {
+    use super::{
+        TrayUi, NO_TRAY_CLOSE_TOAST, TRAY_MINIMIZED_TOAST, TRAY_TOOLTIP_NORMAL, TRAY_TOOLTIP_TRAY,
+    };
+
+    #[test]
+    fn first_minimize_announces_once_per_session() {
+        let mut t = TrayUi::default();
+        assert_eq!(t.on_minimize(), Some(TRAY_MINIMIZED_TOAST));
+        assert!(t.tooltip_in_tray, "the tooltip switches to the tray text");
+        // restore: the tooltip flips back exactly when it was in tray mode
+        assert!(t.on_restore());
+        assert!(!t.tooltip_in_tray);
+        assert!(!t.on_restore(), "a redundant restore changes no tooltip");
+        // second and later minimizes: the tooltip moves, the toast does not
+        assert_eq!(t.on_minimize(), None);
+        assert!(t.on_restore());
+        assert_eq!(t.on_minimize(), None);
+    }
+
+    #[test]
+    fn no_tray_notice_is_a_one_shot_and_names_the_behavior() {
+        let mut t = TrayUi::default();
+        assert_eq!(t.on_close_without_tray(), Some(NO_TRAY_CLOSE_TOAST));
+        assert_eq!(t.on_close_without_tray(), None);
+        assert_eq!(t.on_close_without_tray(), None);
+        // the text states what happens (closing quits) - not a silent close
+        let msg = NO_TRAY_CLOSE_TOAST;
+        assert!(
+            msg.contains("not available") && msg.contains("quits"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn tooltip_texts_are_distinct() {
+        assert_ne!(TRAY_TOOLTIP_TRAY, TRAY_TOOLTIP_NORMAL);
+        assert!(TRAY_TOOLTIP_TRAY.contains("tray"));
     }
 }
 
