@@ -2673,6 +2673,91 @@ mod tests {
         AppCtx::new(std::sync::Arc::new(AppConfig::default()), "test")
     }
 
+    /// AF-FIX V-2 regression: the FIRST-EVER hint binding for a folder (the
+    /// bootstrap insert in `merge_hints`) must replace `cfg` so the next
+    /// `persist_cfg` writes the `[hint]` sections. Red on the base tree: only
+    /// the existing-entry-differs branch sets `changed`, so a warm-start hint
+    /// cache is written-then-lost every session.
+    #[test]
+    fn merge_hints_persists_first_ever_bindings() {
+        use addons_forever_core::types::{RemoteMeta, ScanMatch};
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+        let (ev, _ev_rx) = mpsc::unbounded_channel::<Ev>();
+        let (watcher_tx, watcher_rx) = mpsc::unbounded_channel::<()>();
+        let shell = |provider: ProviderKind, id: &str| RemoteMeta {
+            provider,
+            external_id: id.into(),
+            name: id.into(),
+            author: None,
+            site_url: None,
+            repo_url: None,
+            description: None,
+            icon_url: None,
+            downloads: None,
+            updated_at: None,
+            files: vec![],
+        };
+        let cfg = Arc::new(AppConfig::default()); // no [hint] sections
+        let mut w = Worker {
+            ev,
+            cmd_tx,
+            ctx: AppCtx::new(cfg.clone(), "test"),
+            cfg,
+            data_dir: std::env::temp_dir(),
+            store: StateStore::default(),
+            gen: 0,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            jobs_running: 0,
+            pending_folders: Vec::new(),
+            startup_check_armed: false,
+            pending_check_auto_apply: false,
+            apply_all_pending: None,
+            test_providers: Vec::new(),
+            flavor_cache: Default::default(),
+            dirty: Default::default(),
+            removed: Default::default(),
+            dialogs: Arc::new(RfdDialogs),
+            clipboard: Arc::new(ArboardClipboard),
+            _watcher: None,
+            watcher_tx,
+            watcher_rx,
+        };
+        let report = scan::ScanReport {
+            matched: vec![
+                ScanMatch {
+                    provider: ProviderKind::Curse,
+                    external_id: "2382".into(),
+                    folders: vec!["Details".into()],
+                    meta: shell(ProviderKind::Curse, "2382"),
+                    installed_version: Some("1.0.0".into()),
+                },
+                // the Zip pseudo-addon must never become a hint (unchanged rule)
+                ScanMatch {
+                    provider: ProviderKind::Zip,
+                    external_id: "local:Junk".into(),
+                    folders: vec!["Junk".into()],
+                    meta: shell(ProviderKind::Zip, "local:Junk"),
+                    installed_version: None,
+                },
+            ],
+            unmatched: vec![],
+            scanned_at: 1_700_000_000,
+            folder_sizes: Default::default(),
+        };
+        w.merge_hints(&report);
+        assert_eq!(
+            w.cfg.hints.len(),
+            1,
+            "AF-FIX V-2: a bootstrap hint binding must land in cfg (and be persisted)"
+        );
+        let h = &w.cfg.hints["Details"];
+        assert_eq!((h.provider, h.external_id.as_str()), (ProviderKind::Curse, "2382"));
+        assert!(
+            !w.cfg.hints.contains_key("Junk"),
+            "Zip pseudo-addons are not a remote source to hint"
+        );
+    }
+
     #[test]
     fn apply_ui_config_updates_only_the_ui_section() {
         let mut cfg = AppConfig::default();
@@ -2955,6 +3040,7 @@ mod tests {
 /// concurrently" are far apart in time.
 #[cfg(test)]
 mod startup_profile {
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -2963,12 +3049,15 @@ mod startup_profile {
     use addons_forever_core::config::AppConfig;
     use addons_forever_core::fixture;
     use addons_forever_core::flavor::Flavor;
+    use addons_forever_core::types::ProviderKind;
 
     use super::{run_inner, Cmd, Ev};
 
     struct Harness {
         cmd_tx: mpsc::UnboundedSender<Cmd>,
         ev_rx: mpsc::UnboundedReceiver<Ev>,
+        /// The worker's data dir: where the ini lives (`AppConfig::config_path`).
+        data_dir: PathBuf,
         _tmp: tempfile::TempDir,
     }
 
@@ -3086,6 +3175,7 @@ mod startup_profile {
         Harness {
             cmd_tx,
             ev_rx,
+            data_dir,
             _tmp: tmp,
         }
     }
@@ -3276,6 +3366,58 @@ mod startup_profile {
             after, later,
             "no requests after Stop: {after:?} vs {later:?}"
         );
+    }
+
+    /// AF-FIX V-2 regression: enrichment of a first install (no hints yet)
+    /// must PERSIST the `[hint]` sections it produces: `merge_hints` replaces
+    /// cfg on the bootstrap insert, `save_state_full` -> `persist_cfg` writes
+    /// the ini, and the next startup loads the bindings back. Red on the base
+    /// tree: the bootstrap insert is never marked `changed`, cfg is not
+    /// replaced, and the warm-start hint cache is written-then-lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enrichment_persists_first_ever_hint_bindings() {
+        let (mut h, _counts) = boot_stubs(8, 3, 4_096, Duration::from_millis(1)).await;
+        let t0 = Instant::now();
+        let mut enriched = false;
+        while t0.elapsed() < Duration::from_secs(60) && !enriched {
+            tokio::select! {
+                ev = h.ev_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    if matches!(ev, Ev::EnrichDone { resolved: r, .. } if r > 0) {
+                        enriched = true;
+                    }
+                }
+            }
+        }
+        assert!(enriched, "enrichment settles with provider matches");
+        // `EnrichDone` is sent AFTER `merge_hints` + `save_state_full`, so the
+        // ini on disk already reflects what this session decided to remember.
+        let path = AppConfig::config_path(&h.data_dir);
+        let cfg = AppConfig::load(&path).expect("reload the ini the worker just saved");
+        assert!(
+            !cfg.hints.is_empty(),
+            "AF-FIX V-2: first-ever hint bindings must persist to the ini \
+             (bootstrap insert sets `changed`, cfg is replaced, `persist_cfg` writes)"
+        );
+        // The fixture's 8 folders are all claimed by the stub set (the
+        // buckets follow `fixture::Claim`), so every folder is remembered -
+        // bound to the provider that claimed it, with the scanned id.
+        assert_eq!(
+            cfg.hints.len(),
+            8,
+            "one `[hint <folder>]` section per scanned binding"
+        );
+        for (folder, hint) in &cfg.hints {
+            assert_ne!(
+                hint.provider,
+                ProviderKind::Zip,
+                "Zip pseudo-addons are not a remote source to hint"
+            );
+            assert_eq!(
+                hint.external_id, *folder,
+                "the saved binding is exactly what the scan produced (stub binds folder ids)"
+            );
+        }
     }
 
     /// The startup timeline table (offline). Baseline for AF-PERF.
