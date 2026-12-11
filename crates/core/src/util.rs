@@ -270,6 +270,53 @@ mod tests {
     }
 
     #[test]
+    fn version_key_saturates_overflowing_tokens() {
+        // AF-IMP4 O-2: `token.parse::<u64>()` FAILS on a digit run longer than
+        // u64, and the failed token was silently DROPPED - a positional shift,
+        // so a version carrying an absurd component keyed as a SHORTER one and
+        // collided with it. This feeds `pick_generic`, `file_rank` and the GUI
+        // sort keys. The token must saturate IN PLACE.
+        let huge = "9".repeat(21);
+        assert_eq!(
+            version_key(&format!("1.{huge}.2")),
+            vec![1, u64::MAX, 2],
+            "the overflowing token clamps at u64::MAX and keeps its POSITION"
+        );
+        assert_ne!(
+            version_key("1.2"),
+            version_key(&format!("1.{huge}.2")),
+            "`1.<21 digits>.2` must never key as `1.2`"
+        );
+        // the boundary: 19 nines (and u64::MAX itself, 20 digits) fit, and
+        // must NOT saturate
+        let fits = "9".repeat(19);
+        assert_eq!(
+            version_key(&format!("1.{fits}.2")),
+            vec![1, 9_999_999_999_999_999_999, 2],
+            "a 19-digit token fits u64: no clamp"
+        );
+        assert_eq!(
+            version_key(&format!("1.{}", u64::MAX)),
+            vec![1, u64::MAX],
+            "u64::MAX is the largest NON-saturating token"
+        );
+        assert_eq!(
+            version_key("99999999999999999999"),
+            vec![u64::MAX],
+            "20 nines overflows u64 and clamps"
+        );
+        assert_eq!(
+            version_key("9".repeat(40).as_str()),
+            vec![u64::MAX],
+            "a 40-digit run is ONE saturated token, not a dropped one"
+        );
+        // the documented non-numeric behavior is unchanged
+        assert_eq!(version_key("1.60.1-beta.2"), vec![1, 60, 1, 2]);
+        assert_eq!(version_key("v427.8"), vec![427, 8]);
+        assert!(version_key("").is_empty(), "empty in, empty out");
+    }
+
+    #[test]
     fn version_keys() {
         assert!(version_is_newer("1.60.2", "1.60.1"));
         assert!(version_is_newer("1.61", "1.60.9"));
