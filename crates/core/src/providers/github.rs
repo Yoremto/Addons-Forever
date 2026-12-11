@@ -444,8 +444,13 @@ fn select_releases(mut rels: Vec<GhRelease>) -> Vec<GhRelease> {
 /// Pick score: 0 = excluded (incompatible flavor), 1 = flavor-agnostic,
 /// 2 = explicitly labeled for `sel.flavor`. Retail prefers the no-client-suffix
 /// asset, so unlabeled files score 2 there (spec §2.2).
-/// Rank key: (score, date desc, stable-before-prerelease, version key).
-fn file_rank(f: &RemoteFile, sel: &FileSelect) -> Option<(u8, i64, u8, Vec<u64>)> {
+/// Rank key: (score, version key, stable-before-prerelease, date). AF-IMP4
+/// O-1: flavor compatibility stays primary, then **version-newness** — a
+/// later-dated hotfix on an old line must not outrank the newest release (the
+/// old date-first key offered a downgrade as an "update"). Publish date is the
+/// last tiebreak, after stable-before-prerelease. The key is the digits-only,
+/// flavor-suffix-blind `version_key`, adequate for ordering release lines.
+fn file_rank(f: &RemoteFile, sel: &FileSelect) -> Option<(u8, Vec<u64>, u8, i64)> {
     if f.channel > sel.channel {
         return None;
     }
@@ -463,9 +468,9 @@ fn file_rank(f: &RemoteFile, sel: &FileSelect) -> Option<(u8, i64, u8, Vec<u64>)
     let stable = if f.channel == Channel::Stable { 1 } else { 0 };
     Some((
         score,
-        f.date.unwrap_or(0),
-        stable,
         crate::util::version_key(&f.version),
+        stable,
+        f.date.unwrap_or(0),
     ))
 }
 
