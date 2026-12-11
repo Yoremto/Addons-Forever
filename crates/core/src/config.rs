@@ -188,7 +188,18 @@ pub struct UiSection {
     pub scan_on_start: bool,
     pub window_w: f32,
     pub window_h: f32,
+    /// AF-P3-b spec 7: the addons table sort (column index 0..=4, direction;
+    /// true = ascending). Persisted so the sort survives a restart.
+    pub sort_col: usize,
+    pub sort_dir: bool,
+    /// AF-P3-b spec 7: the Discover table sort, its own keys, same semantics.
+    pub discover_sort_col: usize,
+    pub discover_sort_dir: bool,
 }
+
+/// AF-P3-b spec 7: the addons table has 5 sortable columns (the Auto and
+/// Actions columns are not sortable); Discover has 5 as well.
+pub const UI_SORT_COL_MAX: usize = 4;
 
 impl Default for UiSection {
     fn default() -> Self {
@@ -199,6 +210,12 @@ impl Default for UiSection {
             scan_on_start: true,
             window_w: 1080.0,
             window_h: 680.0,
+            // the table defaults the GUI ships with: name A-Z ascending
+            sort_col: 0,
+            sort_dir: true,
+            // Discover defaults: most downloads first
+            discover_sort_col: 3,
+            discover_sort_dir: false,
         }
     }
 }
@@ -321,6 +338,15 @@ impl AppConfig {
         kv_bool(&mut s, "scan_on_start", self.ui.scan_on_start);
         kv(&mut s, "window_w", &self.ui.window_w.to_string());
         kv(&mut s, "window_h", &self.ui.window_h.to_string());
+        // AF-P3-b spec 7: table sort persistence (the GUI writes on header click).
+        kv(&mut s, "sort_col", &self.ui.sort_col.to_string());
+        kv_bool(&mut s, "sort_dir", self.ui.sort_dir);
+        kv(
+            &mut s,
+            "discover_sort_col",
+            &self.ui.discover_sort_col.to_string(),
+        );
+        kv_bool(&mut s, "discover_sort_dir", self.ui.discover_sort_dir);
         s.push('\n');
         for (key, o) in &self.addons {
             s.push_str(&format!("[addon {key}]\n"));
@@ -490,6 +516,28 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
         if let Some(v) = s.get("window_h").and_then(|v| v.trim().parse::<f32>().ok()) {
             cfg.ui.window_h = v.clamp(400.0, 8000.0);
         }
+        // AF-P3-b spec 7: persisted table sort. Absent keys leave the shipped
+        // defaults untouched; out-of-range columns clamp to a sortable column.
+        if let Some(v) = s
+            .get("sort_col")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            cfg.ui.sort_col = v.min(UI_SORT_COL_MAX);
+        }
+        cfg.ui.sort_dir = s
+            .get("sort_dir")
+            .map(|v| parse_bool(v, true))
+            .unwrap_or(true);
+        if let Some(v) = s
+            .get("discover_sort_col")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            cfg.ui.discover_sort_col = v.min(UI_SORT_COL_MAX);
+        }
+        cfg.ui.discover_sort_dir = s
+            .get("discover_sort_dir")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
     }
     for (name, s) in ini.iter() {
         // AF-PERF Phase 2: [hint <folder>] = a remembered per-folder source.
@@ -768,6 +816,55 @@ mod tests {
             60 * 24 * 30
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// AF-P3-b spec 7: the `[ui]` table-sort keys round-trip (save -> reload ->
+    /// same values), an old ini without the keys loads unchanged (shipped
+    /// defaults), and out-of-range columns clamp to a sortable column.
+    #[test]
+    fn ui_sort_keys_roundtrip_with_defaults_when_absent() {
+        // defaults: addons table name-ascending, Discover downloads-descending
+        let d = AppConfig::default().ui;
+        assert_eq!((d.sort_col, d.sort_dir), (0, true));
+        assert_eq!((d.discover_sort_col, d.discover_sort_dir), (3, false));
+
+        let mut cfg = AppConfig::default();
+        cfg.ui.sort_col = 4;
+        cfg.ui.sort_dir = false;
+        cfg.ui.discover_sort_col = 1;
+        cfg.ui.discover_sort_dir = true;
+        let ini = Ini::load_from_str_noescape(&cfg.to_ini_text()).unwrap();
+        let back = cfg_from_ini(&ini).unwrap();
+        assert_eq!(back.ui, cfg.ui, "sort round-trips through the ini text");
+
+        // file round-trip
+        let dir = std::env::temp_dir().join(format!("fa-cfg-sort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = AppConfig::config_path(&dir);
+        cfg.save(&p).unwrap();
+        assert_eq!(AppConfig::load(&p).unwrap().ui, cfg.ui);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // an ini WITHOUT the keys (every file written before this feature)
+        // loads the shipped defaults
+        let ini = Ini::load_from_str("[ui]\ntheme = dark\nscale = 1.25\n").unwrap();
+        let old = cfg_from_ini(&ini).unwrap();
+        assert_eq!(old.ui.theme, Theme::Dark, "the unchanged keys still parse");
+        assert_eq!(old.ui.sort_col, d.sort_col);
+        assert_eq!(old.ui.sort_dir, d.sort_dir);
+        assert_eq!(old.ui.discover_sort_col, d.discover_sort_col);
+        assert_eq!(old.ui.discover_sort_dir, d.discover_sort_dir);
+
+        // out-of-range columns clamp to the last sortable column
+        let ini = Ini::load_from_str("[ui]\nsort_col = 42\ndiscover_sort_col = 9\n").unwrap();
+        let c = cfg_from_ini(&ini).unwrap();
+        assert_eq!(c.ui.sort_col, UI_SORT_COL_MAX);
+        assert_eq!(c.ui.discover_sort_col, UI_SORT_COL_MAX);
+        // a garbage value is ignored (the shipped default stands), never panics
+        let ini = Ini::load_from_str("[ui]\nsort_col = abc\nsort_dir = yes\n").unwrap();
+        let c = cfg_from_ini(&ini).unwrap();
+        assert_eq!(c.ui.sort_col, d.sort_col);
+        assert!(c.ui.sort_dir);
     }
 
     /// AF-PERF Phase 2: bounded `[hint <folder>]` sections round-trip, keep a

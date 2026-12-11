@@ -75,6 +75,11 @@ pub enum Cmd {
         scale: Option<f32>,
         window_w: Option<f32>,
         window_h: Option<f32>,
+        /// AF-P3-b spec 7: the addons-table sort `(column, ascending)`, saved
+        /// on header click; the same command path as the other `[ui]` keys.
+        sort: Option<(usize, bool)>,
+        /// AF-P3-b spec 7: the Discover table sort, its own ini keys.
+        discover_sort: Option<(usize, bool)>,
     },
     /// Query the app release feed (no install).
     CheckAppUpdate,
@@ -1279,9 +1284,16 @@ impl Worker {
     /// AF-IMP-1: `[ui]` autosaves (window size, zoom) land on the worker's
     /// *current* config, so they can never drop `[addon ...]` sections the
     /// worker wrote after the UI snapshot was taken.
-    fn do_save_ui(&mut self, scale: Option<f32>, window_w: Option<f32>, window_h: Option<f32>) {
+    fn do_save_ui(
+        &mut self,
+        scale: Option<f32>,
+        window_w: Option<f32>,
+        window_h: Option<f32>,
+        sort: Option<(usize, bool)>,
+        discover_sort: Option<(usize, bool)>,
+    ) {
         let mut c = (*self.cfg).clone();
-        if apply_ui_config(&mut c, scale, window_w, window_h) {
+        if apply_ui_config(&mut c, scale, window_w, window_h, sort, discover_sort) {
             self.cfg = Arc::new(c.clone());
         }
         let path = addons_forever_core::config::AppConfig::config_path(&self.data_dir);
@@ -1650,6 +1662,8 @@ fn apply_ui_config(
     scale: Option<f32>,
     window_w: Option<f32>,
     window_h: Option<f32>,
+    sort: Option<(usize, bool)>,
+    discover_sort: Option<(usize, bool)>,
 ) -> bool {
     let mut changed = false;
     if let Some(s) = scale {
@@ -1670,6 +1684,23 @@ fn apply_ui_config(
         let h = h.clamp(400.0, 8000.0);
         if (cfg.ui.window_h - h).abs() > f32::EPSILON {
             cfg.ui.window_h = h;
+            changed = true;
+        }
+    }
+    // AF-P3-b spec 7: persisted table sorts (clamped like the ini parser).
+    if let Some((col, dir)) = sort {
+        let col = col.min(addons_forever_core::config::UI_SORT_COL_MAX);
+        if cfg.ui.sort_col != col || cfg.ui.sort_dir != dir {
+            cfg.ui.sort_col = col;
+            cfg.ui.sort_dir = dir;
+            changed = true;
+        }
+    }
+    if let Some((col, dir)) = discover_sort {
+        let col = col.min(addons_forever_core::config::UI_SORT_COL_MAX);
+        if cfg.ui.discover_sort_col != col || cfg.ui.discover_sort_dir != dir {
+            cfg.ui.discover_sort_col = col;
+            cfg.ui.discover_sort_dir = dir;
             changed = true;
         }
     }
@@ -2097,8 +2128,10 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
             scale,
             window_w,
             window_h,
+            sort,
+            discover_sort,
         } => {
-            w.do_save_ui(scale, window_w, window_h);
+            w.do_save_ui(scale, window_w, window_h, sort, discover_sort);
         }
         Cmd::CheckAppUpdate => w.do_check_app_update(true).await,
         Cmd::SelfUpdate => w.do_self_update(),
@@ -2337,7 +2370,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         let before = cfg.clone();
         assert!(
-            !apply_ui_config(&mut cfg, None, None, None),
+            !apply_ui_config(&mut cfg, None, None, None, None, None),
             "empty delta = no change"
         );
         assert_eq!(cfg, before);
@@ -2345,7 +2378,9 @@ mod tests {
             &mut cfg,
             Some(1.25),
             Some(900.0),
-            Some(600.0)
+            Some(600.0),
+            None,
+            None
         ));
         assert_eq!(cfg.ui.scale, 1.25);
         assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (900.0, 600.0));
@@ -2355,14 +2390,67 @@ mod tests {
             &mut cfg,
             Some(9.0),
             Some(-5.0),
-            Some(99000.0)
+            Some(99000.0),
+            None,
+            None
         ));
         assert_eq!(cfg.ui.scale, 2.5);
         assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (600.0, 8000.0));
         assert!(
-            !apply_ui_config(&mut cfg, Some(2.5), Some(600.0), Some(8000.0)),
+            !apply_ui_config(&mut cfg, Some(2.5), Some(600.0), Some(8000.0), None, None),
             "same values = no write"
         );
+    }
+
+    /// AF-P3-b spec 7: the sort deltas land in `[ui]`, clamp out-of-range
+    /// columns, and round-trip through the ini (save -> reload -> same).
+    #[test]
+    fn apply_ui_config_persists_the_table_sorts() {
+        use addons_forever_core::config::UI_SORT_COL_MAX;
+        let mut cfg = AppConfig::default();
+        assert!(apply_ui_config(
+            &mut cfg,
+            None,
+            None,
+            None,
+            Some((2, false)),
+            Some((1, true))
+        ));
+        assert_eq!((cfg.ui.sort_col, cfg.ui.sort_dir), (2, false));
+        assert_eq!(
+            (cfg.ui.discover_sort_col, cfg.ui.discover_sort_dir),
+            (1, true)
+        );
+        assert!(
+            !apply_ui_config(
+                &mut cfg,
+                None,
+                None,
+                None,
+                Some((2, false)),
+                Some((1, true))
+            ),
+            "same sort = no write"
+        );
+        // out-of-range column clamps to the last sortable column
+        assert!(apply_ui_config(
+            &mut cfg,
+            None,
+            None,
+            None,
+            Some((99, true)),
+            Some((99, false))
+        ));
+        assert_eq!(cfg.ui.sort_col, UI_SORT_COL_MAX);
+        assert_eq!(cfg.ui.discover_sort_col, UI_SORT_COL_MAX);
+        // round-trip: the saved ini reloads to the same values
+        let dir = std::env::temp_dir().join(format!("fa-uisort-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = AppConfig::config_path(&dir);
+        cfg.save(&p).unwrap();
+        let back = AppConfig::load(&p).unwrap();
+        assert_eq!(back.ui, cfg.ui, "sort survives the ini round-trip");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn row(key: &str, provider: &str, auto: bool) -> addons_forever_core::store::AddonState {
@@ -2508,7 +2596,9 @@ mod tests {
             &mut worker_cfg,
             None,
             Some(1200.0),
-            Some(700.0)
+            Some(700.0),
+            None,
+            None
         ));
         let tmp = tempfile::tempdir().unwrap();
         let path = addons_forever_core::config::AppConfig::config_path(tmp.path());
