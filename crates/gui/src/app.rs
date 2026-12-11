@@ -264,7 +264,8 @@ impl RemoveDialog {
     }
 
     /// Bulk variant over a selection, names resolved from the addon list.
-    pub fn bulk(selected: &std::collections::BTreeSet<String>, addons: &[AddonState]) -> Self {
+    /// AF-P3-c spec 4: takes BORROWED rows (the visible table rows).
+    pub fn bulk(selected: &std::collections::BTreeSet<String>, addons: &[&AddonState]) -> Self {
         RemoveDialog {
             targets: selected
                 .iter()
@@ -491,7 +492,13 @@ pub struct AppGui {
     rx: mpsc::UnboundedReceiver<Ev>,
 
     pub addons: Vec<AddonState>,
-    pub updates: Vec<String>, // keys with pending updates
+    pub updates: Vec<String>, // keys with pending updates (rendering ORDER)
+    /// AF-P3-c spec 5: mirror of `updates` for O(1) lookup. The Vec keeps the
+    /// update order (it feeds the Update column/badge and the "N update(s)"
+    /// count); the set is what the sort comparator and the row loop test.
+    /// Mutated ONLY together with `updates` via `set_updates` / `remove_update`
+    /// / `clear_updates` - the two sites that change the list.
+    pub updates_set: std::collections::HashSet<String>,
     /// AF-UX3a spec 2: multi-select set of addon keys (the row checkboxes).
     /// Rule (spec 4): the selection is pruned to the VISIBLE rows every time
     /// the Add-ons tab renders, i.e. selected rows that leave the visible set
@@ -510,6 +517,22 @@ pub struct AppGui {
     pub dep_dialog: Option<DepDialog>,
     /// "clipboard unavailable" hint after a failed Paste button press
     pub paste_note: Option<String>,
+    /// AF-P3-c spec 1/6: the dialog purpose whose native picker is currently
+    /// open on the blocking thread. The button renders the "pick open" state
+    /// and cannot double-open while `Some`; cleared by `Ev::DialogResult`.
+    pub dialog_open: Option<crate::worker::DialogPurpose>,
+    /// AF-P3-c spec 2: the field whose async clipboard read is in flight
+    /// (Paste button busy state); cleared by `Ev::ClipboardText`.
+    pub clipboard_busy: Option<crate::worker::ClipboardTarget>,
+    /// AF-P3-c spec 3: cached `autodetect_addons_dir` result for the Settings
+    /// preview line (`Some(None)` = computed, found nothing). Recomputed at
+    /// most on tab open / form flavor change / explicit rescan - never per
+    /// frame (the per-frame disk stat scan was the defect).
+    pub settings_autodetect: Option<Option<PathBuf>>,
+    /// AF-P3-c spec 3: the preview line must be (re)computed on next render.
+    pub autodetect_dirty: bool,
+    /// AF-P3-c spec 3: last rendered tab, the tab-open edge detector.
+    pub prev_tab: Tab,
     /// AF-UX3a spec 1: modal Remove confirmation (see [`RemoveDialog`]).
     pub remove_dialog: Option<RemoveDialog>,
     /// AF-P3-b spec 2: one-shot "a dialog just opened, give its safe default
@@ -626,6 +649,7 @@ impl AppGui {
             rx: worker.rx,
             addons: Vec::new(),
             updates: Vec::new(),
+            updates_set: std::collections::HashSet::new(),
             selection: Default::default(),
             tab: Tab::Addons,
             filter: String::new(),
@@ -644,6 +668,11 @@ impl AppGui {
             changelog: None,
             dep_dialog: None,
             paste_note: None,
+            dialog_open: None,
+            clipboard_busy: None,
+            settings_autodetect: None,
+            autodetect_dirty: true,
+            prev_tab: Tab::Addons,
             remove_dialog: None,
             dialog_focus_request: false,
             source_editor: None,
@@ -712,6 +741,102 @@ impl AppGui {
             self.logs.pop_front();
         }
         self.logs.push_back(line);
+    }
+
+    /// AF-P3-c spec 5: replace the update list (the ordered `Vec` feeds the
+    /// Update column/badge; the mirrored `HashSet` is the lookup). The two
+    /// structures are mutated ONLY through these three methods.
+    pub fn set_updates(&mut self, keys: Vec<String>) {
+        self.updates_set = keys.iter().cloned().collect();
+        self.updates = keys;
+    }
+
+    pub fn remove_update(&mut self, key: &str) {
+        if self.updates_set.remove(key) {
+            self.updates.retain(|k| k != key);
+        }
+    }
+
+    pub fn clear_updates(&mut self) {
+        self.updates.clear();
+        self.updates_set.clear();
+    }
+
+    /// AF-P3-c spec 5: the event-path display sort, O(n log n) with the key
+    /// computed ONCE per row (the old comparator ran `updates.contains` - a
+    /// linear scan - and a fresh `to_lowercase` per COMPARISON). Rows with a
+    /// pending update lead, then name A-Z: same semantics as the baseline
+    /// comparator (parity-tested in `p3c_sort_tests`).
+    pub fn sort_for_display(rows: &mut [AddonState], updates: &std::collections::HashSet<String>) {
+        rows.sort_by_cached_key(|a| display_sort_key(a, updates));
+    }
+
+    /// AF-P3-c spec 1/6: file-dialog results land here - the picker itself
+    /// ran on the worker's blocking thread, the UI just applies the outcome.
+    fn on_dialog_result(
+        &mut self,
+        purpose: crate::worker::DialogPurpose,
+        outcome: crate::worker::DialogOutcome,
+    ) {
+        if self.dialog_open.as_ref() == Some(&purpose) {
+            self.dialog_open = None;
+        }
+        use crate::worker::{DialogOutcome as O, DialogPurpose as P};
+        match (purpose, outcome) {
+            (P::BrowseAddonsDir, O::Picked(p)) => {
+                if let Some(f) = &mut self.settings_form {
+                    f.app.addons_dir = Some(p.display().to_string());
+                }
+                self.autodetect_dirty = true;
+                self.push_log(format!(
+                    "AddOns folder picked: {} - press Save settings",
+                    p.display()
+                ));
+            }
+            (P::ExportAddons, O::Picked(p)) => self.send(Cmd::ExportAddons(p)),
+            (P::ImportAddons, O::Picked(p)) => self.send(Cmd::ImportAddons(p)),
+            (P::SaveLog { .. }, O::Wrote(p)) => {
+                self.push_log(format!("log saved to {}", p.display()))
+            }
+            (P::SaveLog { .. }, O::WriteFailed(e)) => {
+                self.push_log(format!("log save failed: {e}"))
+            }
+            // Cancelled / no-op outcomes: the button simply becomes live again.
+            _ => {}
+        }
+    }
+
+    /// AF-P3-c spec 2: the async clipboard result fills the field that asked.
+    fn on_clipboard_text(
+        &mut self,
+        target: crate::worker::ClipboardTarget,
+        result: Result<String, String>,
+    ) {
+        self.clipboard_busy = None;
+        use crate::worker::ClipboardTarget as T;
+        match (target, result) {
+            (T::DiscoverUrl, Ok(text)) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    self.paste_note = Some("clipboard is empty".into());
+                } else {
+                    self.discover.url.push_str(&text);
+                    self.paste_note = None;
+                }
+            }
+            (T::SettingsDir, Ok(text)) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    self.paste_note = Some("clipboard is empty".into());
+                } else {
+                    if let Some(f) = &mut self.settings_form {
+                        f.app.addons_dir = Some(text);
+                    }
+                    self.paste_note = None;
+                }
+            }
+            (_, Err(e)) => self.paste_note = Some(format!("clipboard unavailable: {e}")),
+        }
     }
 
     /// AF-UX3b spec 5: seconds on the row-state clock (monotonic, local to
@@ -795,15 +920,22 @@ impl AppGui {
 
     fn handle_event(&mut self, ev: Ev) {
         match ev {
-            Ev::State { addons } => {
+            Ev::StateFull { addons } => {
                 let mut addons = addons;
-                addons.sort_by(|a, b| {
-                    let pa = !self.updates.contains(&a.key);
-                    let pb = !self.updates.contains(&b.key);
-                    pb.cmp(&pa)
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                });
+                Self::sort_for_display(&mut addons, &self.updates_set);
                 self.addons = addons;
+            }
+            Ev::StatePatch { upsert, remove } => {
+                // AF-P3-c spec 4: apply the change set; the per-event work is
+                // O(patch + n log n) with cached keys, not O(store clone).
+                apply_state_patch(&mut self.addons, upsert, remove);
+                Self::sort_for_display(&mut self.addons, &self.updates_set);
+            }
+            Ev::DialogResult { purpose, outcome } => {
+                self.on_dialog_result(purpose, outcome);
+            }
+            Ev::ClipboardText { target, result } => {
+                self.on_clipboard_text(target, result);
             }
             Ev::ScanProgress {
                 folder,
@@ -906,7 +1038,8 @@ impl AppGui {
                 // global update list and keep everything else.
                 let scoped = self.check_scope.take();
                 let keys: Vec<String> = updates.iter().map(|u| u.key.clone()).collect();
-                self.updates = match &scoped {
+                // AF-P3-c spec 5: set the ordered list + the lookup mirror together.
+                self.set_updates(match &scoped {
                     None => keys,
                     Some(scope) => {
                         let mut merged: Vec<String> = self
@@ -918,7 +1051,7 @@ impl AppGui {
                         merged.extend(keys.clone());
                         merged
                     }
-                };
+                });
                 // AF-18: the status bar's "up to date" only follows a clean
                 // check; a partial/offline one is reported truthfully
                 self.check_clean = !offline && failed.is_empty() && scoped.is_none();
@@ -969,8 +1102,8 @@ impl AppGui {
             Ev::InstallDone { key, name, version } => {
                 self.job = None;
                 self.busy.remove(&key);
-                self.updates.retain(|k| k != &key);
-                // AF-UX3b spec 5: success badge, self-dismissing after the TTL
+                self.remove_update(&key); // AF-P3-c spec 5: keep the mirror in sync
+                                          // AF-UX3b spec 5: success badge, self-dismissing after the TTL
                 self.rows.done(
                     &key,
                     format!("installed {}", version.as_deref().unwrap_or("?")),
@@ -1297,7 +1430,7 @@ impl AppGui {
                                 self.cfg = Arc::new(c);
                                 // the worker persists, restores that flavor's
                                 // list from cache and rescans
-                                self.updates.clear();
+                                self.clear_updates(); // AF-P3-c spec 5: both
                                 self.busy.clear();
                                 self.rows.clear(); // AF-UX3b: new flavor = new rows
                                 self.job = None;
@@ -1414,6 +1547,12 @@ impl AppGui {
     }
 
     pub fn render_tab(&mut self, ui: &mut egui::Ui) {
+        // AF-P3-c spec 3: entering the Settings tab is one of the three
+        // events that (re)compute the autodetect preview line.
+        if tab_switch_arms_autodetect(self.prev_tab, self.tab) {
+            self.autodetect_dirty = true;
+        }
+        self.prev_tab = self.tab;
         match self.tab {
             Tab::Addons => tabs::addons_tab(self, ui),
             Tab::Discover => tabs::discover_tab(self, ui),
@@ -1849,20 +1988,14 @@ impl AppGui {
         self.selection.retain(|k| visible.contains(k));
     }
 
-    pub fn addons_filtered(&self) -> Vec<AddonState> {
-        let f = self.filter.trim().to_lowercase();
-        let mut rows: Vec<AddonState> = self
-            .addons
-            .iter()
-            .filter(|a| {
-                f.is_empty()
-                    || a.name.to_lowercase().contains(&f)
-                    || a.folders.iter().any(|d| d.to_lowercase().contains(&f))
-            })
-            .cloned()
-            .collect();
-        crate::tabs::sort_addons(&mut rows, self.sort_col, self.sort_dir);
-        rows
+    /// AF-P3-c spec 4: BORROWED rows - the render path no longer deep-clones
+    /// every visible row every frame (the type is the test: `Vec<&AddonState>`
+    /// cannot compile against the old cloning body). The tab render path calls
+    /// the same shared core directly (it moves the store out for the egui
+    /// borrow model); this is the AppGui-side entry point the tests prove.
+    #[allow(dead_code)] // render entry point; `filter_addons` is the shared core
+    pub fn addons_filtered(&self) -> Vec<&AddonState> {
+        filter_addons(&self.addons, &self.filter, self.sort_col, self.sort_dir)
     }
 
     pub fn update_repo(&self) -> Option<String> {
@@ -1881,6 +2014,61 @@ pub fn fmt_ts(ts: i64) -> String {
     )
     .format("%H:%M")
     .to_string()
+}
+
+/// AF-P3-c spec 4: the borrowed filter+sort, extracted from `AppGui::addons_filtered`
+/// so the headless tests (and the frame-budget rig) drive the exact render path.
+pub fn filter_addons<'a>(
+    addons: &'a [AddonState],
+    filter: &str,
+    sort_col: usize,
+    sort_dir: bool,
+) -> Vec<&'a AddonState> {
+    let f = filter.trim().to_lowercase();
+    let mut rows: Vec<&AddonState> = addons
+        .iter()
+        .filter(|a| {
+            f.is_empty()
+                || a.name.to_lowercase().contains(&f)
+                || a.folders.iter().any(|d| d.to_lowercase().contains(&f))
+        })
+        .collect();
+    crate::tabs::sort_addons(&mut rows, sort_col, sort_dir);
+    rows
+}
+
+/// AF-P3-c spec 5: the display-sort key: rows with a pending update lead
+/// (`false < true` on the first element after inversion), then name A-Z.
+/// Computed ONCE per row per sort by `sort_by_cached_key`.
+pub fn display_sort_key(
+    a: &AddonState,
+    updates: &std::collections::HashSet<String>,
+) -> (bool, String) {
+    (!updates.contains(&a.key), a.name.to_lowercase())
+}
+
+/// AF-P3-c spec 3: the tab-open edge: entering Settings arms the preview.
+pub fn tab_switch_arms_autodetect(prev: Tab, cur: Tab) -> bool {
+    cur == Tab::Settings && prev != cur
+}
+
+/// AF-P3-c spec 4: apply a worker change set to the UI store. Upsert replaces
+/// by key (order-insensitive; the display sort runs after), remove drops keys.
+pub fn apply_state_patch(
+    addons: &mut Vec<AddonState>,
+    upsert: Vec<AddonState>,
+    remove: Vec<String>,
+) {
+    if !remove.is_empty() {
+        let rm: std::collections::HashSet<&String> = remove.iter().collect();
+        addons.retain(|a| !rm.contains(&&a.key));
+    }
+    for u in upsert {
+        match addons.iter_mut().position(|a| a.key == u.key) {
+            Some(i) => addons[i] = u,
+            None => addons.push(u),
+        }
+    }
 }
 
 /// AF-UX3b spec 5: `Ev::Failed` carries either an addon key (`provider:id`,

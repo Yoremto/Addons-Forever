@@ -9,7 +9,7 @@ use addons_forever_core::types::{Channel, ProviderKind};
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::{AppGui, Tab};
-use crate::worker::Cmd;
+use crate::worker::{ClipboardTarget, Cmd, DialogPurpose};
 
 /// Embedded artwork (docs/ART.md, assets/) — used for empty states, the update
 /// badge and the About banner.
@@ -52,9 +52,12 @@ enum Act {
     ConfirmUninstall(String, String),
 }
 
-pub fn sort_addons(rows: &mut [addons_forever_core::store::AddonState], col: usize, asc: bool) {
-    use addons_forever_core::store::AddonState;
-    fn versionish(a: &AddonState, available: bool) -> (Vec<u64>, String) {
+/// AF-P3-c spec 5: the per-column sort key, computed ONCE per row (was: a
+/// full `versionish()` version parse + lowercase String per side per
+/// COMPARISON - O(n log n) parses). Same ordering semantics as the baseline
+/// comparator (parity-tested over shuffled fixtures in `layout_tests`).
+pub fn addon_sort_key(a: &addons_forever_core::store::AddonState, col: usize) -> AddonSortKey {
+    let versionish = |available: bool| -> (Vec<u64>, String) {
         let v = if available {
             a.pending_update
                 .as_ref()
@@ -69,27 +72,60 @@ pub fn sort_addons(rows: &mut [addons_forever_core::store::AddonState], col: usi
         }
         .unwrap_or_default();
         (addons_forever_core::util::version_key(&v), v.to_lowercase())
+    };
+    match col {
+        1 => AddonSortKey::Version(versionish(false)),
+        2 => AddonSortKey::Version(versionish(true)),
+        3 => AddonSortKey::Size(a.size_bytes),
+        4 => AddonSortKey::Source(a.provider.as_str().to_string(), a.name.to_lowercase()),
+        _ => AddonSortKey::Name(a.name.to_lowercase()),
     }
-    rows.sort_by(|a, b| {
-        let ord = match col {
-            1 => versionish(a, false).cmp(&versionish(b, false)),
-            2 => versionish(a, true).cmp(&versionish(b, true)),
-            3 => a.size_bytes.cmp(&b.size_bytes),
-            4 => (a.provider.as_str(), a.name.to_lowercase())
-                .cmp(&(b.provider.as_str(), b.name.to_lowercase())),
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        };
-        if asc {
-            ord
-        } else {
-            ord.reverse()
-        }
-    });
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub enum AddonSortKey {
+    // variants never mix (one column per sort), declaration order is irrelevant
+    Name(String),
+    Version((Vec<u64>, String)),
+    Size(u64),
+    Source(String, String),
+}
+
+pub fn sort_addons(rows: &mut [&addons_forever_core::store::AddonState], col: usize, asc: bool) {
+    sort_addons_by_key(rows, asc, |a| addon_sort_key(a, col));
+}
+
+/// AF-P3-c spec 5/7: the cached-key sort core. `sort_by_cached_key` computes
+/// the key exactly once per row and the stable sort preserves the input order
+/// for equal keys - identical results to the old `sort_by` comparator. The
+/// key function is injected so the frame-budget rig can COUNT the key
+/// computations (the `perf.rs` request-count model, applied to sorting).
+pub fn sort_addons_by_key<K, F>(
+    rows: &mut [&addons_forever_core::store::AddonState],
+    asc: bool,
+    key: F,
+) where
+    K: Ord,
+    F: Fn(&addons_forever_core::store::AddonState) -> K,
+{
+    if asc {
+        rows.sort_by_cached_key(|a| key(a));
+    } else {
+        rows.sort_by_cached_key(|a| std::cmp::Reverse(key(a)));
+    }
 }
 
 pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
-    let rows = app.addons_filtered();
-    let updates = app.updates.clone();
+    // AF-P3-c spec 4: borrowed visible rows (the per-frame deep clone is
+    // gone). The store MOVES out of `app` for the render (no clone; the egui
+    // borrow model: `rows` borrows the vec, `app` stays mutable for the
+    // deferred-action pattern), and moves back at the end.
+    let addons = std::mem::take(&mut app.addons);
+    let rows = crate::app::filter_addons(&addons, &app.filter, app.sort_col, app.sort_dir);
+    let addon_rows = &addons;
+    // AF-P3-c spec 5: O(1) update lookup for the row loop (was: per-row
+    // linear scan over the ordered Vec).
+    let updates = app.updates_set.clone();
 
     // AF-UX3a spec 4: apply the selection-on-filter rule to the rows this
     // render shows (see [`AppGui::prune_selection`] for the exact semantics).
@@ -99,7 +135,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            if app.addons.is_empty() {
+            if addon_rows.is_empty() {
                 ui.add(art(ART_EMPTY_ADDONS, "bytes://empty-addons.png", 96.0, 96.0));
                 ui.add_space(6.0);
                 ui.heading("No addons tracked yet");
@@ -363,7 +399,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         })
         .body(|body| {
             body.rows(38.0, rows.len(), |mut row| {
-                let a = rows[row.index()].clone();
+                // AF-P3-c spec 4: the row is BORROWED (the per-visible-row,
+                // per-frame `AddonState` deep clone is gone; commands already
+                // take owned keys, built from the borrow below).
+                let a = rows[row.index()];
                 let has_update = updates.contains(&a.key);
                 // AF-P3-b spec 3: the row's accessible name, computed from the
                 // same data the cells render (one source of truth, pure fn).
@@ -375,7 +414,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     matches!(badge, Some(crate::rowstate::RowStatus::Failed { .. })),
                     matches!(badge, Some(crate::rowstate::RowStatus::Running { .. })),
                 );
-                let a11y_text = row_a11y_text(&a, a11y_status);
+                let a11y_text = row_a11y_text(a, a11y_status);
 
                 row.col(|ui| {
                     // AF-UX3a spec 2: the row checkbox is a plain multi-select
@@ -670,6 +709,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             app.sort_col = col;
             app.sort_dir = col != 0; // newest version first, name A-Z
         }
+        // (rows above borrowed `addons`; the store moves back below)
         // AF-P3-b spec 7: the header click is the persistence trigger. Same
         // worker path as every other `[ui]` autosave (the worker owns the ini).
         // Resizable column widths are deliberately NOT persisted: the
@@ -683,6 +723,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             discover_sort: None,
         });
     }
+    app.addons = addons; // AF-P3-c spec 4: the moved-out store returns
 }
 
 /// AF-UX3a spec 4: bulk toolbar height. The toolbar ALWAYS reserves this
@@ -750,11 +791,15 @@ pub fn filter_field_w(avail_after_buttons: f32) -> f32 {
 }
 
 /// AF-UX3a spec 4: "Update for selection" acts on the selected addons that
-/// have an available update.
-pub fn selection_update_keys(selected: &[String], updates: &[String]) -> Vec<String> {
+/// have an available update. AF-P3-c spec 5: membership over the `HashSet`
+/// mirror (was: linear scan per selected key).
+pub fn selection_update_keys(
+    selected: &[String],
+    updates: &std::collections::HashSet<String>,
+) -> Vec<String> {
     selected
         .iter()
-        .filter(|k| updates.contains(k))
+        .filter(|k| updates.contains(*k))
         .cloned()
         .collect()
 }
@@ -1245,20 +1290,23 @@ pub fn set_a11y_label(resp: &egui::Response, role: egui::Role, enabled: bool, la
     resp.widget_info(move || egui::WidgetInfo::labeled(role, enabled, label.clone()));
 }
 
-/// Clipboard read with a retry budget. egui's own Ctrl+V swallows the
-/// keypress silently when the OS clipboard is momentarily held by another
-/// process (clipboard managers, remote desktop agents); this button is the
-/// explicit, visible path and reports failure instead of doing nothing.
-fn clipboard_text() -> Result<String, String> {
-    let mut last = String::from("no clipboard access");
-    for _ in 0..12 {
-        match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-            Ok(text) => return Ok(text),
-            Err(e) => last = e.to_string(),
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+/// AF-P3-c spec 3: the Settings autodetect preview cache. The probe (real:
+/// `config::autodetect_addons_dir`, the candidate-root disk stat scan) runs
+/// ONLY when `dirty` is set - on tab open, form flavor change, or the Rescan
+/// press - never per frame. Pure + injected: the counting-wrapper test drives
+/// it with a counting fake probe (the "called <= 1 per tab-open / flavor
+/// change" assertion).
+pub fn autodetect_preview(
+    cache: &mut Option<Option<std::path::PathBuf>>,
+    dirty: &mut bool,
+    flavor: addons_forever_core::flavor::Flavor,
+    probe: &dyn Fn(addons_forever_core::flavor::Flavor) -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    if *dirty {
+        *cache = Some(probe(flavor));
+        *dirty = false;
     }
-    Err(last)
+    cache.clone().flatten()
 }
 
 pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
@@ -1328,27 +1376,26 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 cmds.push(Cmd::InstallUrl(d.url.trim().to_string()));
             }
         });
-        // the surrounding `d` borrow spans this row: the read is collected
-        // in the closure and applied to app.discover after it
-        let mut paste_res: Option<Result<String, String>> = None;
+        // AF-P3-c spec 2: Paste is async. Click -> Cmd::ClipboardRead ->
+        // the retry budget runs on a blocking task -> Ev::ClipboardText
+        // (AppGui::on_clipboard_text) fills `discover.url`. No sleep here.
         ui.horizontal(|ui| {
-            if ui.button("Paste").clicked() {
-                paste_res = Some(clipboard_text());
+            let busy = app.clipboard_busy == Some(ClipboardTarget::DiscoverUrl);
+            let lbl = if busy { "Paste\u{2026}" } else { "Paste" };
+            let btn = ui.add_enabled(!busy, egui::Button::new(lbl));
+            set_a11y_label(
+                &btn,
+                egui::Role::Button,
+                !busy,
+                "Paste an install URL".into(),
+            );
+            if btn.clicked() {
+                app.clipboard_busy = Some(ClipboardTarget::DiscoverUrl);
+                cmds.push(Cmd::ClipboardRead {
+                    target: ClipboardTarget::DiscoverUrl,
+                });
             }
         });
-        match paste_res {
-            Some(Ok(text)) => {
-                let text = text.trim().to_string();
-                if text.is_empty() {
-                    app.paste_note = Some("clipboard is empty".into());
-                } else {
-                    d.url.push_str(&text);
-                    app.paste_note = None;
-                }
-            }
-            Some(Err(e)) => app.paste_note = Some(format!("clipboard unavailable: {e}")),
-            None => {}
-        }
         if let Some(note) = &app.paste_note {
             ui.weak(egui::RichText::new(note.clone()).color(tone(ui, Tone::Warn)));
         }
@@ -1680,24 +1727,34 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 if r.changed() {
                     form.app.addons_dir = Some(dir_txt);
                 }
-                if ui.button("Browse...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        form.app.addons_dir = Some(dir.display().to_string());
-                    }
+                // AF-P3-c spec 1: the native folder picker used to run
+                // MODAL ON THE UI THREAD (rfd::FileDialog::pick_folder here).
+                // Now: click -> Cmd::Dialog -> RfdDialogs on the worker's
+                // blocking thread -> Ev::DialogResult fills the form field.
+                // The button shows the open state and cannot double-open.
+                let browse_open =
+                    app.dialog_open.as_ref() == Some(&DialogPurpose::BrowseAddonsDir);
+                let browse_lbl = if browse_open { "Browse\u{2026}" } else { "Browse..." };
+                let browse = ui.add_enabled(!browse_open, egui::Button::new(browse_lbl));
+                set_a11y_label(&browse, egui::Role::Button, !browse_open, "Browse for the AddOns folder".into());
+                if browse.clicked() {
+                    app.dialog_open = Some(DialogPurpose::BrowseAddonsDir);
+                    cmds.push(Cmd::Dialog {
+                        purpose: DialogPurpose::BrowseAddonsDir,
+                    });
                 }
-                if ui.button("Paste").clicked() {
-                    match clipboard_text() {
-                        Ok(text) => {
-                            let text = text.trim().to_string();
-                            if text.is_empty() {
-                                app.paste_note = Some("clipboard is empty".into());
-                            } else {
-                                form.app.addons_dir = Some(text);
-                                app.paste_note = None;
-                            }
-                        }
-                        Err(e) => app.paste_note = Some(format!("clipboard unavailable: {e}")),
-                    }
+                // AF-P3-c spec 2: clipboard read with the 12x10ms retry
+                // budget (was std::thread::sleep on the UI thread) ->
+                // Cmd::ClipboardRead, result arrives as Ev::ClipboardText.
+                let paste_open = app.clipboard_busy == Some(ClipboardTarget::SettingsDir);
+                let paste_lbl = if paste_open { "Paste\u{2026}" } else { "Paste" };
+                let paste = ui.add_enabled(!paste_open, egui::Button::new(paste_lbl));
+                set_a11y_label(&paste, egui::Role::Button, !paste_open, "Paste the AddOns folder path".into());
+                if paste.clicked() {
+                    app.clipboard_busy = Some(ClipboardTarget::SettingsDir);
+                    cmds.push(Cmd::ClipboardRead {
+                        target: ClipboardTarget::SettingsDir,
+                    });
                 }
                 if app.paste_note.is_some() && ui.button("dismiss").clicked() {
                     app.paste_note = None;
@@ -1726,26 +1783,46 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             ui.weak(
                                 egui::RichText::new("explicit path - NOT SAVED: press Save settings below")
                                     .color(tone(ui, Tone::Warn)),
-                            )
+                            );
                         } else {
-                            ui.weak("explicit path (used as-is)")
+                            ui.weak("explicit path (used as-is)");
                         }
                     }
                     (None, true) => {
-                        match addons_forever_core::config::autodetect_addons_dir(form.app.flavor) {
+                        // AF-P3-c spec 3: the disk stat scan runs at most on
+                        // (tab open / form flavor change / Rescan press),
+                        // cached in `app.settings_autodetect` - not per frame.
+                        let found = autodetect_preview(
+                            &mut app.settings_autodetect,
+                            &mut app.autodetect_dirty,
+                            form.app.flavor,
+                            &addons_forever_core::config::autodetect_addons_dir,
+                        );
+                        match found {
                             Some(p) => {
                                 let txt = format!("auto-detected: {}", p.display());
-                                ui.weak(txt)
+                                ui.weak(txt);
                             }
-                            None => ui.weak("nothing auto-detected on this system"),
+                            None => {
+                                ui.weak("nothing auto-detected on this system");
+                            }
+                        };
+                        let rescan = ui.small_button("Rescan");
+                        set_a11y_label(&rescan, egui::Role::Button, true, "Re-scan for the AddOns folder".into());
+                        if rescan.clicked() {
+                            app.autodetect_dirty = true;
                         }
                     }
-                    (None, false) => ui.weak("auto-detection off, set a path above"),
+                    (None, false) => {
+                        ui.weak("auto-detection off, set a path above");
+                    }
                 };
                 ui.label("");
                 ui.end_row();
 
                 ui.label("Edition (flavor)");
+                // AF-P3-c spec 3: a form flavor change arms the preview cache.
+                let flavor_before = form.app.flavor;
                 egui::ComboBox::from_id_salt("set-flavor")
                     .selected_text(form.app.flavor.label())
                     .show_ui(ui, |ui| {
@@ -1753,6 +1830,10 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             ui.selectable_value(&mut form.app.flavor, *f, f.label());
                         }
                     });
+                if form.app.flavor != flavor_before {
+                    app.settings_autodetect = None;
+                    app.autodetect_dirty = true;
+                }
                 ui.label(egui::RichText::new("Forever is the primary target; the engine is flavor-aware.").small().weak());
                 ui.end_row();
 
@@ -1919,21 +2000,30 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.heading("Portable setup");
             ui.horizontal(|ui| {
-                if ui.button("Export addon list...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_file_name("addons-forever-export.json")
-                        .save_file()
-                    {
-                        cmds.push(Cmd::ExportAddons(p));
-                    }
+                // AF-P3-c spec 1: the export/import pickers are off-thread
+                // (Cmd::Dialog; the chosen path comes back as Ev::DialogResult
+                // and is forwarded to Cmd::ExportAddons / Cmd::ImportAddons).
+                let export_open =
+                    app.dialog_open.as_ref() == Some(&DialogPurpose::ExportAddons);
+                let export_lbl = if export_open { "Export addon list\u{2026}" } else { "Export addon list..." };
+                let export = ui.add_enabled(!export_open, egui::Button::new(export_lbl));
+                set_a11y_label(&export, egui::Role::Button, !export_open, "Export the addon list to a JSON manifest".into());
+                if export.clicked() {
+                    app.dialog_open = Some(DialogPurpose::ExportAddons);
+                    cmds.push(Cmd::Dialog {
+                        purpose: DialogPurpose::ExportAddons,
+                    });
                 }
-                if ui.button("Import addon list...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Addons Forever export", &["json"])
-                        .pick_file()
-                    {
-                        cmds.push(Cmd::ImportAddons(p));
-                    }
+                let import_open =
+                    app.dialog_open.as_ref() == Some(&DialogPurpose::ImportAddons);
+                let import_lbl = if import_open { "Import addon list\u{2026}" } else { "Import addon list..." };
+                let import = ui.add_enabled(!import_open, egui::Button::new(import_lbl));
+                set_a11y_label(&import, egui::Role::Button, !import_open, "Import addons from a JSON manifest".into());
+                if import.clicked() {
+                    app.dialog_open = Some(DialogPurpose::ImportAddons);
+                    cmds.push(Cmd::Dialog {
+                        purpose: DialogPurpose::ImportAddons,
+                    });
                 }
             });
             ui.label(
@@ -1991,6 +2081,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 }
 
 pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
+    let mut cmds: Vec<Cmd> = Vec::new();
     ui.horizontal(|ui| {
         if ui.button("Clear").clicked() {
             app.logs.clear();
@@ -2001,17 +2092,28 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             ui.ctx().copy_text(text);
             app.push_log(format!("log copied to clipboard ({n} lines)"));
         }
-        if ui.button("Save log...").clicked() {
-            if let Some(p) = rfd::FileDialog::new()
-                .set_file_name("addons-forever-log.txt")
-                .save_file()
-            {
-                let text = app.logs.iter().cloned().collect::<Vec<_>>().join("\n");
-                match std::fs::write(&p, text) {
-                    Ok(()) => app.push_log(format!("log saved to {}", p.display())),
-                    Err(e) => app.push_log(format!("log save failed: {e}")),
-                }
-            }
+        // AF-P3-c specs 1/6: the save dialog AND the `std::fs::write` run on
+        // the SAME blocking task in the worker (Cmd::Dialog { SaveLog }); the
+        // result lands as Ev::DialogResult -> the Log lines above.
+        let save_open = matches!(app.dialog_open, Some(DialogPurpose::SaveLog { .. }));
+        let save_lbl = if save_open {
+            "Save log\u{2026}"
+        } else {
+            "Save log..."
+        };
+        let save = ui.add_enabled(!save_open, egui::Button::new(save_lbl));
+        set_a11y_label(
+            &save,
+            egui::Role::Button,
+            !save_open,
+            "Save the log to a text file".into(),
+        );
+        if save.clicked() {
+            let text = app.logs.iter().cloned().collect::<Vec<_>>().join("\n");
+            app.dialog_open = Some(DialogPurpose::SaveLog { text: text.clone() });
+            cmds.push(Cmd::Dialog {
+                purpose: DialogPurpose::SaveLog { text },
+            });
         }
         ui.weak(format!("{} lines", app.logs.len()));
     });
@@ -2041,6 +2143,9 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 }
             }
         });
+    for c in cmds {
+        app.send(c);
+    }
 }
 
 fn fmt_count(n: i64) -> String {
@@ -2169,20 +2274,22 @@ mod ux3a_tests {
     #[test]
     fn update_for_selection_targets_only_selected_with_updates() {
         let sel = ["k1".to_string(), "k3".to_string()];
-        let upd = ["k3".to_string(), "k9".to_string()];
+        let upd: std::collections::HashSet<String> =
+            ["k3".to_string(), "k9".to_string()].into_iter().collect();
         assert_eq!(
             selection_update_keys(&sel, &upd),
             vec!["k3".to_string()],
             "acts on exactly the selected addons that have an update"
         );
-        assert!(selection_update_keys(&sel, &[]).is_empty());
+        assert!(selection_update_keys(&sel, &std::collections::HashSet::new()).is_empty());
     }
 
     #[test]
     fn bulk_remove_dialog_and_clear_follow_the_selection() {
-        let addons = vec![addon_state("curse:1", "One"), addon_state("curse:2", "Two")];
+        let addons = [addon_state("curse:1", "One"), addon_state("curse:2", "Two")];
+        let refs: Vec<&_> = addons.iter().collect();
         let s = sel(&["curse:1", "curse:2"]);
-        assert_eq!(RemoveDialog::bulk(&s, &addons).targets.len(), 2);
+        assert_eq!(RemoveDialog::bulk(&s, &refs).targets.len(), 2);
         // Clear selection empties it (toolbar hides again at zero)
         let mut s2 = s.clone();
         s2.clear();
@@ -2206,12 +2313,13 @@ mod ux3a_tests {
         assert_eq!(d.targets.len(), 1);
 
         let selected = sel(&["curse:1", "curse:2"]);
-        let addons = vec![
+        let addons = [
             addon_state("curse:1", "One"),
             addon_state("curse:2", "Two"),
             addon_state("curse:3", "Three"),
         ];
-        let bulk = RemoveDialog::bulk(&selected, &addons);
+        let refs: Vec<&_> = addons.iter().collect();
+        let bulk = RemoveDialog::bulk(&selected, &refs);
         assert_eq!(
             bulk.targets,
             vec![
