@@ -1,7 +1,7 @@
 # Addons Forever
 
 An addon manager for World of Warcraft: Forever. One portable binary, written in Rust
-with [egui](https://github.com/emilk/egui).
+with [egui](https://github.com/emilk/egui). Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ![My Addons](docs/screenshots/addons.png)
 
