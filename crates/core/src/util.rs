@@ -102,36 +102,83 @@ pub fn strip_flavor_suffix(v: &str) -> String {
     out
 }
 
+/// Alphanumeric runs with the separator that follows each:
+/// `"1.0-rc1"` -> `[("1", '.'), ("0", '-'), ("rc1", None)]`. Keeps the
+/// separators (which the old `split` dropped) so the caller can tell a `.`
+/// core join from a `-`/`_`/space/`+` qualifier boundary.
+fn version_tokens(s: &str) -> Vec<(String, Option<char>)> {
+    let mut out: Vec<(String, Option<char>)> = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            out.push((std::mem::take(&mut cur), Some(c)));
+        }
+    }
+    if !cur.is_empty() {
+        out.push((cur, None));
+    }
+    out
+}
+
+/// Collapse everything after the core into the neutral `(0, "")` placeholder
+/// (a trailing `(0, "")` is exactly what the comparison pads with, so the
+/// qualifier never shifts the positional comparison).
+fn collapse_qualifier(out: &mut Vec<(u64, String)>, consumed_inclusive: usize, total: usize) {
+    if consumed_inclusive + 1 < total {
+        out.push((0, String::new()));
+    }
+}
+
 /// Split into `(number, letter-suffix)` segments: `"1.0.0d"` ->
 /// `[(1,""),(0,""),(0,"d")]`, so letter suffixes order (`d` > `c`).
+///
+/// AF-FIX V-1: only the leading dotted numeric core carries ordering data.
+/// The core is the maximal leading run of `digits[letter-suffix]` groups
+/// joined by `.`; the FIRST group may carry a leading letter tag (`v`,
+/// `ver`, a product word). The first non-`.` separator (`-`, `_`, space,
+/// `+`) ends the core, and a text-only segment ends it too. Everything from
+/// there on is a qualifier and collapses to the neutral `(0, "")`
+/// placeholder, so a digit-bearing qualifier can never expose its digits as
+/// a version number: `1.0.0-rc1` / `1.0.0-beta2` / `1.60.28-2-g6eb1eac`
+/// compare EQUAL to `1.0.0` / `1.60.28`, not greater (the documented rule:
+/// text after a number carries no ordering information).
 pub fn version_parts(v: &str) -> Vec<(u64, String)> {
-    let mut out = Vec::new();
-    let mut seen_number = false;
-    for seg in strip_flavor_suffix(v).split(|c: char| !c.is_ascii_alphanumeric()) {
-        if seg.is_empty() {
+    let toks = version_tokens(&strip_flavor_suffix(v));
+    let mut out: Vec<(u64, String)> = Vec::new();
+    let mut core_started = false;
+    for (i, (seg, sep)) in toks.iter().enumerate() {
+        let tag: String = seg
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        let rest = &seg[tag.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() && !core_started {
+            // text-only leading segment: a product-name prefix ("OpenMap
+            // v0.8.13", "Attune-Forever-v16001-45.zip") carries no ordering
+            // information and must not shift the positional comparison
             continue;
         }
-        // a leading letter prefix ("v1", "ver2") is a version tag, not
-        // ordering data
-        let num = seg.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        let digits: String = num.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            // text-only segment: a product-name prefix ("OpenMap v0.8.13")
-            // carries no ordering information and must not shift the
-            // positional comparison. Text after a number ("beta", a ".zip"
-            // file-name tail) also carries no ordering information: real
-            // published names use it for file naming, and ordering it
-            // produced false updates on identical versions
-            // ("16001-45" vs "Attune-Forever-v16001-45.zip" regression).
-            if !seen_number {
-                continue;
-            }
-            out.push((0, String::new()));
-            continue;
+        // A core group is `digits[letters]`; the leading letter tag is allowed
+        // only on the first group. A text-only segment, or a letters-tagged
+        // number after the core began, is a qualifier.
+        let is_core_group = !digits.is_empty() && (tag.is_empty() || !core_started);
+        if !is_core_group {
+            collapse_qualifier(&mut out, i, toks.len());
+            return out;
         }
-        seen_number = true;
-        let letters: String = num[digits.len()..].to_lowercase();
-        out.push((digits.parse::<u64>().unwrap_or(0), letters));
+        out.push((
+            digits.parse::<u64>().unwrap_or(0),
+            rest[digits.len()..].to_lowercase(),
+        ));
+        core_started = true;
+        if *sep != Some('.') {
+            // a non-`.` separator (or the end of the string) closes the core
+            collapse_qualifier(&mut out, i, toks.len());
+            return out;
+        }
     }
     out
 }
@@ -229,6 +276,8 @@ mod tests {
         assert!(!version_is_newer("1.6.0", "1.60.1"));
         assert!(version_is_newer("v1.5.1-forever", "1.5.0"));
         assert_eq!(version_key("v427.8"), vec![427, 8]);
+        // multi-digit components compare numerically, not lexically
+        assert!(version_is_newer("1.10.0", "1.9.9"));
         // letter suffixes order
         assert!(version_is_newer("1.0.0d", "1.0.0c"));
         assert!(version_is_newer("1.0.1", "1.0.0d"));
@@ -300,10 +349,16 @@ mod tests {
     #[test]
     fn digit_qualifier_suffixes_carry_no_ordering() {
         for q in ["rc1", "beta2", "alpha1", "dev3", "build5", "2-g6eb1eac"] {
-            assert_eq!(version_cmp(&format!("1.0.0-{q}"), "1.0.0"), std::cmp::Ordering::Equal,
-                "documented rule: text after a number carries no ordering");
-            assert_eq!(version_cmp("1.0.0", &format!("1.0.0-{q}")), std::cmp::Ordering::Equal,
-                "the qualifier carries no ordering, so neither side supersedes the other");
+            assert_eq!(
+                version_cmp(&format!("1.0.0-{q}"), "1.0.0"),
+                std::cmp::Ordering::Equal,
+                "documented rule: text after a number carries no ordering"
+            );
+            assert_eq!(
+                version_cmp("1.0.0", &format!("1.0.0-{q}")),
+                std::cmp::Ordering::Equal,
+                "the qualifier carries no ordering, so neither side supersedes the other"
+            );
         }
         // git-describe example from the plan
         assert_eq!(
@@ -315,6 +370,88 @@ mod tests {
             version_cmp("1.60.28", "1.60.28-2-g6eb1eac"),
             std::cmp::Ordering::Equal
         );
+    }
+
+    /// The comparator must stay a total preorder (reflexive, antisymmetric,
+    /// transitive) over the whole published-name corpus - including every
+    /// qualifier class the regression corpus exercises (AF-FIX V-1 added the
+    /// digit-bearing qualifiers, `_`/`+` boundaries, and git-describe strings
+    /// as permanent members of the corpus).
+    #[test]
+    fn version_cmp_is_a_total_preorder() {
+        const CORPUS: [&str; 34] = [
+            "1.0.0",
+            "1.0.0-beta",
+            "1.0.0-rc1",
+            "1.0.0-beta2",
+            "1.0.0-alpha1",
+            "1.0.0-dev3",
+            "1.0.0-build5",
+            "1.0.0_rc1",
+            "1.0.0+build5",
+            "1.0.0-2-g6eb1eac",
+            "1.0.0c",
+            "1.0.0d",
+            "1.0.1",
+            "1.0.12",
+            "1.9.9",
+            "1.10.0",
+            "1.60.28",
+            "1.60.28-forever",
+            "1.60.28-2-g6eb1eac",
+            "2.0.0b",
+            "2.0.0b-WOTLK",
+            "16001",
+            "16001-45",
+            "Attune-Forever-v16001-45.zip",
+            "Posty_Foreverv1.0.12.zip",
+            "0.1.178",
+            "MFO 0.1.178 - WoW Forever",
+            "4.0.22",
+            "AutoCarrotForever-4.0.22.zip",
+            "v0.8.10",
+            "0.8.13",
+            "OpenMap v0.8.13 (WoW Forever)",
+            "v427.8",
+            "427.8",
+        ];
+        let o = |x: std::cmp::Ordering| match x {
+            std::cmp::Ordering::Less => -1i8,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        for a in CORPUS {
+            assert_eq!(
+                version_cmp(a, a),
+                std::cmp::Ordering::Equal,
+                "reflexive: {a}"
+            );
+        }
+        for a in CORPUS {
+            for b in CORPUS {
+                let ab = version_cmp(a, b);
+                assert_eq!(ab, version_cmp(b, a).reverse(), "antisymmetry: {a} vs {b}");
+                assert_eq!(
+                    version_is_newer(a, b),
+                    ab == std::cmp::Ordering::Greater,
+                    "version_is_newer agrees with version_cmp: {a} vs {b}"
+                );
+                let ab = o(ab);
+                for c in CORPUS {
+                    let bc = o(version_cmp(b, c));
+                    let ac = o(version_cmp(a, c));
+                    if ab <= 0 && bc <= 0 {
+                        assert!(ac <= 0, "transitivity: {a} <= {b} <= {c}");
+                    }
+                    if ab >= 0 && bc >= 0 {
+                        assert!(ac >= 0, "transitivity: {a} >= {b} >= {c}");
+                    }
+                    if ab == 0 && bc == 0 {
+                        assert_eq!(ac, 0, "equality is transitive: {a} == {b} == {c}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
