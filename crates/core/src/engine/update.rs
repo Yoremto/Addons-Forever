@@ -66,32 +66,57 @@ pub(crate) fn meta_stub_for(state: &AddonState) -> RemoteMeta {
 /// - different file id: newer version → yes; incomparable versions → newer date
 /// - different file id, not newer (and comparable) → no
 pub(crate) fn update_needed(state: &AddonState, target: &RemoteFile) -> bool {
-    let Some(installed) = state.installed_file_id.as_deref() else {
+    is_update(
+        state.installed_file_id.as_deref(),
+        state.installed_version.as_deref(),
+        &target.file_id,
+        &target.version,
+        target.date,
+    )
+}
+
+/// THE update rule (AF-IMP4 I-5: factored out of [`update_needed`] so the
+/// scan's stale-badge re-evaluation runs the SAME semantics, not a copy):
+///
+/// - never installed by us (no `installed_file_id`) → yes iff the target is
+///   strictly newer than the TOC version (identity counts as up to date:
+///   "1.60.28" matches published "1.60.28-forever", while "1.0.0c" vs "1.0.0d"
+///   is a real update; AF-16: a provider lagging behind the user's 2.0 install
+///   must not offer 1.0)
+/// - same file id → no
+/// - different file id: newer version → yes; incomparable versions → newer date
+/// - different file id, not newer (and comparable) → no
+pub(crate) fn is_update(
+    installed_file_id: Option<&str>,
+    installed_version: Option<&str>,
+    target_file_id: &str,
+    target_version: &str,
+    target_date: Option<i64>,
+) -> bool {
+    let Some(installed) = installed_file_id else {
         // Never installed by us (freshly ingested addon): we only know the TOC
         // version. Only offer files that are strictly NEWER: an equal version
         // is up to date, and an older published version is a downgrade, not
         // an update (AF-16: a provider lagging behind the user's 2.0 install
         // must not offer 1.0).
-        return state
-            .installed_version
-            .as_deref()
+        return installed_version
             // Identity counts as up to date: "1.60.28" matches published
             // "1.60.28-forever" (client suffix carries no ordering info), while
             // "1.0.0c" vs "1.0.0d" (letter suffixes) is a real update.
-            .map(|v| version_cmp(v.trim(), target.version.trim()) == std::cmp::Ordering::Less)
+            .map(|v| version_cmp(v.trim(), target_version.trim()) == std::cmp::Ordering::Less)
             .unwrap_or(true);
     };
-    if installed == target.file_id {
+    if installed == target_file_id {
         return false;
     }
-    let Some(current) = state.installed_version.as_deref() else {
+    let Some(current) = installed_version else {
         return true;
     };
-    if version_key(&target.version).is_empty() || version_key(current).is_empty() {
+    if version_key(target_version).is_empty() || version_key(current).is_empty() {
         // versions incomparable: trust the publish date
-        target.date.unwrap_or(0) > 0
+        target_date.unwrap_or(0) > 0
     } else {
-        version_is_newer(&target.version, current)
+        version_is_newer(target_version, current)
     }
 }
 
