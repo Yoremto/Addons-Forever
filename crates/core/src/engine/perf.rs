@@ -226,13 +226,13 @@ impl Model {
             // the eager `resolve_urls` loop (10 requests per matched project,
             // serial) is gone.
             ProviderKind::Curse => 2 + hits.div_ceil(50),
-            // hub.rs:460 scan = ONE search request PER FOLDER, serial.
+            // hub.rs `scan()` = ONE search request PER FOLDER, serial.
             ProviderKind::WowUpHub => folders,
-            // tukui.rs:332 scan = 1 (cached) addon list, then local matching.
+            // tukui.rs `scan()` = 1 (cached) addon list, then local matching.
             ProviderKind::Tukui => 1,
-            // mmoui.rs:369 scan = meta() over the TOC ids, batched.
+            // mmoui.rs `scan()` = meta() over the TOC ids, batched.
             ProviderKind::WowInterface => 1,
-            // github.rs:654 scan = meta() over the TOC repos (3 per repo).
+            // github.rs `scan()` = meta() over the TOC repos (3 per repo).
             ProviderKind::GitHub => 3,
             ProviderKind::Zip => 0,
         }
@@ -251,7 +251,7 @@ impl Model {
             ProviderKind::Tukui => 1,
             // mmoui meta: v4 batched (20 ids per request) + v3 fallback.
             ProviderKind::WowInterface => ids.div_ceil(20),
-            // github.rs:565 meta = per repo, serial: repo + releases + assets.
+            // github.rs `meta()` = per repo, serial: repo + releases + assets.
             ProviderKind::GitHub => ids * 3,
             ProviderKind::Zip => 0,
         }
@@ -503,7 +503,8 @@ impl StartupProfile {
     }
 
     /// Today's modelled time-to-interactive: the chain is serial, and the
-    /// command loop does not drain while it runs (worker.rs:1460-1495).
+    /// command loop (the `loop {` in worker.rs `run_inner`) does not drain
+    /// while it runs.
     pub fn startup_total(&self) -> Duration {
         self.local_walk + Self::at_rtt(self.provider_scan) + Self::at_rtt(self.check)
     }

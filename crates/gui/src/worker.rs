@@ -2536,11 +2536,11 @@ mod tests {
 
 /// AF-PERF Phase 0: end-to-end startup timeline through the REAL worker.
 ///
-/// `run()` is the production startup path (worker.rs:1401): seeded store ->
-/// scan -> check -> the command loop. This harness drives it against a
-/// synthetic AddOns folder with the offline gate on (zero network, so the
-/// measurement is the local half of the chain) and timestamps the events the
-/// GUI renders from. Two things matter for the owner complaint:
+/// `run()` is the production startup path (the `async fn run` in worker.rs):
+/// seeded store -> scan -> check -> the command loop. This harness drives it
+/// against a synthetic AddOns folder with the offline gate on (zero network,
+/// so the measurement is the local half of the chain) and timestamps the
+/// events the GUI renders from. Two things matter for the owner complaint:
 ///
 /// * when the addon list becomes renderable (the GUI has rows to act on), and
 /// * when a user command sent during startup is actually processed.
