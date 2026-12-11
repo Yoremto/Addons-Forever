@@ -408,6 +408,80 @@ impl TrayUi {
     }
 }
 
+/// AF-P3-b spec 8: the "Restart now" banner after a completed app
+/// self-update. Pure state machine (`self_update` -> `ready_to_restart` ->
+/// `dismissed`), unit-tested headless; AppGui owns the instance. The swap
+/// itself (Windows `self_update` crate, `no_confirm(true)`) is untouched -
+/// this only surfaces the fact that the swap happened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelfUpdateBanner {
+    /// set by `Ev::SelfUpdateDone` carrying a completed swap ("ready to
+    /// restart"); the version that is installed on disk
+    ready_version: Option<String>,
+    /// "Later" dismissed the banner (the update info stays in the Log)
+    dismissed: bool,
+}
+
+/// AF-P3-b spec 8: the version of a COMPLETED swap in a `SelfUpdateDone`
+/// info string (`selfupdate::run` success text), `None` for announcements,
+/// failures and up-to-date results.
+pub fn parse_update_ready(info: &str) -> Option<String> {
+    const SUFFIX: &str = "The new version starts on the next launch.";
+    let rest = info
+        .strip_suffix(SUFFIX)?
+        .strip_prefix("Updated to ")?
+        .trim();
+    let version = rest.strip_suffix('.')?.trim();
+    let ok = !version.is_empty() && version.chars().any(|c| c.is_ascii_digit());
+    ok.then(|| version.to_string())
+}
+
+impl SelfUpdateBanner {
+    /// `Ev::SelfUpdateDone`: a completed swap arms the banner (and re-arms
+    /// after a "Later"); every other self-update result is info-only.
+    pub fn on_self_update_done(&mut self, info: &str) {
+        if let Some(v) = parse_update_ready(info) {
+            self.ready_version = Some(v);
+            self.dismissed = false;
+        }
+    }
+
+    /// "Later": dismiss; the swap happened, the log keeps the report.
+    pub fn on_later(&mut self) {
+        self.dismissed = true;
+    }
+
+    pub fn visible(&self) -> bool {
+        self.ready_version.is_some() && !self.dismissed
+    }
+
+    pub fn banner_text(&self) -> Option<String> {
+        self.ready_version
+            .as_ref()
+            .filter(|_| !self.dismissed)
+            .map(|v| format!("Update installed - v{v} is ready."))
+    }
+
+    pub fn ready_version(&self) -> Option<&str> {
+        self.ready_version.as_deref()
+    }
+}
+
+/// AF-P3-b spec 8: argv for the detached relaunch: the executable plus the
+/// original arguments passthrough, WITHOUT the `cli` subcommand token (the
+/// GUI must start; a `cli` token would run the headless CLI).
+pub fn restart_argv(exe: &std::path::Path, raw_args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![exe.display().to_string()];
+    out.extend(
+        raw_args
+            .iter()
+            .skip(1)
+            .filter(|a| a.as_str() != "cli")
+            .cloned(),
+    );
+    out
+}
+
 pub struct AppGui {
     pub cfg: Arc<AppConfig>,
     pub data_dir: PathBuf,
@@ -448,6 +522,8 @@ pub struct AppGui {
     pub self_update_info: Option<String>,
     /// Latest app version known to be available (drives title + Settings badge).
     pub self_update_available: Option<String>,
+    /// AF-P3-b spec 8: the "Restart now" banner after a completed swap.
+    pub update_ready: SelfUpdateBanner,
     pub last_check: Option<i64>,
     /// AF-18: true when the last check reached every source online (drives the
     /// status bar's "up to date"; failures and offline runs never set it)
@@ -575,6 +651,7 @@ impl AppGui {
             settings_msg: None,
             self_update_info: None,
             self_update_available: None,
+            update_ready: SelfUpdateBanner::default(),
             window_title: "Addons Forever".into(),
             last_check: None,
             check_clean: false,
@@ -985,6 +1062,8 @@ impl AppGui {
                 self.self_update_info = Some(info.clone());
                 self.self_update_available = None;
                 self.push_log(format!("self-update: {info}"));
+                // AF-P3-b spec 8: a completed swap arms the Restart-now banner
+                self.update_ready.on_self_update_done(&info);
             }
             Ev::SelfUpdateAvailable { version } => {
                 self.self_update_available = Some(version.clone());
@@ -1019,6 +1098,93 @@ impl AppGui {
                 .strong(),
             );
         });
+    }
+
+    /// AF-P3-b spec 8: persistent "Update installed" banner (the swap is
+    /// already on disk): Restart now / Later, in the top area like the
+    /// worker-dead banner.
+    pub fn update_ready_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.update_ready.visible() {
+            return;
+        }
+        let text = self.update_ready.banner_text().expect("visible");
+        let version = self.update_ready.ready_version().unwrap_or("").to_string();
+        egui::Panel::top("update-ready").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    tabs::tone(ui, tabs::Tone::Good),
+                    egui::RichText::new(text).strong(),
+                );
+                let restart = ui.button("Restart now");
+                tabs::set_a11y_label(
+                    &restart,
+                    egui::Role::Button,
+                    true,
+                    format!("Restart now, version {version} is installed"),
+                );
+                if restart.clicked() {
+                    self.restart_app(ui.ctx().clone());
+                }
+                let later = ui.button("Later");
+                tabs::set_a11y_label(
+                    &later,
+                    egui::Role::Button,
+                    true,
+                    "Restart at the next launch".into(),
+                );
+                if later.clicked() {
+                    // dismiss; the completion stays in the Log
+                    self.update_ready.on_later();
+                }
+            });
+        });
+    }
+
+    /// AF-P3-b spec 8: relaunch the (swapped) executable detached and quit.
+    /// ORDERING GUARD for the single-instance lock (single.rs): the close is
+    /// requested FIRST, the spawn happens AFTER - the new process takes the
+    /// lock from the exiting one (Windows: the kernel mutex is released at
+    /// process exit; unix: the lock file's PID dies, the liveness probe in
+    /// LockFile::acquire clears it), never while this process still owns it.
+    /// Spawning before the close request would hit "already running" and the
+    /// restart would silently no-op.
+    fn restart_app(&mut self, ctx: egui::Context) {
+        // the existing quit path (same as the tray Quit)
+        self.quit = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        // spawn AFTER the close request (see the ordering note above)
+        let spawn = (|| -> Result<(), String> {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let argv = restart_argv(&exe, &std::env::args().collect::<Vec<_>>());
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0); // detached: outlives this process
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                cmd = cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+            }
+            cmd.spawn().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(e) = spawn {
+            self.quit = false;
+            self.push_log(format!(
+                "restart failed: {e} - the update starts on the next launch"
+            ));
+            self.toast = Some((
+                format!("restart failed: {e}; the update starts on the next launch"),
+                std::time::Instant::now(),
+            ));
+        }
     }
 
     pub fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -2060,6 +2226,8 @@ impl eframe::App for AppGui {
         // AF-P3-b spec 1: global accelerators, once per frame like the zoom keys
         self.accelerators(&ui.ctx().clone());
         self.worker_banner(ui);
+        // AF-P3-b spec 8: "Update installed - Restart now / Later"
+        self.update_ready_banner(ui);
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
             ui.add_space(2.0);
@@ -2247,6 +2415,89 @@ mod enrich_ui_tests {
         assert_eq!(ui.header_text().as_deref(), Some("Enriching 300 / 300"));
         ui.finish();
         assert!(!ui.checking);
+    }
+}
+
+/// AF-P3-b spec 8: the "Restart now" banner state machine and the relaunch
+/// argv builder, pure.
+#[cfg(test)]
+mod restart_banner_tests {
+    use super::{parse_update_ready, restart_argv, SelfUpdateBanner};
+
+    const UPDATED: &str = "Updated to 9.9.9. The new version starts on the next launch.";
+
+    #[test]
+    fn state_machine_self_update_ready_dismiss() {
+        // `self_update` (no banner) -> `ready_to_restart` (completed swap) ->
+        // `dismissed` (Later)
+        let mut b = SelfUpdateBanner::default();
+        assert!(!b.visible());
+        assert_eq!(b.banner_text(), None);
+        b.on_self_update_done(UPDATED);
+        assert!(b.visible());
+        assert_eq!(b.ready_version(), Some("9.9.9"));
+        assert_eq!(
+            b.banner_text().as_deref(),
+            Some("Update installed - v9.9.9 is ready.")
+        );
+        b.on_later();
+        assert!(!b.visible(), "Later dismisses the banner");
+        assert_eq!(b.banner_text(), None);
+        // a second completed update re-arms (the swap happened, announce again)
+        b.on_self_update_done("Updated to 10.0.0. The new version starts on the next launch.");
+        assert!(b.visible());
+        assert_eq!(b.ready_version(), Some("10.0.0"));
+    }
+
+    #[test]
+    fn only_a_completed_swap_arms_the_banner() {
+        for info in [
+            "Already up to date (0.3.11).",
+            "app update 9.9.9 available; self-install is a Windows feature, see Settings",
+            "update failed: network",
+            "app self-update is not configured. Set `update_repo = owner/repo` under [app] in the .ini (GitHub Releases)",
+        ] {
+            let mut b = SelfUpdateBanner::default();
+            b.on_self_update_done(info);
+            assert!(!b.visible(), "info-only result armed the banner: {info}");
+        }
+        assert_eq!(parse_update_ready(UPDATED).as_deref(), Some("9.9.9"));
+        assert_eq!(parse_update_ready("Already up to date (0.3.11)."), None);
+        // a version with dots (the Blizz-style multi-part version) survives
+        assert_eq!(
+            parse_update_ready(
+                "Updated to 1.60.28-forever. The new version starts on the next launch."
+            )
+            .as_deref(),
+            Some("1.60.28-forever")
+        );
+    }
+
+    #[test]
+    fn restart_argv_passthrough_never_carries_the_cli_token() {
+        let exe = std::path::Path::new("/app/addons-forever");
+        let raw: Vec<String> = ["addons-forever", "--data-dir", "/data", "cli", "scan"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let argv = restart_argv(exe, &raw);
+        assert_eq!(argv[0], "/app/addons-forever");
+        assert!(
+            !argv.iter().any(|a| a == "cli"),
+            "the cli token must not pass: {argv:?}"
+        );
+        assert_eq!(argv, ["/app/addons-forever", "--data-dir", "/data", "scan"]);
+        // a pure GUI argv passes through untouched
+        let gui: Vec<String> = ["addons-forever", "--data-dir", "/d"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            restart_argv(exe, &gui),
+            ["/app/addons-forever", "--data-dir", "/d"]
+        );
+        // no args: the bare executable
+        assert_eq!(restart_argv(exe, &["a".into()]), ["/app/addons-forever"]);
     }
 }
 
