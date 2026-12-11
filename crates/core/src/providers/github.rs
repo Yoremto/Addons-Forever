@@ -1085,6 +1085,39 @@ mod tests {
     }
 
     #[test]
+    fn i3_cross_provider_display_agrees_on_tag_style_version() {
+        // AF-IMP4 I-3: the same folder bound via GitHub (tag v1.4.9) and via
+        // Hub (tag 1.4.9, toc_version = interface number 11502) must display
+        // the SAME version — no cross-provider disagreement.
+        use crate::providers::hub::{build_files, HubRelease};
+        let mut rel = release_fixture();
+        rel.tag_name = "v1.4.9".into();
+        rel.published_at = Some("2026-11-01T10:00:00Z".into());
+        rel.assets = vec![GhAsset {
+            id: 1,
+            name: "Name-1.4.9.zip".into(),
+            content_type: "application/zip".into(),
+            ..Default::default()
+        }];
+        let gh = &release_files("o/r", &rel, None)[0];
+        let hub_release: HubRelease = serde_json::from_str(
+            r#"{"download_url":"https://hub.wowup.io/dl/9.zip","name":"x.zip",
+               "tag_name":"1.4.9","toc_version":"11502","game_type":"forever",
+               "prerelease":false,"published_at":"2026-11-01T00:00:00Z",
+               "game_versions":[{"game_type":"forever","interface":"11502"}]}"#,
+        )
+        .expect("hub release parses");
+        let hub = &build_files(&[hub_release])[0];
+        assert_eq!(
+            (gh.version.as_str(), hub.version.as_str()),
+            ("1.4.9", "1.4.9"),
+            "GitHub shows {:?} where Hub displays {:?}",
+            gh.version,
+            hub.version
+        );
+    }
+
+    #[test]
     fn draft_releases_produce_no_files_and_sorting() {
         let mut rel = release_fixture();
         rel.draft = true;

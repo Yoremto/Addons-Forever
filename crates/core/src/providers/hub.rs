@@ -716,6 +716,84 @@ mod tests {
     }
 
     #[test]
+    fn i3_hub_prefers_tag_style_version_over_interface_number() {
+        // AF-IMP4 I-3: the hub publishes interface numbers (11502) as
+        // `toc_version`/`interface` next to real tags (1.4.9) on GitHub-source
+        // addons. `version` must carry the TAG-STYLE version, not the bare
+        // interface number — 11502 next to a 1.4.9 TOC compares as a huge
+        // upgrade.
+        let addon: HubAddon = serde_json::from_str(
+            r#"{"id":601,"repository_name":"X","releases":[
+                {"download_url":"https://hub.wowup.io/dl/1.zip","name":"x.zip",
+                 "tag_name":"1.4.9","toc_version":"11502","game_type":"forever",
+                 "prerelease":false,"published_at":"2026-11-01T00:00:00Z",
+                 "game_versions":[{"game_type":"forever","interface":"11502"}]}
+            ]}"#,
+        )
+        .expect("hub addon parses");
+        let meta = build_meta(&addon).expect("meta");
+        assert_eq!(meta.files.len(), 1);
+        assert_eq!(
+            meta.files[0].version, "1.4.9",
+            "the tag-style release version must win over the interface number (version {:?})",
+            meta.files[0].version
+        );
+        assert_eq!(meta.files[0].file_id, "1.4.9", "file_id stays tag_name-based");
+    }
+
+    #[test]
+    fn i3_hub_interface_number_only_falls_back_to_it() {
+        // AF-IMP4 I-3, documented fallback: with NO tag-style version
+        // anywhere (no tag, toc is a bare interface number) the interface
+        // number is all the provider publishes, so it stays the version —
+        // and the already-installed file never re-offers an upgrade (the
+        // same file id short-circuits; no version-shaped upgrade loop).
+        let addon: HubAddon = serde_json::from_str(
+            r#"{"id":602,"repository_name":"X","releases":[
+                {"download_url":"https://hub.wowup.io/dl/2.zip","name":"x.zip",
+                 "toc_version":"16001","game_type":"forever",
+                 "prerelease":false,"published_at":"2026-11-01T00:00:00Z",
+                 "game_versions":[{"game_type":"forever","interface":"16001"}]}
+            ]}"#,
+        )
+        .expect("hub addon parses");
+        let meta = build_meta(&addon).expect("meta");
+        assert_eq!(meta.files[0].version, "16001", "fallback (e) keeps the interface number");
+        let f = &meta.files[0];
+        assert!(!crate::engine::update::is_update(
+            Some(f.file_id.as_str()),
+            Some("1.0.0"),
+            &f.file_id,
+            &f.version,
+            f.date,
+        ));
+    }
+
+    #[test]
+    fn i3_hub_interface_number_never_fabricates_update() {
+        // AF-IMP4 I-3: a Hub-bound addon with a 1.4.9 TOC and a release
+        // tagged 1.4.9 (toc_version = interface number) shows NO update.
+        // Base tree: version = "11502" → version_cmp 1.4.9 < 11502 → the
+        // bogus one-shot "update" badge appears.
+        let addon: HubAddon = serde_json::from_str(
+            r#"{"id":603,"repository_name":"X","releases":[
+                {"download_url":"https://hub.wowup.io/dl/3.zip","name":"x.zip",
+                 "tag_name":"1.4.9","toc_version":"11502","game_type":"forever",
+                 "prerelease":false,"published_at":"2026-11-01T00:00:00Z",
+                 "game_versions":[{"game_type":"forever","interface":"11502"}]}
+            ]}"#,
+        )
+        .expect("hub addon parses");
+        let meta = build_meta(&addon).expect("meta");
+        let f = &meta.files[0];
+        assert!(
+            !crate::engine::update::is_update(None, Some("1.4.9"), &f.file_id, &f.version, f.date),
+            "the interface number {:?} fabricated a one-shot update over the installed 1.4.9",
+            f.version
+        );
+    }
+
+    #[test]
     fn parse_single_addon_and_list_shapes() {
         // /addons/{id} returns {"addon": {…}} (live); bare object tolerated
         let wrapped: HubSingleResp = serde_json::from_str(
