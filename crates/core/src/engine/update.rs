@@ -275,7 +275,12 @@ pub async fn check_updates_inner_cancelled(
             if fresh {
                 state.cached_at = Some(now);
             }
-            if !key_fresh {
+            // AF-FIX V-4: stamp freshness only on a GENUINE network answer.
+            // Offline runs (and provider failures) decide from the cache and
+            // must not consume the freshness window - the first online check
+            // after connectivity has to be unconditional. AF-18 unchanged:
+            // cache reads keep `cached_at` (above).
+            if !key_fresh && fresh {
                 state.last_checked = Some(now);
             }
 
