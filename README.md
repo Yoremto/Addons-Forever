@@ -64,6 +64,38 @@ Windows, Linux and macOS; only the macOS app bundles are signed, and only
 ad-hoc (no Developer ID certificate, see the header of the script for
 cross-compilation requirements).
 
+## Settings file
+
+Everything is in `addons-forever.ini`, next to the executable, in plain text:
+`[app]` (AddOns folder, flavor, `game_version`), `[updates]` (`auto_update`,
+`check_on_startup`, `interval_minutes`, `check_ttl_minutes`, `channel`,
+`keep_backups`), `[network]` (`offline`, keys and tokens) and `[ui]` (theme,
+scale, window size, table sorts), plus one `[addon <provider>:<id>]` section per
+tracked addon and one `[hint <folder>]` section per remembered source binding.
+
+Hand-editing rules:
+
+- **A section name may appear more than once: the LAST block wins, key by key.**
+  Keys the earlier block carried and the later one does not mention are kept, so
+  appending
+
+      [network]
+      offline = true
+
+  at the end of the file is enough — you do not have to find the existing
+  `[network]` block. Every duplicated section name is reported at load (one
+  line in the GUI log tab) because a repeated section is worth merging.
+- **A key repeated inside ONE section block: the FIRST occurrence wins**
+  (standard ini behavior); write a key once per block.
+- **`[addon ...]` and `[hint ...]` blocks with the same name: the LAST one
+  replaces the earlier one** — each is a whole record, not a set of keys.
+- A `game_version` may carry the client label (`1.60.1-forever`,
+  `1.60.1_wotlk`, `1.60.1 (WoW Forever)`): the label is stripped before the
+  interface number is derived, exactly as in version comparison.
+- A value the parser cannot use (`check_ttl_minutes = abc`) falls back to the
+  documented default rather than failing the load; a corrupt file is an error,
+  so you notice.
+
 ## Keyboard
 
 The GUI is operable from the keyboard: `Alt+1..4` switch tabs, `Ctrl+Tab`
@@ -108,7 +140,7 @@ Exit codes: 0 ok, 1 fatal error, 2 offline-gate refusal (zero requests),
 
 ## Tests
 
-`cargo test --workspace` runs the offline suite: 285 tests (162 core + 123 GUI)
+`cargo test --workspace` runs the offline suite: 294 tests (168 core + 126 GUI)
 as of v0.3.11+; no test opens a socket (the `[network] offline` gate is enforced
 in the engine, and the perf rig's request counters assert zero on refusals).
 `FA_LIVE=1 cargo test --workspace -- --include-ignored` adds live smoke tests
