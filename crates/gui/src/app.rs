@@ -320,6 +320,20 @@ impl AppGui {
         worker: WorkerHandle,
         app_version: &'static str,
     ) -> Self {
+        // AF-P3-b spec 7: restore the persisted table sorts (the ini defaults
+        // equal the shipped defaults, so an old ini changes nothing).
+        let (sort_col, sort_dir) = (
+            cfg.ui
+                .sort_col
+                .min(addons_forever_core::config::UI_SORT_COL_MAX),
+            cfg.ui.sort_dir,
+        );
+        let (disc_col, disc_dir) = (
+            cfg.ui
+                .discover_sort_col
+                .min(addons_forever_core::config::UI_SORT_COL_MAX),
+            cfg.ui.discover_sort_dir,
+        );
         let mut app = AppGui {
             cfg,
             data_dir,
@@ -331,12 +345,18 @@ impl AppGui {
             selection: Default::default(),
             tab: Tab::Addons,
             filter: String::new(),
-            sort_col: 0,
-            sort_dir: true,
+            // AF-P3-b spec 7: the persisted table sort (loaded above)
+            sort_col,
+            sort_dir,
             job: None,
             logs: VecDeque::new(),
             toast: None,
-            discover: DiscoverState::default(),
+            discover: DiscoverState {
+                // AF-P3-b spec 7: the Discover sort has its own persisted keys
+                sort_col: disc_col,
+                sort_dir: disc_dir,
+                ..DiscoverState::default()
+            },
             changelog: None,
             dep_dialog: None,
             paste_note: None,
@@ -1487,6 +1507,8 @@ impl AppGui {
             scale: Some(c.ui.scale),
             window_w: None,
             window_h: None,
+            sort: None,
+            discover_sort: None,
         });
     }
 
@@ -1520,6 +1542,8 @@ impl AppGui {
             scale: None,
             window_w: Some(wv),
             window_h: Some(hv),
+            sort: None,
+            discover_sort: None,
         });
     }
 }

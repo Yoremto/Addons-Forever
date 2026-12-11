@@ -608,6 +608,18 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             app.sort_col = col;
             app.sort_dir = col != 0; // newest version first, name A-Z
         }
+        // AF-P3-b spec 7: the header click is the persistence trigger. Same
+        // worker path as every other `[ui]` autosave (the worker owns the ini).
+        // Resizable column widths are deliberately NOT persisted: the
+        // `Column::exact` widths here are proportional layout inputs
+        // recomputed per frame, not user settings (out of scope by spec).
+        app.send(Cmd::SaveUiConfig {
+            scale: None,
+            window_w: None,
+            window_h: None,
+            sort: Some((app.sort_col, app.sort_dir)),
+            discover_sort: None,
+        });
     }
 }
 
@@ -1098,6 +1110,8 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut cmds: Vec<Cmd> = Vec::new();
     let installed: Vec<String> = app.addons.iter().map(|a| a.key.clone()).collect();
     let busy = app.busy.clone();
+    // AF-P3-b spec 7: Discover sort save request, sent after the borrow ends.
+    let mut dsort_save: Option<(usize, bool)> = None;
 
     {
         let d = &mut app.discover;
@@ -1451,7 +1465,20 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 d.sort_col = col;
                 d.sort_dir = col == 0 || col == 1;
             }
+            // AF-P3-b spec 7: persist (own keys, same worker path as the
+            // addons-table sort); collected here, sent after the borrow ends.
+            dsort_save = Some((d.sort_col, d.sort_dir));
         }
+    }
+
+    if let Some(save) = dsort_save {
+        app.send(Cmd::SaveUiConfig {
+            scale: None,
+            window_w: None,
+            window_h: None,
+            sort: None,
+            discover_sort: Some(save),
+        });
     }
 
     for c in cmds {
