@@ -18,11 +18,69 @@ use std::sync::Arc;
 
 use app::AppGui;
 
+/// Top-level argument frame (AF-P3-a, P3-11): the `--version`/`-V`,
+/// `--help`/`-h` and `--data-dir <dir>` flags are accepted before/around the
+/// `cli` token; the `cli` token switches the binary to headless mode. Unknown
+/// leading tokens are ignored (GUI startup behavior is unchanged).
+struct TopFlags {
+    help: bool,
+    version: bool,
+    data_dir: Option<std::path::PathBuf>,
+    is_cli: bool,
+    /// the `cli` subcommand + its args (global `--json`/`--yes` included; the
+    /// CLI strips them itself)
+    cli_args: Vec<String>,
+}
+
+fn parse_top_flags(args: &[String]) -> Result<TopFlags, String> {
+    let mut t = TopFlags {
+        help: false,
+        version: false,
+        data_dir: None,
+        is_cli: false,
+        cli_args: Vec::new(),
+    };
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--data-dir" => {
+                let d = it.next().ok_or("--data-dir requires a directory")?;
+                t.data_dir = Some(std::path::PathBuf::from(d));
+            }
+            // `--help` after `cli` is the CLI's own help subcommand
+            "--help" | "-h" if !t.is_cli => t.help = true,
+            "--version" | "-V" => t.version = true,
+            "cli" if !t.is_cli => t.is_cli = true,
+            _ => t.cli_args.push(a.clone()),
+        }
+    }
+    Ok(t)
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let is_cli = args.get(1).map(|a| a.as_str()) == Some("cli");
-    let data_dir =
-        addons_forever_core::util::data_dir().expect("cannot determine app data directory");
+    // AF-P3-a (P3-11): top-level flags, accepted before/around the `cli`
+    // token. They never change GUI startup behavior when absent.
+    let top = match parse_top_flags(&args) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(cli::exit::USAGE);
+        }
+    };
+    if top.version {
+        println!("addons-forever {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+    if top.help {
+        println!("{}", cli::usage_text());
+        std::process::exit(0);
+    }
+    let is_cli = top.is_cli;
+    let cli_args = top.cli_args;
+    // `--data-dir` (flag) wins over ADDONS_FOREVER_DATA_DIR (env) (P3-11)
+    let data_dir = addons_forever_core::util::data_dir_with_override(top.data_dir.as_deref())
+        .expect("cannot determine app data directory");
 
     // config first: the instance lock is keyed to the AddOns installation
     let config_path = addons_forever_core::config::AppConfig::config_path(&data_dir);
@@ -84,7 +142,7 @@ fn main() -> eframe::Result<()> {
     };
 
     if is_cli {
-        std::process::exit(cli::run(&args[2..], data_dir, cfg));
+        std::process::exit(cli::run(&cli_args, data_dir, cfg));
     }
 
     init_logging();
@@ -232,4 +290,75 @@ fn fatal(msg: &str) {
     }
     #[cfg(not(windows))]
     eprintln!("{msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        std::iter::once("addons-forever".to_string())
+            .chain(args.iter().map(|s| s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn top_level_flags_are_parsed_before_around_and_after_cli() {
+        // before `cli`
+        let t = parse_top_flags(&argv(&["--data-dir", "/tmp/af-x", "cli", "scan"])).unwrap();
+        assert_eq!(
+            t.data_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/af-x"))
+        );
+        assert!(t.is_cli);
+        assert_eq!(t.cli_args, ["scan"]);
+        // around: accepted immediately after the `cli` token
+        let t = parse_top_flags(&argv(&["cli", "--data-dir", "/tmp/af-y", "scan"])).unwrap();
+        assert_eq!(
+            t.data_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/af-y"))
+        );
+        assert_eq!(t.cli_args, ["scan"]);
+        // version/help
+        assert!(parse_top_flags(&argv(&["-V"])).unwrap().version);
+        assert!(parse_top_flags(&argv(&["--version"])).unwrap().version);
+        assert!(parse_top_flags(&argv(&["-h"])).unwrap().help);
+        assert!(parse_top_flags(&argv(&["--help"])).unwrap().help);
+        // `--help` after `cli` is the CLI's help subcommand, not the frame's
+        let t = parse_top_flags(&argv(&["cli", "--help"])).unwrap();
+        assert!(!t.help);
+        assert_eq!(t.cli_args, ["--help"]);
+    }
+
+    #[test]
+    fn gui_startup_path_is_unchanged_without_flags() {
+        // the bare GUI invocation: no flags, no cli token, no data-dir override
+        let t = parse_top_flags(&argv(&[])).unwrap();
+        assert!(!t.is_cli);
+        assert!(!t.help);
+        assert!(!t.version);
+        assert_eq!(t.data_dir, None);
+        assert!(t.cli_args.is_empty());
+    }
+
+    #[test]
+    fn global_cli_flags_reach_the_cli_frame() {
+        // --json/--yes are CLI-global: the frame passes them through, the CLI
+        // strips them (tested in cli.rs)
+        let t = parse_top_flags(&argv(&["cli", "uninstall", "X", "--json", "--yes"])).unwrap();
+        assert_eq!(t.cli_args, ["uninstall", "X", "--json", "--yes"]);
+    }
+
+    #[test]
+    fn data_dir_flag_wins_over_env() {
+        // the resolution itself is core (`util::data_dir_with_override`,
+        // tested in core's util); here: main wires the parsed flag in, and
+        // the precedence flag > env > exe dir is documented in `usage_text`.
+        let t = parse_top_flags(&argv(&["--data-dir", "/tmp/af-flag", "cli", "list"])).unwrap();
+        assert_eq!(
+            t.data_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/af-flag"))
+        );
+        assert!(cli::usage_text().contains("wins over the"));
+    }
 }

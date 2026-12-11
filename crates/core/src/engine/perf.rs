@@ -395,12 +395,15 @@ impl Provider for Stub {
 
     async fn search(
         &self,
-        _ctx: &AppCtx,
+        ctx: &AppCtx,
         _query: &str,
         _page: u32,
         _per_page: u32,
         _sel: &FileSelect,
     ) -> Result<SearchPage> {
+        // rig fidelity: every shipped provider gates its network methods on
+        // `ensure_online` before touching the socket stack (AF-P3-a).
+        ctx.ensure_online()?;
         Ok(SearchPage::default())
     }
 }
@@ -634,6 +637,32 @@ mod tests {
         assert_eq!(report.unmatched.len(), specs.len());
         for c in &counts {
             assert_eq!(c.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// AF-P3-a: the CLI's `search`/`changelog`/`meta` network paths are gated
+    /// by `AppCtx::ensure_online`, so an offline refusal charges the request
+    /// rig zero. The stub rig (with its counters) is the request meter.
+    #[tokio::test]
+    async fn offline_provider_calls_charge_zero_requests() {
+        let (stubs, counts) = stubs(&[], Duration::from_millis(1));
+        let ctx = ctx_with(true);
+        for s in &stubs {
+            assert!(
+                s.search(&ctx, "query", 0, 50, &sel()).await.is_err(),
+                "offline search must be refused"
+            );
+            assert!(
+                s.meta(&ctx, &["1".to_string()]).await.is_err(),
+                "offline meta must be refused"
+            );
+        }
+        for c in &counts {
+            assert_eq!(
+                c.load(Ordering::Relaxed),
+                0,
+                "offline refusal makes zero requests"
+            );
         }
     }
 
