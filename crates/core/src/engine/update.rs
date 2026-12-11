@@ -1097,6 +1097,97 @@ mod tests {
         assert_eq!(out_x.updates[0].target.file_id, "new2");
     }
 
+    /// AF-FIX V-3 regression: a scan report that re-binds a row from a
+    /// `[hint]` ships a meta SHELL (`files: []`). `apply_scan_report` must not
+    /// clobber a previously-full `cached_remote` with that shell: the row is
+    /// fresh (AF-PERF-c stamp), so the next background check decides from the
+    /// cache - and with the shell cached, `pick` yields nothing, the detected
+    /// update is cleared, and the app reports "all up to date" (red on the
+    /// base tree). The update must SURVIVE the shell scan.
+    #[tokio::test]
+    async fn hint_shell_scan_preserves_the_full_cached_meta() {
+        use crate::engine::scan::{apply_scan_report, ScanReport};
+        let mut store = StateStore::default();
+        let mut st = state(ProviderKind::Curse, "2382", &["BigWigs"]);
+        st.installed_file_id = Some("old-file".into());
+        st.cached_remote = Some(meta_with(
+            ProviderKind::Curse,
+            "2382",
+            vec![file("new", "1.2.0", 100), file("old-file", "1.0.0", 50)],
+        ));
+        st.cached_at = Some(now_unix());
+        st.last_checked = Some(now_unix());
+        store.upsert(st);
+
+        // the warm-start enrichment report: same binding, files-less meta.
+        let report = ScanReport {
+            matched: vec![ScanMatch {
+                provider: ProviderKind::Curse,
+                external_id: "2382".into(),
+                folders: vec!["BigWigs".into()],
+                meta: meta_with(ProviderKind::Curse, "2382", vec![]),
+                installed_version: Some("1.0.0".into()),
+            }],
+            unmatched: vec![],
+            scanned_at: now_unix(),
+            folder_sizes: Default::default(),
+        };
+        apply_scan_report(&mut store, &report, &AppConfig::default());
+
+        // the freshness-window background check decides from the cache.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bg = MetaProvider {
+            kind: ProviderKind::Curse,
+            metas: vec![meta_with(
+                ProviderKind::Curse,
+                "2382",
+                vec![file("new", "1.2.0", 100), file("old-file", "1.0.0", 50)],
+            )],
+            calls: calls.clone(),
+        };
+        let providers: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::Curse, &bg as &dyn Provider)]
+                .into_iter()
+                .collect();
+        let out = check_updates_inner(
+            &ctx(),
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            Some(720 * 60),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the fresh window must not refetch (AF-PERF-c)"
+        );
+        assert!(
+            !out.offline && out.failed.is_empty(),
+            "an online, unfailing check"
+        );
+        assert_eq!(
+            out.updates.len(),
+            1,
+            "AF-FIX V-3: a hint-bound shell scan must not clear the detected update"
+        );
+        assert_eq!(out.updates[0].target.file_id, "new");
+        assert_eq!(
+            store
+                .get(ProviderKind::Curse, "2382")
+                .unwrap()
+                .pending_update
+                .as_ref()
+                .unwrap()
+                .file_id,
+            "new",
+            "the row keeps its pending update"
+        );
+    }
+
     #[test]
     fn auto_update_targets_filters() {
         let mut store = StateStore::default();
