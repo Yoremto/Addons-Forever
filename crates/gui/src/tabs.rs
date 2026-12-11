@@ -1735,6 +1735,23 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.heading("App");
             ui.label(format!("Version {app_version}  -  app updates from {update_repo}"));
+            // AF-P3-b spec 1: the accelerators in the About text (full list:
+            // docs/KEYBOARD.md).
+            ui.label(
+                egui::RichText::new(format!(
+                    "Keyboard: Alt+1..4 switch tabs, {}+Tab cycles, F5 / {}+R scan, \
+                     {}+U check updates, {}+Shift+U update all, {}+/- zoom, \
+                     Escape closes dialogs. The confirm button in the Remove dialog \
+                     is mouse-only by design.",
+                    crate::app::MOD_KEY,
+                    crate::app::MOD_KEY,
+                    crate::app::MOD_KEY,
+                    crate::app::MOD_KEY,
+                    crate::app::MOD_KEY,
+                ))
+                .small()
+                .weak(),
+            );
             let mut cmds2: Vec<Cmd> = Vec::new();
             ui.horizontal(|ui| {
                 if ui.button("Check for app updates").clicked() {
