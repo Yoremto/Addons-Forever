@@ -56,6 +56,12 @@ mod imp {
             })
         }
 
+        /// AF-P3-b spec 6: tray mode announces itself - the tooltip changes
+        /// when the app is running in the tray and restores on show.
+        pub fn set_tooltip(&self, text: &str) {
+            let _ = self._tray.set_tooltip(Some(text));
+        }
+
         pub fn pump(&self) -> TrayAction {
             let mut action = TrayAction::None;
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -91,6 +97,7 @@ mod imp {
         pub fn setup(_app_version: &str) -> Result<Self, String> {
             Err("system tray is supported on Windows/macOS builds".into())
         }
+        pub fn set_tooltip(&self, _text: &str) {}
         pub fn pump(&self) -> super::TrayAction {
             super::TrayAction::None
         }
