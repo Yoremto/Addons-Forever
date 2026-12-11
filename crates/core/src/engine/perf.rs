@@ -378,11 +378,23 @@ impl Provider for Stub {
 
     async fn scan(&self, ctx: &AppCtx, req: &ScanRequest<'_>) -> Result<Vec<ScanMatch>> {
         ctx.ensure_online()?;
+        // The request pattern is the provider's own (the fixed list/batch shape
+        // + its share of known ids); the CLAIMS respect the request: on a warm
+        // startup `enrich_with_hints` binds the hinted folders locally, so the
+        // provider walk receives none of them and claims nothing (AF-FIX V-2
+        // rig fidelity - the fixed pattern is still charged, exactly what the
+        // documented warm number counts).
         let n = self.scan_requests(req.folders.len(), self.claims.len());
         self.charge(n).await;
+        let present: std::collections::HashSet<String> = req
+            .folders
+            .iter()
+            .map(|f| f.name.to_lowercase())
+            .collect();
         Ok(self
             .claims
             .iter()
+            .filter(|folder| present.contains(&folder.to_lowercase()))
             .map(|folder| ScanMatch {
                 provider: self.model.kind,
                 external_id: folder.clone(),
@@ -1005,5 +1017,211 @@ mod tests {
         }
         // the whole measured range: cold stays far below the 3 602 baseline
         assert!(aft_total < bef_total / 4);
+    }
+
+    /// AF-FIX V-2 rig proof: the AF-PERF request-count rig run for TWO
+    /// consecutive startups - COLD (fresh install: no hints, no cache) then
+    /// WARM (a simulated restart whose ini carries the persisted `[hint]`
+    /// sections; the check cache is the in-memory one the AF-PERF-c promise
+    /// measures). The warm run's MEASURED count must equal the documented
+    /// Phase-2 warm number (O(providers): fixed per-provider pattern, ZERO
+    /// Hub name searches, zero check requests) - this is the suite-level
+    /// proof that the V-2 hint persistence makes the "repeat startups make
+    /// zero Hub name-search requests" promise reachable in production.
+    /// The update detected on the cold run must SURVIVE the warm shell scan
+    /// (AF-FIX V-3), and the fresh stamps must be earned by network answers
+    /// only (AF-FIX V-4: every run here is online).
+    #[tokio::test]
+    async fn two_run_cold_warm_startup_persists_hints_at_the_documented_warm_count() {
+        use crate::config::FolderHint;
+        static NO_CANCEL: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("AddOns");
+        let specs = crate::fixture::write_addons_dir(&dir, 300, 11);
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ini = AppConfig::config_path(&data);
+        let sum = |c: &[Arc<AtomicUsize>; 5]| -> [usize; 5] {
+            std::array::from_fn(|i| c[i].load(Ordering::Relaxed))
+        };
+        fn check_map(stubs: &[Stub]) -> BTreeMap<ProviderKind, &dyn Provider> {
+            stubs.iter().map(|s| (s.kind(), s as &dyn Provider)).collect()
+        }
+
+        // ---------- run 1: COLD (fresh install: no hints, no cache) --------
+        let mut cfg = AppConfig::default();
+        cfg.app.addons_dir = Some(dir.display().to_string());
+        let (stubs1, counts1) = stubs_pattern(&specs, MEASURE_LATENCY, false);
+        let ctx = AppCtx::new(Arc::new(cfg.clone()), "rig");
+        let refs: Vec<&dyn Provider> = stubs1.iter().map(|s| s as &dyn Provider).collect();
+        let folders = scan_folders(&dir, Flavor::Forever).expect("local walk");
+        let report = crate::engine::scan::enrich_with_hints(
+            &ctx,
+            &refs,
+            folders,
+            &sel(),
+            &mut |_, _, _| {},
+            &NO_CANCEL,
+        )
+        .await
+        .expect("cold enrichment");
+        let cold_scan = sum(&counts1);
+        let mut store = StateStore::default();
+        apply_scan_report(&mut store, &report, &cfg);
+        // The worker's AF-PERF Phase-2 persistence rule (`merge_hints`): every
+        // non-Zip binding the scan produced is remembered - with the V-2 fix
+        // the bootstrap insert IS a change, so it reaches cfg and the ini.
+        for m in report
+            .matched
+            .iter()
+            .filter(|m| m.provider != ProviderKind::Zip)
+        {
+            for folder in &m.folders {
+                cfg.hints.insert(
+                    folder.clone(),
+                    FolderHint {
+                        provider: m.provider,
+                        external_id: m.external_id.clone(),
+                    },
+                );
+            }
+        }
+        cfg.save(&ini).expect("persist the ini");
+        // the startup check rides the scan's fresh stamps (AF-PERF-c): zero
+        let map = check_map(&stubs1);
+        let out_cold = check_updates_inner(
+            &ctx,
+            &mut store,
+            &map,
+            &sel(),
+            None,
+            Some(720 * 60),
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect("cold check");
+        let cold = sum(&counts1);
+        let cold_check: Vec<usize> = cold.iter().zip(&cold_scan).map(|(a, b)| a - b).collect();
+
+        // ---------- simulated restart: the ini is all that survives --------
+        let cfg2 = AppConfig::load(&ini).expect("load the persisted ini");
+        assert!(
+            !cfg2.hints.is_empty(),
+            "AF-FIX V-2: the [hint] sections must survive the restart"
+        );
+        assert_eq!(
+            cfg2.hints.len(),
+            specs.len(),
+            "every scanned binding is remembered across the restart"
+        );
+
+        // ---------- run 2: WARM (persisted hints, fresh check cache) -------
+        let (stubs2, counts2) = stubs_pattern(&specs, MEASURE_LATENCY, false);
+        let ctx2 = AppCtx::new(Arc::new(cfg2.clone()), "rig");
+        let refs2: Vec<&dyn Provider> = stubs2.iter().map(|s| s as &dyn Provider).collect();
+        let folders2 = scan_folders(&dir, Flavor::Forever).expect("local walk");
+        let report2 = crate::engine::scan::enrich_with_hints(
+            &ctx2,
+            &refs2,
+            folders2,
+            &sel(),
+            &mut |_, _, _| {},
+            &NO_CANCEL,
+        )
+        .await
+        .expect("warm enrichment");
+        let warm_scan = sum(&counts2);
+        apply_scan_report(&mut store, &report2, &cfg2);
+        let map2 = check_map(&stubs2);
+        let out_warm = check_updates_inner(
+            &ctx2,
+            &mut store,
+            &map2,
+            &sel(),
+            None,
+            Some(720 * 60),
+            &mut |_, _, _| {},
+        )
+        .await
+        .expect("warm check");
+        let warm = sum(&counts2);
+        let warm_check: Vec<usize> = warm.iter().zip(&warm_scan).map(|(a, b)| a - b).collect();
+
+        let buckets = bucket_counts(&specs);
+        let (curse, hub) = (buckets[0], buckets[4]);
+        let documented = phase2_requests(&specs, true);
+        println!(
+            "\nAF-FIX two-run request-count rig (300-addon fixture; curse {curse}, hub {hub})"
+        );
+        println!(
+            "run 1 COLD: scan {:?} = {} req, check {:?} = {} req (shipped cold pattern {})",
+            cold_scan,
+            cold_scan.iter().sum::<usize>(),
+            cold_check,
+            cold_check.iter().sum::<usize>(),
+            Model2::scan_requests_curse(curse > 0, curse, specs.len(), false)
+        );
+        println!("  ini after run 1: {} persisted [hint] sections", cfg2.hints.len());
+        println!(
+            "run 2 WARM: scan {:?} = {} req, check {:?} = {} req (documented warm {} = scan {} + check {})",
+            warm_scan,
+            warm_scan.iter().sum::<usize>(),
+            warm_check,
+            warm_check.iter().sum::<usize>(),
+            documented.total,
+            documented.scan,
+            documented.check
+        );
+
+        // The AF-PERF promise, measured on the patched tree: a warm startup
+        // makes ZERO Hub name-search requests and equals the documented warm
+        // number (O(providers)).
+        assert_eq!(
+            warm_scan[4], 0,
+            "AF-FIX V-2 rig proof: a warm startup makes zero Hub name-search requests"
+        );
+        assert_eq!(
+            warm_scan.iter().sum::<usize>(),
+            documented.scan,
+            "the warm scan count equals the documented warm number"
+        );
+        assert_eq!(
+            warm_check.iter().sum::<usize>(),
+            documented.check,
+            "the warm check refetches nothing (fresh window rides the scan stamps)"
+        );
+        assert_eq!(
+            warm_scan.iter().sum::<usize>() + warm_check.iter().sum::<usize>(),
+            documented.total,
+            "warm total == documented (O(providers), bound 12 + curse/50)"
+        );
+        // the cold run keeps the shipped shape (AF-PERF-c intact): fixed
+        // per-provider scan cost + one Hub search per scanned folder (the
+        // concurrent walk hands every folder to every provider; only the
+        // hint pass of `enrich_with_hints` removes folders before the scan),
+        // and the startup check rides the scan's fresh stamps.
+        let shipped_cold = Model2::scan_requests_curse(curse > 0, curse, specs.len(), false);
+        assert_eq!(
+            cold_scan.iter().sum::<usize>(),
+            shipped_cold,
+            "cold scan == the shipped request pattern (fixed + hub per folder)"
+        );
+        assert_eq!(
+            cold_check.iter().sum::<usize>(),
+            0,
+            "the cold startup check rides the scan's fresh stamps"
+        );
+        // V-3/V-4 invariants on the warm run: the shell scan must not clear
+        // the update the cold run detected, and the fresh stamps came from
+        // genuine network answers (every run above is online).
+        assert!(
+            !out_cold.updates.is_empty(),
+            "the cold run surfaces updates (rig sanity)"
+        );
+        assert!(
+            !out_warm.updates.is_empty(),
+            "AF-FIX V-3: the warm hint-shell scan must not clear the detected update"
+        );
     }
 }
