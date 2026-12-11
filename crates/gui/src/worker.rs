@@ -922,6 +922,11 @@ impl Worker {
                 continue; // local pseudo-addons are not a remote source to hint
             }
             for folder in &m.folders {
+                // AF-FIX V-2: the FIRST-EVER binding for a folder (the bootstrap
+                // insert) is a cfg change too - without `changed = true` here the
+                // worker keeps the hintless cfg and `persist_cfg` drops the whole
+                // `[hint]` cache every session (warm start never gets to reuse it).
+                let fresh = !c.hints.contains_key(folder);
                 let entry = c.hints.entry(folder.clone()).or_insert(FolderHint {
                     provider: m.provider,
                     external_id: m.external_id.clone(),
@@ -931,6 +936,8 @@ impl Worker {
                         provider: m.provider,
                         external_id: m.external_id.clone(),
                     };
+                    changed = true;
+                } else if fresh {
                     changed = true;
                 }
             }
