@@ -9,8 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c, AF-FIX), built and verified locally; the offline suite is
-285 tests (162 core + 123 GUI) with 12 ignored live/profiling tests.
+AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4), built and verified locally; the offline
+suite is 294 tests (168 core + 126 GUI) with 12 ignored live/profiling tests.
 
 ### Added
 
@@ -136,6 +136,46 @@ AF-P3-b, AF-P3-c, AF-FIX), built and verified locally; the offline suite is
 - AF-FIX V-4: an offline check no longer advances `last_checked` - offline
   runs do not consume freshness, so the first online check after connectivity
   is unconditional and cannot answer "up to date" from a stale cache.
+- AF-IMP4 I-4: a section name written TWICE in `addons-forever.ini` no longer
+  ignores everything after the first block. `[app]`, `[updates]`, `[network]`
+  and `[ui]` are read as a LAST-BLOCK-WINS merge, key by key: a key set by a
+  later block overrides the earlier one, a key only an earlier block carries is
+  kept, so appending
+
+      [network]
+      offline = true
+
+  to the end of the file (the natural hand-edit) takes effect - the privacy
+  setting used to be silently dropped and `cli check` kept running online.
+  Every duplicated section name (including `[addon <id>]` and `[hint <folder>]`)
+  is logged at load, `tracing::warn!` in the core and as one line per name in
+  the GUI Log tab, because a repeated section is worth merging. Duplicated
+  `[addon]`/`[hint]` sections keep last-wins REPLACING (each carries a whole
+  record), and a duplicate key INSIDE one section instance keeps the first
+  occurrence (rust-ini's rule).
+- AF-IMP4 O-2: `util::version_key` saturates a digit run too long for `u64`
+  (`u64::MAX`) instead of dropping it, so positional order survives:
+  `1.<21 digits>.2` used to key as `[1, 2]`, colliding with plain `1.2` in
+  `pick_generic`, `file_rank` and the GUI sort keys.
+- AF-IMP4 I-1: the addons table's Installed and Available columns order
+  versions exactly like the comparator now does. The sort key kept digits only
+  and broke ties on the raw lowercase string, which INVERTED version-shaped
+  strings: `1.0.0c` sorted BELOW `v1.0.0` while `version_cmp` ranks it above.
+  The key is `util::version_sort_key` - the letter tag as ordering data, the
+  lowercased string left as the final tiebreak - and the sort parity rig's
+  golden (with letter-tagged fixtures added) pins the fixed order.
+- AF-IMP4 I-2: `version_to_interface` strips the client label first
+  (`util::strip_flavor_suffix`), so a `game_version` of `1.60.1-forever`,
+  `1.60.1_wotlk` or `1.60.1 (WoW Forever)` resolves to `16001` instead of
+  `None`; `FileSelect::from_cfg_channel` was silently falling back to
+  `unwrap_or(0)` and losing the game capability for that install. The
+  AF-IMP-1 overflow guard is untouched.
+- AF-IMP4 I-5: a Scan re-evaluates the `pending_update` badge it carries, so a
+  manual on-disk update (the user drops version 1.1.0 into the folder and
+  presses Scan, not Check) no longer leaves the row offering "Update" to the
+  version it now has. The badge is kept iff it is still an update by the same
+  rule the check used (`update::is_update`, factored out of `update_needed` so
+  the two cannot drift); a row the scan read no version for keeps its badge.
 
 ## [0.3.11] - 2026-11-26
 
