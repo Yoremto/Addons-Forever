@@ -1188,6 +1188,122 @@ mod tests {
         );
     }
 
+    /// AF-FIX V-4 regression: an offline check decides from the cache, it
+    /// never earned a network answer - so it must NOT stamp `last_checked`
+    /// (base tree does: `if !key_fresh` stamps on the cache branch too). A
+    /// stamped offline run makes the next ONLINE periodic check see a "fresh"
+    /// row, skip the refetch, and report clean off data that was never
+    /// verified online (the AF-18 honesty gap). The first online check after
+    /// connectivity must be unconditional.
+    #[tokio::test]
+    async fn offline_check_does_not_consume_freshness() {
+        let mut store = StateStore::default();
+        let mut st = state(ProviderKind::Curse, "2382", &["BigWigs"]);
+        st.installed_file_id = Some("old-file".into());
+        // cache says: up to date (installed == cached latest)
+        st.cached_remote = Some(meta_with(
+            ProviderKind::Curse,
+            "2382",
+            vec![file("old-file", "1.0.0", 50)],
+        ));
+        st.last_checked = Some(now_unix() - 86_400); // 24 h ago, outside 12 h TTL
+        store.upsert(st);
+
+        // offline periodic check (freshness window on): cache branch, zero
+        // requests, and NO freshness stamp.
+        let mut off_cfg = AppConfig::default();
+        off_cfg.network.offline = true;
+        let offline = AppCtx {
+            http: crate::net::build_client("test/0"),
+            cfg: std::sync::Arc::new(off_cfg),
+            app_version: "test",
+        };
+        let calls_off = Arc::new(AtomicUsize::new(0));
+        let p_off = MetaProvider {
+            kind: ProviderKind::Curse,
+            metas: vec![],
+            calls: calls_off.clone(),
+        };
+        let providers_off: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::Curse, &p_off as &dyn Provider)]
+                .into_iter()
+                .collect();
+        let out_off = check_updates_inner(
+            &offline,
+            &mut store,
+            &providers_off,
+            &sel(),
+            None,
+            Some(720 * 60),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(out_off.offline, "the offline outcome stays honest");
+        assert_eq!(
+            calls_off.load(Ordering::SeqCst),
+            0,
+            "offline makes no network calls"
+        );
+        assert_eq!(
+            store
+                .get(ProviderKind::Curse, "2382")
+                .unwrap()
+                .last_checked,
+            Some(now_unix() - 86_400),
+            "AF-FIX V-4: an offline check must not advance last_checked"
+        );
+
+        // the first ONLINE periodic check after connectivity: the stamp is
+        // old, so the row is not fresh - it refetches, and the real update
+        // surfaces (a stale-cache "clean" would be a lie).
+        let calls_on = Arc::new(AtomicUsize::new(0));
+        let p_on = MetaProvider {
+            kind: ProviderKind::Curse,
+            metas: vec![meta_with(
+                ProviderKind::Curse,
+                "2382",
+                vec![file("new", "1.2.0", 100), file("old-file", "1.0.0", 50)],
+            )],
+            calls: calls_on.clone(),
+        };
+        let providers_on: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::Curse, &p_on as &dyn Provider)]
+                .into_iter()
+                .collect();
+        let out_on = check_updates_inner(
+            &ctx(),
+            &mut store,
+            &providers_on,
+            &sel(),
+            None,
+            Some(720 * 60),
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls_on.load(Ordering::SeqCst),
+            1,
+            "the first online check inside the TTL window refetches"
+        );
+        assert_eq!(
+            out_on.updates.len(),
+            1,
+            "no false clean from data never verified online"
+        );
+        assert_eq!(out_on.updates[0].target.file_id, "new");
+        // the genuine network answer DOES stamp the row
+        assert_eq!(
+            store
+                .get(ProviderKind::Curse, "2382")
+                .unwrap()
+                .last_checked,
+            Some(now_unix()),
+            "a fresh network answer earns the stamp"
+        );
+    }
+
     #[test]
     fn auto_update_targets_filters() {
         let mut store = StateStore::default();
