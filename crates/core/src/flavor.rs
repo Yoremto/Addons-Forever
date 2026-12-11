@@ -213,6 +213,27 @@ pub fn version_to_interface(v: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// AF-IMP4 I-2 (AF-QA2 I-2): the ini `game_version` is a human field, and
+    /// published/labelled versions carry the client suffix (`1.60.1-forever`,
+    /// `1.60.1_wotlk`, `1.60.1 (WoW Forever)`). The raw `parts.parse()` rejected
+    /// the suffix, so `version_to_interface` returned None and
+    /// `FileSelect::from_cfg_channel` silently fell back to `unwrap_or(0)` —
+    /// the game capability was lost for that install.
+    #[test]
+    fn version_to_interface_accepts_flavor_suffixed_version() {
+        assert_eq!(version_to_interface("1.60.1-forever"), Some(16001));
+        assert_eq!(version_to_interface("1.60.1_wotlk"), Some(16001));
+        assert_eq!(version_to_interface("1.60.1 (WoW Forever)"), Some(16001));
+        // the plain and truncated forms keep working
+        assert_eq!(version_to_interface("1.60.1"), Some(16001));
+        assert_eq!(version_to_interface(" 1.60.1-forever "), Some(16001));
+        assert_eq!(version_to_interface("1.60-forever"), Some(16000));
+        // and a genuinely non-numeric version is still None (AF-IMP-1 overflow
+        // corpus in `interface_math` stays green)
+        assert_eq!(version_to_interface("garbage-forever"), None);
+        assert_eq!(version_to_interface("1.60.1-beta.2"), None);
+    }
+
     #[test]
     fn interface_math() {
         assert_eq!(interface_to_version(16001), "1.60.1");
