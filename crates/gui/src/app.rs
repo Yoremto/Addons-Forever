@@ -301,6 +301,61 @@ pub fn cancel_remove_dialog(state: &mut Option<RemoveDialog>) {
     *state = None;
 }
 
+/// AF-P3-b spec 2: the modal dialogs the keyboard semantics cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalDialog {
+    Remove,
+    Source,
+    Deps,
+}
+
+/// AF-P3-b spec 2: the outcome of Escape/Enter in a modal dialog, given the
+/// focused widget (`"cancel"`, `"confirm"`, `"apply"`, `"field"`, `"close"`).
+/// Returns `"cancel"` (dismiss, no side effect), `"apply"` (submit), or
+/// `"ignore"` (the key belongs to the focused widget's default behavior, e.g.
+/// checkbox traversal, not to the dialog). THE RULE THE SPEC NAMES: the
+/// destructive confirm is never `"apply"` on a key - the Remove confirm button
+/// is mouse-only by design, and the Cancel button takes focus on open, so
+/// Enter on the freshly opened dialog cancels. The Set-source dialog submits
+/// the text field on Enter. Escape always cancels.
+pub fn dialog_key_outcome(dlg: ModalDialog, focused: &str, key: DialogKey) -> &'static str {
+    match key {
+        DialogKey::Escape => "cancel",
+        DialogKey::Enter => match (dlg, focused) {
+            (ModalDialog::Remove, "cancel") => "cancel",
+            (ModalDialog::Remove, _) => "ignore",
+            (ModalDialog::Source, "field") | (ModalDialog::Source, "apply") => "apply",
+            (ModalDialog::Source, "cancel") => "cancel",
+            (ModalDialog::Source, _) => "ignore",
+            (ModalDialog::Deps, "skip") => "cancel",
+            (ModalDialog::Deps, "install") => "ignore",
+            (ModalDialog::Deps, _) => "ignore",
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogKey {
+    Enter,
+    Escape,
+}
+
+/// AF-P3-b spec 2: the Remove dialog focuses Cancel on open (the safe action
+/// gets Enter), never the confirm.
+pub fn remove_dialog_focus_on_open() -> &'static str {
+    "cancel"
+}
+
+/// AF-P3-b spec 2: render-side helper for the table above: a button fires on
+/// a real mouse click; keyboard activation (Enter/Space on a focused button)
+/// fires only when [`dialog_key_outcome`] says the key maps to that action.
+/// This is what makes "the confirm button is mouse-only" a code fact, not a
+/// comment: the table's answer for the focused confirm is `"ignore"`.
+fn key_activation_fires(resp: &egui::Response, outcome: &str) -> bool {
+    let keyboard_activated = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
+    keyboard_activated && outcome == "apply"
+}
+
 pub struct AppGui {
     pub cfg: Arc<AppConfig>,
     pub data_dir: PathBuf,
@@ -331,6 +386,10 @@ pub struct AppGui {
     pub paste_note: Option<String>,
     /// AF-UX3a spec 1: modal Remove confirmation (see [`RemoveDialog`]).
     pub remove_dialog: Option<RemoveDialog>,
+    /// AF-P3-b spec 2: one-shot "a dialog just opened, give its safe default
+    /// focus" request, consumed by the dialog render (Cancel on Remove, the
+    /// text field on Set source).
+    pub dialog_focus_request: bool,
     pub source_editor: Option<SourceEditor>,
     pub settings_form: Option<Box<AppConfig>>,
     pub settings_msg: Option<String>,
@@ -456,6 +515,7 @@ impl AppGui {
             dep_dialog: None,
             paste_note: None,
             remove_dialog: None,
+            dialog_focus_request: false,
             source_editor: None,
             settings_form: None,
             settings_msg: None,
@@ -1274,6 +1334,8 @@ impl AppGui {
                                 provider: a.provider,
                                 external_id: a.external_id.clone(),
                             });
+                            // AF-P3-b spec 2: focus the text field on open
+                            self.dialog_focus_request = true;
                             close = true;
                         }
                         if ui.button("Install / re-install now").clicked() {
@@ -1296,8 +1358,22 @@ impl AppGui {
         // AF-UX3a spec 1: modal Remove confirmation. The destructive action
         // is the explicit confirm button; Cancel, Escape and the close button
         // dismiss without side effects. No danger color (owner-approved spec).
-        if self.remove_dialog.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // AF-P3-b spec 2: Escape cancels every modal with a no-side-effect
+        // dismiss path (the Remove dialog's existing rule, extended to the
+        // Set-source and Dependencies dialogs; Dependencies Escape = Skip, it
+        // installs nothing, exactly the Skip button's semantics). The pure
+        // rule table is [`dialog_key_outcome`].
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc_pressed && dialog_key_outcome(ModalDialog::Remove, "", DialogKey::Escape) == "cancel"
+        {
             cancel_remove_dialog(&mut self.remove_dialog);
+        }
+        if esc_pressed && dialog_key_outcome(ModalDialog::Source, "", DialogKey::Escape) == "cancel"
+        {
+            self.source_editor = None;
+        }
+        if esc_pressed && dialog_key_outcome(ModalDialog::Deps, "", DialogKey::Escape) == "cancel" {
+            self.dep_dialog = None;
         }
         if let Some(dlg) = self.remove_dialog.clone() {
             let title = if dlg.targets.len() == 1 {
@@ -1308,6 +1384,10 @@ impl AppGui {
             let mut cmds: Vec<Cmd> = Vec::new();
             let mut open = true;
             let mut dismissed = false;
+            // AF-P3-b spec 2: the safe default gets keyboard focus on open
+            // (Cancel, [`remove_dialog_focus_on_open`]) - Enter on a freshly
+            // opened dialog cancels; Tab/arrow traversal is egui's.
+            let focus_open = std::mem::take(&mut self.dialog_focus_request);
             egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
@@ -1332,20 +1412,35 @@ impl AppGui {
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui
-                            .button(if dlg.targets.len() == 1 {
-                                "Remove"
-                            } else {
-                                "Remove all"
-                            })
-                            .clicked()
+                        // MOUSE-ONLY BY DESIGN (spec 2): the destructive
+                        // confirm is never bound to a key - Enter/Space on a
+                        // focused confirm are suppressed here. The keyboard
+                        // path to dismissal is Cancel (focused on open) or
+                        // Escape.
+                        let confirm = ui.button(if dlg.targets.len() == 1 {
+                            "Remove"
+                        } else {
+                            "Remove all"
+                        });
+                        // mouse click fires; keyboard activation fires only if
+                        // the table binds the key (it returns "ignore" for
+                        // the confirm: MOUSE-ONLY BY DESIGN)
+                        let confirm_enter =
+                            dialog_key_outcome(ModalDialog::Remove, "confirm", DialogKey::Enter);
+                        if confirm.clicked_by(egui::PointerButton::Primary)
+                            || key_activation_fires(&confirm, confirm_enter)
                         {
                             for key in confirm_remove_dialog(&mut self.remove_dialog) {
                                 cmds.push(Cmd::Uninstall(key));
                             }
                             dismissed = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        let cancel = ui.button("Cancel");
+                        // the focus target comes from the model: Cancel
+                        if focus_open && remove_dialog_focus_on_open() == "cancel" {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
                             dismissed = true;
                         }
                     });
@@ -1361,6 +1456,9 @@ impl AppGui {
         }
 
         if let Some(ed) = self.source_editor.clone() {
+            // AF-P3-b spec 2: the text field (the point of this dialog) takes
+            // focus on open; Enter submits it (Apply). Escape = Cancel.
+            let focus_open = std::mem::take(&mut self.dialog_focus_request);
             egui::Window::new("Set addon source")
                 .collapsible(false)
                 .resizable(false)
@@ -1383,9 +1481,26 @@ impl AppGui {
                             }
                         });
                     let mut id = ed.external_id.clone();
-                    ui.add(egui::TextEdit::singleline(&mut id).desired_width(320.0).hint_text("e.g. 2382 / BigWigsMods/BigWigs / elvui"));
+                    let id_resp = ui.add(
+                        egui::TextEdit::singleline(&mut id)
+                            .desired_width(320.0)
+                            .hint_text("e.g. 2382 / BigWigsMods/BigWigs / elvui"),
+                    );
+                    if focus_open {
+                        id_resp.request_focus();
+                    }
+                    let field_enter = dialog_key_outcome(ModalDialog::Source, "field", DialogKey::Enter);
+                    let enter_submit = id_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && field_enter == "apply";
                     ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
+                        let apply = ui.button("Apply");
+                        let apply_enter =
+                            dialog_key_outcome(ModalDialog::Source, "apply", DialogKey::Enter);
+                        if apply.clicked_by(egui::PointerButton::Primary)
+                            || key_activation_fires(&apply, apply_enter)
+                            || enter_submit
+                        {
                             if !id.trim().is_empty() {
                                 self.send(Cmd::Override {
                                     key: ed.key.clone(),
@@ -2038,6 +2153,111 @@ mod enrich_ui_tests {
         assert_eq!(ui.header_text().as_deref(), Some("Enriching 300 / 300"));
         ui.finish();
         assert!(!ui.checking);
+    }
+}
+
+#[cfg(test)]
+mod dialog_keyboard_tests {
+    //! AF-P3-b spec 2: the dialog Enter/Esc semantics, as data (the render
+    //! path applies exactly this table; the Remove state machine itself is
+    //! tested in `tabs.rs ux3a_tests`).
+
+    use super::{
+        cancel_remove_dialog, confirm_remove_dialog, dialog_key_outcome, open_remove_dialog,
+        remove_dialog_focus_on_open, DialogKey, ModalDialog, RemoveDialog,
+    };
+
+    #[test]
+    fn escape_cancels_every_modal_from_any_focused_widget() {
+        for dlg in [ModalDialog::Remove, ModalDialog::Source, ModalDialog::Deps] {
+            for focused in [
+                "cancel", "confirm", "apply", "field", "close", "skip", "install",
+            ] {
+                assert_eq!(
+                    dialog_key_outcome(dlg, focused, DialogKey::Escape),
+                    "cancel",
+                    "{dlg:?} / {focused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remove_dialog_enter_cancels_and_confirm_stays_mouse_only() {
+        // Cancel takes focus on open => Enter on a fresh dialog = cancel
+        assert_eq!(remove_dialog_focus_on_open(), "cancel");
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Remove, "cancel", DialogKey::Enter),
+            "cancel"
+        );
+        // Enter on the (tab-focused) destructive confirm: NOT a dispatch, ever
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Remove, "confirm", DialogKey::Enter),
+            "ignore",
+            "the confirm button is mouse-only by design"
+        );
+        // Enter with the confirm never focused (e.g. the label): also inert
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Remove, "none", DialogKey::Enter),
+            "ignore"
+        );
+        // the side-effect rule behind the model: only the confirm button path
+        // (mouse) dispatches; Escape/Cancel produce no commands
+        let mut st = None;
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:1", "One"));
+        cancel_remove_dialog(&mut st); // what Escape/focused-Cancel do
+        assert!(confirm_remove_dialog(&mut st).is_empty());
+    }
+
+    #[test]
+    fn source_dialog_enter_submits_the_field() {
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Source, "field", DialogKey::Enter),
+            "apply"
+        );
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Source, "apply", DialogKey::Enter),
+            "apply"
+        );
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Source, "cancel", DialogKey::Enter),
+            "cancel"
+        );
+        // Enter on the provider combo is traversal, not a submit
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Source, "combo", DialogKey::Enter),
+            "ignore"
+        );
+    }
+
+    #[test]
+    fn deps_dialog_enter_is_default_widget_behavior() {
+        // Deps has no text field: Enter activates the focused widget (egui
+        // default); the dialog adds no Enter dispatch of its own, and Escape
+        // closes (Skip semantics - installs nothing).
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Deps, "install", DialogKey::Enter),
+            "ignore"
+        );
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Deps, "checkbox", DialogKey::Enter),
+            "ignore"
+        );
+        assert_eq!(
+            dialog_key_outcome(ModalDialog::Deps, "skip", DialogKey::Enter),
+            "cancel"
+        );
+    }
+
+    #[test]
+    fn latest_request_wins_replace_is_unchanged() {
+        // spec 2 keeps the dialog semantics AF-UX3a defined: opening a new
+        // request replaces the open dialog (no queue, no side effect).
+        let mut st = None;
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:1", "One"));
+        open_remove_dialog(&mut st, RemoveDialog::single("curse:2", "Two"));
+        assert_eq!(confirm_remove_dialog(&mut st), vec!["curse:2".to_string()]);
+        assert!(st.is_none());
     }
 }
 

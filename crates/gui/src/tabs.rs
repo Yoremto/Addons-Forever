@@ -263,6 +263,8 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     &mut app.remove_dialog,
                     crate::app::RemoveDialog::bulk(&app.selection, &rows),
                 );
+                // AF-P3-b spec 2: Cancel gets focus (Enter = cancel)
+                app.dialog_focus_request = true;
             }
             if ui.button("Clear selection").clicked() {
                 app.selection.clear();
@@ -599,10 +601,14 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             Act::OpenMenu(key) => app.addon_menu = Some(key),
             // AF-UX3a spec 1: per-row Remove opens the modal confirmation;
             // the destructive command runs only from the dialog's confirm.
-            Act::ConfirmUninstall(k, n) => crate::app::open_remove_dialog(
-                &mut app.remove_dialog,
-                crate::app::RemoveDialog::single(k, n),
-            ),
+            Act::ConfirmUninstall(k, n) => {
+                crate::app::open_remove_dialog(
+                    &mut app.remove_dialog,
+                    crate::app::RemoveDialog::single(k, n),
+                );
+                // AF-P3-b spec 2: Cancel gets focus (Enter = cancel)
+                app.dialog_focus_request = true;
+            }
         }
     }
     if let Some(col) = sort_req {
