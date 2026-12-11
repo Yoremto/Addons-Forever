@@ -2758,7 +2758,10 @@ mod tests {
             "AF-FIX V-2: a bootstrap hint binding must land in cfg (and be persisted)"
         );
         let h = &w.cfg.hints["Details"];
-        assert_eq!((h.provider, h.external_id.as_str()), (ProviderKind::Curse, "2382"));
+        assert_eq!(
+            (h.provider, h.external_id.as_str()),
+            (ProviderKind::Curse, "2382")
+        );
         assert!(
             !w.cfg.hints.contains_key("Junk"),
             "Zip pseudo-addons are not a remote source to hint"
