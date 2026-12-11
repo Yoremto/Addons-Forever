@@ -53,6 +53,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Query the release feed; `Some(version)` when it is newer than this build.
 /// One API call, no download. Allowlisted API (api.github.com via net.rs).
 pub async fn check(ctx: &AppCtx, repo: &str) -> Result<Option<String>, String> {
+    Ok(release_info(ctx, repo).await?.into_newer())
+}
+
+/// AF-P3-a: the parsed `releases/latest` record (current release version +
+/// assets). One API call, no download. The CLI `selfupdate check` reports the
+/// feed version even when it is not newer than this build.
+pub async fn release_info(ctx: &AppCtx, repo: &str) -> Result<ReleaseInfo, String> {
     let (owner, name) = repo
         .split_once('/')
         .ok_or("update repo must be `owner/name`")?;
@@ -60,7 +67,7 @@ pub async fn check(ctx: &AppCtx, repo: &str) -> Result<Option<String>, String> {
     let v: serde_json::Value = net::get_json(&ctx.http, &url, &[])
         .await
         .map_err(|e| e.to_string())?;
-    Ok(parse_release(&v)?.into_newer())
+    parse_release(&v)
 }
 
 /// A newer release with the asset to download and its required digest.
