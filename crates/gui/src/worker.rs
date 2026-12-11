@@ -1881,6 +1881,18 @@ fn auto_update_migration_log_line(m: &AutoUpdateMigration) -> String {
     )
 }
 
+/// AF-IMP4 I-4: one line per section name the ini writes more than once. The
+/// loader honours the LAST block key-by-key (so an appended `[network]
+/// offline = true` takes effect); the duplicate is still worth naming in the
+/// Log tab, because a hand-edited ini with two blocks of one name is almost
+/// always an accident waiting to bite on the next edit.
+fn duplicate_section_log_line(name: &str) -> String {
+    format!(
+        "config: the ini repeats the section [{name}]; the LAST block wins key-by-key \
+         (keys only in the earlier block are kept) - merge them into one block"
+    )
+}
+
 /// AF-UX3a spec 3: sync managed store rows to the global auto-update
 /// setting. Local pseudo-addons are never auto-updated and keep their flag
 /// at false. AF-P3-c spec 4: returns the keys of the rows it changed (the
@@ -2074,10 +2086,18 @@ async fn run_inner(
     // flags on the very first save from this process - the migration is
     // one-time and the worker stays the single ini writer (AF-IMP-1).
     if let Some(m) = migration {
-        w.log(auto_update_migration_log_line(&m));
-        let path = addons_forever_core::config::AppConfig::config_path(&data_dir);
-        if let Err(e) = w.cfg.save(&path) {
-            w.log(format!("auto-update migration save failed: {e}"));
+        // AF-IMP4 I-4: a section name the ini repeats. The loader resolved it
+        // (last block wins, key by key); say so once per name, so the user can
+        // see the merge in the Log tab.
+        for name in &m.duplicate_sections {
+            w.log(duplicate_section_log_line(name));
+        }
+        if m.flags_found > 0 {
+            w.log(auto_update_migration_log_line(&m));
+            let path = addons_forever_core::config::AppConfig::config_path(&data_dir);
+            if let Err(e) = w.cfg.save(&path) {
+                w.log(format!("auto-update migration save failed: {e}"));
+            }
         }
     }
     // AF-P3-c spec 4: the startup seed (ini rows) is the connect full sync.
@@ -2889,6 +2909,49 @@ mod tests {
     fn provider_str_id(p: &str, id: &str) -> String {
         let _ = p;
         id.into()
+    }
+
+    /// AF-IMP4 I-4: the log tab gets ONE line per duplicated section name, and
+    /// the loader is what feeds it (the report is `Some` for duplicates alone,
+    /// so a file with no legacy flags is not silently skipped).
+    #[test]
+    fn duplicate_sections_log_one_line_per_section() {
+        let line = duplicate_section_log_line("network");
+        assert!(line.contains("[network]"), "names the section: {line}");
+        assert!(
+            line.contains("LAST block wins"),
+            "says what happens: {line}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AppConfig::config_path(tmp.path());
+        std::fs::write(
+            &path,
+            "[network]\noffline = false\n[network]\noffline = true\n[ui]\nscale = 1.0\n[ui]\ntheme = dark\n",
+        )
+        .unwrap();
+        let (cfg, rep) = AppConfig::load_with_report(&path).unwrap();
+        let rep = rep.expect("duplicated sections are reported");
+        assert_eq!(
+            rep.duplicate_sections,
+            vec!["network".to_string(), "ui".to_string()]
+        );
+        assert_eq!(rep.flags_found, 0, "no legacy flags here");
+        assert!(cfg.network.offline, "the last block wins");
+        assert_eq!(cfg.ui.theme, addons_forever_core::config::Theme::Dark);
+        // exactly one line per name, the way `run_inner` emits them
+        let lines: Vec<String> = rep
+            .duplicate_sections
+            .iter()
+            .map(|n| duplicate_section_log_line(n))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("[network]") && lines[1].contains("[ui]"));
+
+        // a clean ini reports nothing, so the worker logs nothing
+        std::fs::write(&path, "[network]\noffline = true\n").unwrap();
+        let (_, rep) = AppConfig::load_with_report(&path).unwrap();
+        assert!(rep.is_none(), "no duplicates, no report, no log line");
     }
 
     /// AF-UX3a spec 3: the startup migration log line - the worker records

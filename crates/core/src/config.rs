@@ -294,6 +294,18 @@ impl AppConfig {
     /// AF-UX3a: load, and report the per-addon `auto_update` -> global
     /// migration when the file carried legacy flags. A file with no flags
     /// leaves `[updates] auto_update` untouched and reports `None`.
+    ///
+    /// AF-IMP4 I-4: a section name written twice is a real thing users do
+    /// (append a `[network] offline = true` block to the end of the file), and
+    /// rust-ini's `Ini::section()` reads only the FIRST instance, so the
+    /// appended setting used to be silently ignored. `[app]`, `[updates]`,
+    /// `[network]` and `[ui]` are now read through a last-section-wins,
+    /// key-level merge, every duplicated name is logged with `tracing::warn!`,
+    /// and the names ride along in
+    /// `AutoUpdateMigration::duplicate_sections` for the GUI log tab. A
+    /// duplicate key inside ONE section instance keeps rust-ini's
+    /// first-occurrence-wins; duplicated `[addon]`/`[hint]` sections keep
+    /// last-wins REPLACING (each is a whole record).
     pub fn load_with_report(path: &Path) -> Result<(Self, Option<AutoUpdateMigration>)> {
         if !path.exists() {
             let cfg = AppConfig::default();
@@ -442,6 +454,75 @@ fn kv_bool_opt(s: &mut String, k: &str, v: Option<bool>) {
     }
 }
 
+/// AF-IMP4 I-4: one section name's merged key view (see [`merged_sections`]).
+/// Mirrors the `rust_ini::Properties::get` shape the section readers use.
+#[derive(Debug, Default)]
+struct MergedSection(BTreeMap<String, String>);
+
+impl MergedSection {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+}
+
+/// AF-IMP4 I-4 (AF-QA2): the LAST-section-wins, key-level-merged view of a
+/// parsed ini, plus the sorted list of section names that appear more than
+/// once.
+///
+/// Why: rust-ini stores duplicate `[section]` blocks as SEPARATE instances of
+/// the same key in a `ListOrderedMultimap`, and `Ini::section(Some(name))`
+/// returns only the FIRST instance. A user who appends
+///
+/// ```ini
+/// [network]
+/// offline = true
+/// ```
+///
+/// to the end of the file (the natural hand-edit: you add, you do not go
+/// hunting for the existing block) was silently ignored — a privacy setting
+/// that does not take effect. So the fixed sections are read through this
+/// merged view:
+///
+/// * **Last section wins per key**: instances are merged in document order,
+///   so a key set by a later block of the same name overrides the earlier one.
+/// * **Key-level merge, not replacement**: a key ONLY an earlier block carries
+///   is preserved. Nothing the user wrote is dropped.
+/// * **Duplicate key inside ONE section instance**: the FIRST occurrence wins,
+///   exactly rust-ini's own `get()` behavior — unchanged, and why the merge
+///   takes each instance's own first-wins map.
+///
+/// Dynamic `[addon <id>]` / `[hint <folder>]` sections are NOT read through
+/// the merged view: each carries a whole record, so the existing
+/// last-wins-REPLACING loop over `ini.iter()` is kept. Their names are still
+/// reported as duplicates. The unnamed (general) section is skipped: no
+/// reader consumes it.
+fn merged_sections(ini: &Ini) -> (BTreeMap<String, MergedSection>, Vec<String>) {
+    let mut merged: BTreeMap<String, MergedSection> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, props) in ini.iter() {
+        let Some(name) = name else { continue };
+        *counts.entry(name.to_string()).or_insert(0) += 1;
+        // one instance on its own: first occurrence of a key wins (rust-ini get())
+        let mut instance: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in props.iter() {
+            instance
+                .entry(k.to_string())
+                .or_insert_with(|| v.to_string());
+        }
+        // merge into the accumulator: the later instance overwrites per key
+        let acc = merged.entry(name.to_string()).or_default();
+        for (k, v) in instance {
+            acc.0.insert(k, v);
+        }
+    }
+    let duplicates = counts
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(name, _)| name)
+        .collect();
+    (merged, duplicates)
+}
+
 #[cfg(test)]
 fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
     Ok(cfg_from_ini_with_report(ini)?.0)
@@ -453,9 +534,31 @@ fn cfg_from_ini(ini: &Ini) -> Result<AppConfig> {
 /// per-addon values are cleared from the in-memory config, so the next save
 /// strips them from the file; every other key is untouched. An ini with no
 /// per-addon flags leaves the global as written and reports `None`.
+///
+/// AF-IMP4 I-4: `[app]`, `[updates]`, `[network]` and `[ui]` are read through
+/// the last-section-wins, key-level merged view ([`merged_sections`]), and
+/// every duplicated section name (fixed, `[addon <id>]` and `[hint <folder>]`
+/// alike) is logged with `tracing::warn!` and named in
+/// `AutoUpdateMigration::duplicate_sections`. The report is `Some` when there
+/// is a legacy flag collapse OR at least one duplicated section.
+///
+/// Duplicate `[addon <id>]` / `[hint <folder>]` sections keep last-wins
+/// REPLACING (each carries a whole record), and a duplicate key inside ONE
+/// section instance keeps rust-ini's first-occurrence-wins.
 fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMigration>)> {
     let mut cfg = AppConfig::default();
-    if let Some(s) = ini.section(Some("app")) {
+    // AF-IMP4 I-4: the fixed sections are read through the merged view, so a
+    // second `[app]`/`[updates]`/`[network]`/`[ui]` block overrides the first
+    // key by key instead of being ignored (see `merged_sections`).
+    let (merged, duplicate_sections) = merged_sections(ini);
+    for name in &duplicate_sections {
+        tracing::warn!(
+            section = %name,
+            "config: duplicated [section] block: the LAST block of the name wins key-by-key; \
+             merge your ini so each section appears once"
+        );
+    }
+    if let Some(s) = merged.get("app") {
         if let Some(v) = s.get("flavor").and_then(Flavor::parse) {
             cfg.app.flavor = v;
         }
@@ -470,7 +573,7 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
             .map(|v| parse_bool(v, false))
             .unwrap_or(cfg.app.self_update);
     }
-    if let Some(s) = ini.section(Some("updates")) {
+    if let Some(s) = merged.get("updates") {
         cfg.updates.auto_update = s
             .get("auto_update")
             .map(|v| parse_bool(v, true))
@@ -500,7 +603,7 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
             .map(|v| parse_bool(v, true))
             .unwrap_or(cfg.updates.keep_backups);
     }
-    if let Some(s) = ini.section(Some("network")) {
+    if let Some(s) = merged.get("network") {
         if let Some(v) = s.get("curse_api_key").filter(|v| !v.trim().is_empty()) {
             cfg.network.curse_api_key = v.to_string();
         }
@@ -511,7 +614,7 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
             .map(|v| parse_bool(v, false))
             .unwrap_or(false);
     }
-    if let Some(s) = ini.section(Some("ui")) {
+    if let Some(s) = merged.get("ui") {
         if let Some(v) = s.get("theme").and_then(Theme::parse) {
             cfg.ui.theme = v;
         }
@@ -628,8 +731,17 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
             .filter(|v| !v.is_empty());
         cfg.addons.insert(key, o);
     }
-    let migration = collapse_per_addon_auto_flags(&mut cfg);
-    Ok((cfg, migration))
+    let mut migration = collapse_per_addon_auto_flags(&mut cfg);
+    if !duplicate_sections.is_empty() {
+        // The report carries the duplicate names even when no legacy flag
+        // collapse happened, so the GUI can log them (worker.rs).
+        let rep = migration.get_or_insert_with(|| AutoUpdateMigration {
+            global_on: cfg.updates.auto_update,
+            ..Default::default()
+        });
+        rep.duplicate_sections = duplicate_sections;
+    }
+    Ok((cfg, migration.filter(|r| !r.is_noop())))
 }
 
 fn collapse_per_addon_auto_flags(cfg: &mut AppConfig) -> Option<AutoUpdateMigration> {
