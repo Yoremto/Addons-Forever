@@ -3091,6 +3091,76 @@ mod p3c_sort_tests {
         }
     }
 
+    /// AF-IMP4 I-1 (AF-QA2 I-1): the Installed/Available sort key dropped the
+    /// letter tag (`version_key` keeps digits only) and fell back to a raw
+    /// lowercase string, which INVERTS the order for version-shaped strings:
+    /// `1.0.0c` sorted BELOW `v1.0.0` while `version_cmp` ranks it above. The
+    /// column must agree with `version_cmp`.
+    #[test]
+    fn sort_by_installed_column_orders_letter_tags() {
+        let mut rows = Vec::new();
+        for (key, v) in [
+            ("curse:1", "1.0.1"),
+            ("curse:2", "1.0.0c"),
+            ("curse:3", "v1.0.0"),
+            ("curse:4", "1.0.0"),
+        ] {
+            let mut r = row(key, key, ProviderKind::Curse);
+            r.installed_version = Some(v.into());
+            rows.push(r);
+        }
+        let mut refs: Vec<&AddonState> = rows.iter().collect();
+        sort_addons(&mut refs, 1, true);
+        let got: Vec<&str> = refs
+            .iter()
+            .map(|a| a.installed_version.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec!["1.0.0", "v1.0.0", "1.0.0c", "1.0.1"],
+            "1.0.0 == v1.0.0 on the core (raw string breaks the tie), then the \
+             letter-tag row, then 1.0.1 - the order version_cmp gives"
+        );
+        sort_addons(&mut refs, 1, false);
+        let got: Vec<&str> = refs
+            .iter()
+            .map(|a| a.installed_version.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec!["1.0.1", "1.0.0c", "v1.0.0", "1.0.0"],
+            "descending is the exact inversion"
+        );
+        // the column agrees with `version_cmp` pairwise (the acceptance rule)
+        for (i, a) in refs.iter().enumerate() {
+            for b in refs.iter().skip(i + 1) {
+                let (va, vb) = (
+                    a.installed_version.as_deref().unwrap(),
+                    b.installed_version.as_deref().unwrap(),
+                );
+                assert_eq!(
+                    addons_forever_core::util::version_cmp(va, vb),
+                    std::cmp::Ordering::Greater,
+                    "descending column must list {va} before {vb}"
+                );
+            }
+        }
+        // the Available column (2) carries the tag too
+        let mut avail = Vec::new();
+        for (key, v) in [("curse:5", "2.0.0"), ("curse:6", "2.0.0b")] {
+            let mut r = row(key, key, ProviderKind::Curse);
+            r.pending_update = Some(PendingUpdate {
+                file_id: "f".into(),
+                version: v.into(),
+            });
+            avail.push(r);
+        }
+        let mut refs: Vec<&AddonState> = avail.iter().collect();
+        sort_addons(&mut refs, 2, true);
+        assert_eq!(refs[0].pending_update.as_ref().unwrap().version, "2.0.0");
+        assert_eq!(refs[1].pending_update.as_ref().unwrap().version, "2.0.0b");
+    }
+
     /// The BASELINE comparator (the code AF-P3-c replaced, verbatim): the
     /// golden reference for the parity test - recomputing `versionish()` and
     /// `to_lowercase()` per side per comparison.
