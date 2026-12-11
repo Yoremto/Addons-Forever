@@ -2899,14 +2899,17 @@ mod tests {
         let m = AutoUpdateMigration {
             flags_found: 3,
             global_on: true,
+            ..Default::default()
         };
         let line = auto_update_migration_log_line(&m);
         assert!(line.contains("3"), "counts the flags: {line}");
         assert!(line.contains("on"), "names the collapsed state: {line}");
-        let off = auto_update_migration_log_line(&AutoUpdateMigration {
+        let off = AutoUpdateMigration {
             flags_found: 1,
             global_on: false,
-        });
+            ..Default::default()
+        };
+        let off = auto_update_migration_log_line(&off);
         assert!(off.contains("off"));
         // core guarantees the one-time part: no flags on reload => no report
         let mut cfg = AppConfig::default();
