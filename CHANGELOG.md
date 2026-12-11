@@ -8,9 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a),
-built and verified locally; the offline suite is 240 tests (156 core + 84 GUI)
-with 12 ignored live/profiling tests.
+The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
+AF-P3-b), built and verified locally; the offline suite is 260 tests (157 core
++ 103 GUI) with 12 ignored live/profiling tests.
 
 ### Added
 
@@ -40,6 +40,29 @@ with 12 ignored live/profiling tests.
 - CLI test module: scripted command-matrix harness (exit codes, `--json`
   shapes, uninstall matching, flags round-trip); GUI state tests for the
   enrichment header lifecycle (AF-PERF p3, AF-P3-a).
+- Keyboard accelerators (AF-P3-b spec 1): `Alt+1..4` tabs, `Ctrl+Tab` cycle,
+  `F5`/`Ctrl+R` scan, `Ctrl+U` check, `Ctrl+Shift+U` update all - same
+  commands and busy guards as the buttons, inert while a modal is open;
+  keys shown in tooltips, Settings > About and `docs/KEYBOARD.md`.
+- Dialog keyboard model (AF-P3-b spec 2): Escape closes the Set-source and
+  Dependencies dialogs (was: Remove only); the Remove dialog focuses Cancel
+  on open, Enter = cancel, and the destructive confirm is mouse-only by
+  design; the Set-source dialog focuses its field on open, Enter submits.
+- Screen-reader labels via AccessKit (AF-P3-b spec 3): per-row accessible
+  text (name, source, version, state), status badges mirrored as text,
+  named icon-only controls, labeled tab/action buttons.
+- Tray mode announces itself (AF-P3-b spec 6): one-time toast + tray
+  tooltip on the first minimize-to-tray; closing quits (with a one-time
+  notice) when `minimize_to_tray` is on and the platform has no tray.
+- "Restart now" after a completed app self-update (AF-P3-b spec 8): a
+  persistent banner ("Update installed - vX is ready") with Restart now /
+  Later; the relaunch spawns the GUI detached after the close is
+  requested, so the single-instance lock transfers cleanly.
+- Discover reports a capped search honestly (AF-P3-b spec 4): "Showing N of
+  M - refine your query" with the provider total, "Showing first N results"
+  when the count is unknown.
+- Unmanaged addons read "Unmanaged (local folder)" in the Source column and
+  tooltip (AF-P3-b spec 5) - "Zip URL" was never true for them.
 
 ### Changed
 
@@ -57,6 +80,10 @@ with 12 ignored live/profiling tests.
   toolbar, adaptive filter, busy-label truncation (AF-UX3b spec 7).
 - Bare `addons-forever cli selfupdate` is deprecated: it warns and runs
   `selfupdate check`.
+- The addons and Discover table sorts persist across sessions in the
+  `[ui]` ini section (`sort_col`, `sort_dir`, `discover_sort_col`,
+  `discover_sort_dir`, with defaults for old ini files) (AF-P3-b spec 7);
+  saved through the existing worker autosave path on header click.
 
 ### Fixed
 
