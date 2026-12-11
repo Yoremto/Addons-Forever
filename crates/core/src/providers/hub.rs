@@ -126,6 +126,26 @@ pub(crate) struct HubRelease {
 pub(crate) struct HubGameVersion {
     #[serde(default)]
     pub game_type: Option<String>,
+    /// The interface number this release was built for (e.g. `16001`). The
+    /// live API and the test fixture send it as a **string**; numbers are
+    /// tolerated, non-numeric degrades to `None`. Capability metadata: kept
+    /// for capability use, never used as `RemoteFile::version` (AF-IMP4 I-3).
+    #[serde(default, deserialize_with = "de_opt_u32_loose")]
+    pub interface: Option<u32>,
+}
+
+/// Loose `u32` for flaky hub fields: string ("16001"), number, `null` and
+/// missing → `Some(n)`/`None`; anything non-numeric → `None` (never an error).
+fn de_opt_u32_loose<'de, D>(d: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::String(s) => s.trim().parse::<u32>().ok(),
+        serde_json::Value::Number(n) => n.as_u64().and_then(|x| u32::try_from(x).ok()),
+        _ => None,
+    })
 }
 
 /// Live hub sends `addonFolders` as objects (`{folder_name, …}`); the older
@@ -314,6 +334,14 @@ pub fn name_similarity(a: &str, b: &str) -> f64 {
     inter as f64 / union as f64
 }
 
+/// Tag-style version (AF-IMP4 I-3): a dotted release version — `X.Y`/`X.Y.Z`
+/// with an optional leading `v` (the comparator vocabulary: `util::version_key`
+/// is digits-only, so a dotted version keys to ≥2 numeric components; a bare
+/// interface number like `11502` keys to one and is NOT tag-style).
+fn tag_style_version(v: &str) -> bool {
+    crate::util::version_key(v).len() >= 2
+}
+
 pub(crate) fn build_files(releases: &[HubRelease]) -> Vec<RemoteFile> {
     let mut files: Vec<RemoteFile> = Vec::new();
     for (idx, r) in releases.iter().enumerate() {
@@ -322,10 +350,21 @@ pub(crate) fn build_files(releases: &[HubRelease]) -> Vec<RemoteFile> {
         };
         let tag = nonempty(r.tag_name.as_ref());
         let toc = nonempty(r.toc_version.as_ref());
-        let version = toc
-            .or(tag.clone())
+        // AF-IMP4 I-3: `version` is user-visible and feeds version_cmp, so
+        // the TAG-STYLE version wins: (a) tag_name if tag-style, (b)
+        // toc_version if tag-style, (c) tag_name, (d) toc_version,
+        // (e) release-{idx}. The hub publishes interface numbers (e.g.
+        // 11502) as toc_version on GitHub-sourced addons; as a version they
+        // compare far above a dotted TOC version and fabricate a one-shot
+        // "update". The interface number stays in HubGameVersion::interface.
+        let file_id = tag.clone().unwrap_or_else(|| url.clone());
+        let version = tag
+            .clone()
+            .filter(|v| tag_style_version(v))
+            .or_else(|| toc.clone().filter(|v| tag_style_version(v)))
+            .or(tag)
+            .or(toc)
             .unwrap_or_else(|| format!("release-{idx}"));
-        let file_id = tag.unwrap_or_else(|| url.clone());
         let mut flavors: Vec<Flavor> = Vec::new();
         for gt in r
             .game_versions
@@ -677,7 +716,9 @@ mod tests {
         assert_eq!(meta.files[0].file_name, "ElvUI.zip"); // release.name (asset file name)
                                                           // ms-precision ISO ("…T05:19:48.000Z") parses
         assert!(meta.files[0].date.unwrap() > 1_793_000_000);
-        assert_eq!(meta.files[1].version, "12.0.1"); // toc_version preferred
+        // AF-IMP4 I-3: the tag-style tag ("v1.1" = X.Y) is preferred over
+        // toc_version; the old rule preferred toc unconditionally ("12.0.1").
+        assert_eq!(meta.files[1].version, "v1.1");
         assert_eq!(meta.files[1].flavors, vec![Flavor::Retail]); // game_type fallback, single
         assert_eq!(meta.files[1].file_name, "ElvUI-12.0.1.zip");
         assert!(meta.files[0].date.unwrap() > meta.files[1].date.unwrap());
@@ -739,6 +780,11 @@ mod tests {
             meta.files[0].version
         );
         assert_eq!(meta.files[0].file_id, "1.4.9", "file_id stays tag_name-based");
+        assert_eq!(
+            addon.releases[0].game_versions[0].interface,
+            Some(11502),
+            "the interface number is parsed into its own field (string form), not dropped"
+        );
     }
 
     #[test]
@@ -759,6 +805,11 @@ mod tests {
         .expect("hub addon parses");
         let meta = build_meta(&addon).expect("meta");
         assert_eq!(meta.files[0].version, "16001", "fallback (e) keeps the interface number");
+        assert_eq!(
+            addon.releases[0].game_versions[0].interface,
+            Some(16001),
+            "the interface number is parsed into its own field (string form), not dropped"
+        );
         let f = &meta.files[0];
         assert!(!crate::engine::update::is_update(
             Some(f.file_id.as_str()),
@@ -791,6 +842,30 @@ mod tests {
             "the interface number {:?} fabricated a one-shot update over the installed 1.4.9",
             f.version
         );
+    }
+
+    #[test]
+    fn hub_interface_number_parse() {
+        // AF-IMP4 I-3: game_versions[].interface arrives as a string on the
+        // live API (and in the search fixture); numbers are tolerated,
+        // non-numeric degrades to None, missing is None — never a parse error.
+        let release: HubRelease = serde_json::from_str(
+            r#"{"game_versions":[
+                {"game_type":"forever","interface":"16001"},
+                {"game_type":"retail","interface":120105},
+                {"game_type":"forever","interface":"n/a"},
+                {"game_type":"forever"}
+            ]}"#,
+        )
+        .expect("release parses");
+        assert_eq!(release.game_versions[0].interface, Some(16001));
+        assert_eq!(release.game_versions[1].interface, Some(120105));
+        assert_eq!(release.game_versions[2].interface, None);
+        assert_eq!(release.game_versions[3].interface, None);
+        // null tolerated (hub fields are flaky)
+        let release: HubRelease =
+            serde_json::from_str(r#"{"game_versions":[{"interface":null}]}"#).expect("null ok");
+        assert_eq!(release.game_versions[0].interface, None);
     }
 
     #[test]
