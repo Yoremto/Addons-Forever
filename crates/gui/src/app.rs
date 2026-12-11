@@ -1050,7 +1050,10 @@ impl AppGui {
                     .hint_text("filter addons...")
                     .margin(egui::Margin::symmetric(8, 8)),
             );
-            if !self.filter.is_empty() && ui.button("✕").clicked() {
+            let clear = ui.button("✕");
+            // AF-P3-b spec 3: glyph-only button -> explicit a11y name
+            tabs::set_a11y_label(&clear, egui::Role::Button, true, "Clear the filter".into());
+            if !self.filter.is_empty() && clear.clicked() {
                 self.filter.clear();
             }
 
@@ -1147,7 +1150,15 @@ impl AppGui {
                         ui.weak(format!("{n} row failure(s) - see the row icons"));
                     }
                 }
-                if ui.small_button("✕").clicked() {
+                let dismiss = ui.small_button("✕");
+                // AF-P3-b spec 3: glyph-only button -> explicit a11y name
+                tabs::set_a11y_label(
+                    &dismiss,
+                    egui::Role::Button,
+                    true,
+                    "Dismiss the update-all report".into(),
+                );
+                if dismiss.clicked() {
                     self.apply_banner = None;
                 }
             }

@@ -299,6 +299,14 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 let mut checked = tri == Some(true);
                 let resp =
                     ui.add(egui::Checkbox::new(&mut checked, "Sel").indeterminate(tri.is_none()));
+                // AF-P3-b spec 3: "Sel" is the visible label; the a11y name
+                // spells out the action.
+                set_a11y_label(
+                    &resp,
+                    egui::Role::CheckBox,
+                    true,
+                    "Select all visible rows".into(),
+                );
                 if resp
                     .on_hover_text("Select / deselect all visible rows")
                     .changed()
@@ -357,16 +365,37 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             body.rows(38.0, rows.len(), |mut row| {
                 let a = rows[row.index()].clone();
                 let has_update = updates.contains(&a.key);
+                // AF-P3-b spec 3: the row's accessible name, computed from the
+                // same data the cells render (one source of truth, pure fn).
+                let badge = app.rows.badge(&a.key, now).cloned();
+                let a11y_status = row_status_word(
+                    is_unmanaged_local(a.provider, &a.external_id),
+                    has_update,
+                    a.ignored,
+                    matches!(badge, Some(crate::rowstate::RowStatus::Failed { .. })),
+                    matches!(badge, Some(crate::rowstate::RowStatus::Running { .. })),
+                );
+                let a11y_text = row_a11y_text(&a, a11y_status);
 
                 row.col(|ui| {
                     // AF-UX3a spec 2: the row checkbox is a plain multi-select
                     // checkbox (it used to be the per-addon Auto toggle).
                     let mut on = app.selection.contains(&a.key);
-                    if ui
+                    let chk = ui
                         .checkbox(&mut on, "")
-                        .on_hover_text("Select this addon for bulk actions")
-                        .changed()
-                    {
+                        .on_hover_text("Select this addon for bulk actions");
+                    // spec 3: the row's first focus stop reads the WHOLE row
+                    let chk_on = on;
+                    let row_name = a11y_text.clone();
+                    chk.widget_info(move || {
+                        egui::WidgetInfo::selected(
+                            egui::Role::CheckBox,
+                            true,
+                            chk_on,
+                            row_name.clone(),
+                        )
+                    });
+                    if chk.changed() {
                         toggle_selection(&mut app.selection, &a.key);
                     }
                 });
@@ -377,26 +406,40 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     // is a persistent icon (it does NOT self-dismiss, the
                     // trace window is where it is acknowledged).
                     use crate::rowstate::RowStatus;
-                    let badge = app.rows.badge(&a.key, now).cloned();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         match &badge {
-                            Some(RowStatus::Running { .. }) => {
-                                ui.spinner();
+                            Some(RowStatus::Running { phase, .. }) => {
+                                let sp = ui.spinner();
+                                // spec 3: the spinner is an icon - mirror it
+                                set_a11y_label(
+                                    &sp,
+                                    egui::Role::Status,
+                                    true,
+                                    format!("working: {phase}"),
+                                );
                             }
                             Some(RowStatus::Done { text, .. }) => {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new("\u{2713}")
-                                            .color(tone(ui, Tone::Good))
-                                            .strong(),
+                                let done = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new("\u{2713}")
+                                                .color(tone(ui, Tone::Good))
+                                                .strong(),
+                                        )
+                                        .selectable(false),
                                     )
-                                    .selectable(false),
-                                )
-                                .on_hover_text(text.clone());
+                                    .on_hover_text(text.clone());
+                                // spec 3: the check glyph reads as its text
+                                set_a11y_label(
+                                    &done,
+                                    egui::Role::Status,
+                                    true,
+                                    format!("done: {text}"),
+                                );
                             }
                             Some(RowStatus::Failed { text, .. }) => {
-                                if ui
+                                let warn = ui
                                     .add(
                                         egui::Label::new(
                                             egui::RichText::new("\u{26a0}")
@@ -406,9 +449,16 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                         .selectable(false),
                                     )
                                     .on_hover_text(format!("{text}  -  open the trace"))
-                                    .interact(egui::Sense::click())
-                                    .clicked()
-                                {
+                                    .interact(egui::Sense::click());
+                                // spec 3: a clickable icon is a button to a
+                                // screen reader - name it with the failure
+                                set_a11y_label(
+                                    &warn,
+                                    egui::Role::Button,
+                                    true,
+                                    format!("failed: {text} - open the trace"),
+                                );
+                                if warn.clicked() {
                                     trace_req = Some((a.key.clone(), a.name.clone()));
                                 }
                             }
@@ -426,6 +476,8 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         if a.ignored {
                             txt = txt.strikethrough().weak();
                         }
+                        // the visible name IS the accessible name (Label emits
+                        // its text to the a11y tree; a11y_text adds the rest)
                         ui.add(egui::Label::new(txt).truncate().selectable(false));
                     });
                     // AF-UX3b spec 6: drop folder names that just repeat the
@@ -1138,6 +1190,61 @@ pub fn discover_results_text(shown: usize, total: u32, cap: usize) -> String {
     }
 }
 
+/// AF-P3-b spec 3: the accessibility text of an addons-table row: name,
+/// source label, installed version, state word. One string, one source: the
+/// row's checkbox carries it (below), so a screen reader reads the whole row
+/// at the first focus stop.
+///
+/// SCOPE (sensible minimum, not a full AT UX audit - documented in
+/// docs/KEYBOARD.md): every interactive widget has a non-empty text label;
+/// the icon-only state badges mirror their state as accessible text; the
+/// table is exposed as labeled rows, not as a structured grid with
+/// row/column headers (egui 0.37 emits per-widget names to AccessKit; grid
+/// semantics are an egui limitation, not a shortcut we skipped).
+pub fn row_a11y_text(a: &addons_forever_core::store::AddonState, status: &str) -> String {
+    format!(
+        "{}, {}, installed {}, {}",
+        a.name,
+        source_label(a.provider, &a.external_id),
+        a.installed_version.as_deref().unwrap_or("unknown"),
+        status
+    )
+}
+
+/// AF-P3-b spec 3: the state word of a row, for [`row_a11y_text`]. The
+/// visible badges (AF-UX3b spec 5) map 1:1 onto these words.
+pub fn row_status_word(
+    unmanaged: bool,
+    has_update: bool,
+    ignored: bool,
+    failed: bool,
+    running: bool,
+) -> &'static str {
+    // order = the badge's visual priority in the row builder
+    if running {
+        "working"
+    } else if failed {
+        "failed"
+    } else if unmanaged {
+        "unmanaged local folder"
+    } else if ignored {
+        "ignored"
+    } else if has_update {
+        "update available"
+    } else {
+        "up to date"
+    }
+}
+
+/// AF-P3-b spec 3: mirror a widget's state into the platform accessibility
+/// layer. egui 0.37 emits `WidgetInfo` to AccessKit when a screen reader is
+/// active; plain glyphs ("✕", "⚠") carry no readable text, so every
+/// icon-only control registers its label here (and keeps the hover text for
+/// mouse users - hover text alone is NOT enough for the a11y tree).
+pub fn set_a11y_label(resp: &egui::Response, role: egui::Role, enabled: bool, label: String) {
+    resp.widget_info(move || egui::WidgetInfo::labeled(role, enabled, label.clone()));
+}
+
 /// Clipboard read with a retry budget. egui's own Ctrl+V swallows the
 /// keypress silently when the OS clipboard is momentarily held by another
 /// process (clipboard managers, remote desktop agents); this button is the
@@ -1775,6 +1882,15 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 }
             });
             cmds.extend(cmds2);
+            // AF-P3-b spec 3: what the accessibility pass covers.
+            ui.label(
+                egui::RichText::new(
+                    "Screen-reader labels cover navigation, actions, and addon rows; \
+                     the table's visual state badges are mirrored as text for accessibility.",
+                )
+                .small()
+                .weak(),
+            );
             ui.checkbox(
                 &mut form.app.self_update,
                 "Install app updates automatically (checked on startup)",
@@ -1861,7 +1977,10 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     if let Some(m) = app.settings_msg.clone() {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(m).weak());
-            if ui.small_button("✕").clicked() {
+            let dismiss = ui.small_button("✕");
+            // AF-P3-b spec 3: glyph-only button -> explicit a11y name
+            set_a11y_label(&dismiss, egui::Role::Button, true, "Dismiss".into());
+            if dismiss.clicked() {
                 app.settings_msg = None;
             }
         });
@@ -2281,8 +2400,8 @@ mod af_ux3b_text_tests {
     //! AF-UX3b spec 6: middle ellipsis, folder sub-line dedupe, sort marker.
 
     use super::{
-        discover_results_text, is_unmanaged_local, middle_ellipsis, sort_indicator, source_label,
-        sub_line, VERSION_MAX_CHARS,
+        discover_results_text, is_unmanaged_local, middle_ellipsis, row_a11y_text, row_status_word,
+        sort_indicator, source_label, sub_line, VERSION_MAX_CHARS,
     };
     use addons_forever_core::types::ProviderKind;
 
@@ -2410,6 +2529,69 @@ mod af_ux3b_text_tests {
         assert_eq!(source_label(ProviderKind::Curse, "2382"), "CurseForge");
         // a folder literally named "x" in an id without the prefix is managed
         assert!(!is_unmanaged_local(ProviderKind::Zip, "my:local thing"));
+    }
+
+    // ---- AF-P3-b spec 3: the row accessible text ----
+
+    fn a11y_addon(key: &str, version: Option<&str>) -> addons_forever_core::store::AddonState {
+        let (p, id) = key.split_once(':').unwrap();
+        addons_forever_core::store::AddonState {
+            key: key.into(),
+            provider: ProviderKind::parse(p).unwrap(),
+            external_id: id.into(),
+            name: "BigWigs".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["BigWigs".into()],
+            fingerprints: vec![],
+            installed_version: version.map(str::to_string),
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: addons_forever_core::types::Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    #[test]
+    fn row_a11y_text_golden_strings() {
+        // managed, up to date
+        let a = a11y_addon("curse:2382", Some("1.60.28"));
+        assert_eq!(
+            row_a11y_text(&a, row_status_word(false, false, false, false, false)),
+            "BigWigs, CurseForge, installed 1.60.28, up to date"
+        );
+        // managed, update available
+        assert_eq!(
+            row_a11y_text(&a, row_status_word(false, true, false, false, false)),
+            "BigWigs, CurseForge, installed 1.60.28, update available"
+        );
+        // unmanaged local folder (spec 5 label inside the a11y string)
+        let u = a11y_addon("zip:local:My Tweaks", None);
+        assert_eq!(
+            row_a11y_text(&u, row_status_word(true, false, false, false, false)),
+            "BigWigs, Unmanaged (local folder), installed unknown, unmanaged local folder"
+        );
+        // failed
+        assert_eq!(
+            row_a11y_text(&a, row_status_word(false, false, false, true, false)),
+            "BigWigs, CurseForge, installed 1.60.28, failed"
+        );
+        // the state word picks the first by visual priority: running > failed
+        assert_eq!(row_status_word(false, true, false, true, true), "working");
+        assert_eq!(row_status_word(false, true, false, true, false), "failed");
+        assert_eq!(
+            row_status_word(true, false, false, false, false),
+            "unmanaged local folder"
+        );
+        assert_eq!(row_status_word(false, false, true, false, false), "ignored");
     }
 
     // ---- AF-P3-b spec 4: the Discover cap line ----

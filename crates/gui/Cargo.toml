@@ -16,6 +16,10 @@ eframe = { version = "0.37", default-features = false, features = [
     "default_fonts",
     "x11",
     "wayland",
+    # AF-P3-b spec 3: the platform accessibility layer (AccessKit) - egui emits
+    # per-widget accessible names (WidgetInfo) to screen readers when active.
+    # Same accesskit crate egui already depends on; no new network surface.
+    "accesskit",
 ] }
 egui_extras = { version = "0.37", features = ["image"] }
 egui = "0.37"
