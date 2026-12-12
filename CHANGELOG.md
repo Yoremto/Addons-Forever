@@ -346,6 +346,22 @@ tests.
   (the R-1 headless width model, the P1-2 banner rule) instead of the fixed
   22-char cap, which truncated update names in wide columns that had room
   for the full text. Gate-tested at narrow/default/wide column widths.
+- AF-PR3A (the af-ui-v1 review round): the addons table's row budget is
+  measured from the LIVE font (the two-line name + folder sub-line stack
+  no longer clips on the taller Windows UI font - the sub-line keeps its
+  full descenders inside the row), the first row carries the standard top
+  gap below the column headers, and the inline `Remove` verb hides only on
+  true Actions-cell overflow (measured with the live font) instead of a
+  fixed window-width threshold. The row `Notes` button is `Changelog` (it
+  names the window it opens), the user-facing copy of the selection bar,
+  select-all and the bulk hints counts addons (not "rows"), and the
+  Copy-log / Copy-trace / Ctrl+C copy paths now write through the worker's
+  clipboard seam (fresh OS handle per attempt + retry budget, failures
+  reported - on Windows a locked clipboard no longer poisons every later
+  copy into a silent no-op). Gate-tested: the row-fit probe at the 820/
+  1280/2560 widths and the sub-line token contrast, the Remove affordance
+  width sweep, the copy service retry/report loop, the copy-log smoke, and
+  the copy-wording string gates.
 
 ## [0.3.11] - 2026-11-26
 
