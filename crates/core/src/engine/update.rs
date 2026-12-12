@@ -470,8 +470,11 @@ pub async fn check_updates_fresh(
 /// the archive for an addon on disk (network in production, a temp file in
 /// tests) and returns its path; on success the store state is updated, on
 /// failure the addon is recorded and the run continues.
-#[allow(clippy::type_complexity)] // the progress sink needs the inline dyn type:
-                                  // a type alias with a named lifetime erases the higher-ranked FnMut(InstallProgress).
+#[allow(clippy::type_complexity)]
+// the progress sink needs the inline dyn type:
+// a type alias with a named lifetime erases the higher-ranked FnMut(InstallProgress).
+#[allow(clippy::too_many_arguments)] // the apply pipeline's sinks: progress,
+                                     // fetch, cancel, between-addon hook (AFUI-1b)
 pub(crate) async fn apply_updates_with(
     ctx: &AppCtx,
     store: &mut StateStore,
@@ -606,6 +609,7 @@ pub(crate) async fn apply_updates_with(
 /// Stop: the hook runs between addons (never mid-swap) and the flag ends the
 /// batch at the next boundary. Headless callers (the CLI) pass a flag that
 /// stays `false` and a no-op hook.
+#[allow(clippy::too_many_arguments)] // mirrors `apply_updates_with`'s seams (AFUI-1b)
 pub async fn apply_updates(
     ctx: &AppCtx,
     store: &mut StateStore,

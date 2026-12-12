@@ -1035,8 +1035,7 @@ impl Worker {
         let mut on_between = || {
             if drain_apply_stop(cmd_rx, &fwd) {
                 stop_seen = true;
-                self.cancel
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         };
         let summary = update::apply_updates(
@@ -4583,9 +4582,18 @@ mod af_ui2c1_apply_stop_tests {
         tx.send(Cmd::Stop).unwrap();
         tx.send(Cmd::Rescan).unwrap();
         assert!(drain_apply_stop(&mut rx, &fwd_tx), "the Stop is seen");
-        assert!(!drain_apply_stop(&mut rx, &fwd_tx), "one Stop per drain is enough");
-        assert!(matches!(fwd_rx.try_recv(), Ok(Cmd::Check)), "Check forwarded first");
-        assert!(matches!(fwd_rx.try_recv(), Ok(Cmd::Rescan)), "Rescan forwarded after");
+        assert!(
+            !drain_apply_stop(&mut rx, &fwd_tx),
+            "one Stop per drain is enough"
+        );
+        assert!(
+            matches!(fwd_rx.try_recv(), Ok(Cmd::Check)),
+            "Check forwarded first"
+        );
+        assert!(
+            matches!(fwd_rx.try_recv(), Ok(Cmd::Rescan)),
+            "Rescan forwarded after"
+        );
         assert!(fwd_rx.try_recv().is_err(), "nothing else is forwarded");
     }
 
