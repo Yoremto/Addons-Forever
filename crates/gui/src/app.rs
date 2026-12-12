@@ -24,6 +24,10 @@ pub enum Tab {
 
 /// AF-P3-b spec 1: the accelerator modifier key named for the platform
 /// (tooltips + About text): Cmd on macOS, Ctrl on Windows/Linux.
+/// AF-UI2-C1 (AFUI-2): the honest hover while a startup job runs (the
+/// buttons keep their normal labels, disabled; the check chains itself).
+pub const STARTUP_JOB_TIP: &str = "Startup job running \u{2014} check starts automatically";
+
 pub const MOD_KEY: &str = if cfg!(target_os = "macos") {
     "Cmd"
 } else {
@@ -189,9 +193,25 @@ impl EnrichUi {
     }
 
     pub fn header_text(&self) -> Option<String> {
-        self.running
-            .then(|| crate::tabs::enrich_progress_text(self.done, self.total))
+        // AF-UI2-C1 (AFUI-2): render from the job's own phase - the header
+        // used to print `Enriching x/y` even while the auto-chained check
+        // ran (`label` was ignored).
+        self.running.then(|| {
+            let verb = if self.checking { "Checking" } else { "Enriching" };
+            format!("{verb} {} / {}", self.done.min(self.total), self.total)
+        })
     }
+}
+
+/// AF-UI2-C1 (AFUI-2): the phase-flag rule for provider resolution.
+/// Enrichment is its own phase: it never sets the check button state (the
+/// check job owns `checking`), it keeps a running user scan, and it never
+/// fakes `scanning` when the user did not scan - the top bar shows the
+/// normal (non-ellipsis) labels, disabled, while the startup job runs.
+/// Returns the (scanning, checking) to keep.
+pub fn enrich_progress_phase(scanning: bool, checking: bool) -> (bool, bool) {
+    let _ = checking;
+    (scanning, false)
 }
 
 /// AF-UI2-C1 (AFUI-1a): the pure apply-phase UI state. `InstallProgress`
@@ -1178,8 +1198,11 @@ impl AppGui {
                 self.enrich_total = total;
                 self.enrich_frac = Some(frac);
                 self.enrich.on_enrich_progress(done, total);
-                self.scanning = true;
-                self.checking = true;
+                // AF-UI2-C1 (AFUI-2): decoupled - enrichment is NOT a user
+                // scan and NOT a check; the buttons keep their normal
+                // labels, disabled by the job gate, with the startup hover.
+                (self.scanning, self.checking) =
+                    enrich_progress_phase(self.scanning, self.checking);
                 self.job = Some(Job {
                     label: "Enriching addons".into(),
                     phase,
@@ -1566,7 +1589,11 @@ impl AppGui {
                     gates.scan_enabled,
                     egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, 30.0)),
                 )
-                .on_hover_text(format!("Re-scan the AddOns folder  -  F5 or {MOD_KEY}+R"))
+                .on_hover_text(if enriching && !scanning {
+                    STARTUP_JOB_TIP.to_string()
+                } else {
+                    format!("Re-scan the AddOns folder  -  F5 or {MOD_KEY}+R")
+                })
                 .clicked()
             {
                 self.scanning = true;
@@ -1582,7 +1609,11 @@ impl AppGui {
                     gates.check_enabled,
                     egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, 30.0)),
                 )
-                .on_hover_text(format!("Check for addon updates  -  {MOD_KEY}+U"))
+                .on_hover_text(if enriching && !checking {
+                    STARTUP_JOB_TIP.to_string()
+                } else {
+                    format!("Check for addon updates  -  {MOD_KEY}+U")
+                })
                 .clicked()
             {
                 self.checking = true;
@@ -2817,7 +2848,7 @@ mod ux3b_app_tests {
 /// per-row vocabulary (rowstate) the handler drives from the worker events.
 #[cfg(test)]
 mod enrich_ui_tests {
-    use super::EnrichUi;
+    use super::{enrich_progress_phase, EnrichUi};
     use crate::rowstate::{RowStates, RowStatus};
 
     fn seed_rows(rows: &mut RowStates, n: usize) {
@@ -2907,9 +2938,41 @@ mod enrich_ui_tests {
         assert_eq!(ui.header_text().as_deref(), Some("Enriching 12 / 300"));
         ui.on_check_progress(300, 300);
         assert!(ui.checking);
-        assert_eq!(ui.header_text().as_deref(), Some("Enriching 300 / 300"));
+        // AF-UI2-C1 (AFUI-2): DELIBERATE change of a pinned assertion.
+        // The header used to ignore its own `label` and print `Enriching
+        // 300 / 300` while the auto-chained check ran; the check phase now
+        // renders truthfully as "Checking 300 / 300".
+        assert_eq!(ui.header_text().as_deref(), Some("Checking 300 / 300"));
         ui.finish();
         assert!(!ui.checking);
+    }
+
+    /// AF-UI2-C1 (AFUI-2): the top-bar header renders from the job's own
+    /// label - the chained startup check must not say "Enriching".
+    #[test]
+    fn header_renders_from_the_phase_label() {
+        let mut ui = EnrichUi::default();
+        ui.on_enrich_progress(12, 300);
+        assert_eq!(ui.header_text().as_deref(), Some("Enriching 12 / 300"));
+        ui.on_check_progress(4, 40);
+        assert_eq!(ui.header_text().as_deref(), Some("Checking 4 / 40"));
+        ui.on_enrich_progress(5, 40);
+        assert_eq!(ui.header_text().as_deref(), Some("Enriching 5 / 40"));
+    }
+
+    /// AF-UI2-C1 (AFUI-2): the phase flags are decoupled - provider
+    /// resolution (enrichment) is its own phase, it sets neither the
+    /// "Scanning..." nor the "Checking..." button state (the buttons stay
+    /// normal-label, disabled, while the startup job runs).
+    #[test]
+    fn enrichment_sets_only_its_own_phase_flags() {
+        // startup enrichment: no user job was running -> nothing flips
+        assert_eq!(enrich_progress_phase(false, false), (false, false));
+        // a user scan is in flight: enrichment (the provider half of it)
+        // keeps the scan phase; it never sets the check phase
+        assert_eq!(enrich_progress_phase(true, false), (true, false));
+        // a stale check flag is never carried by enrichment
+        assert_eq!(enrich_progress_phase(false, true).1, false);
     }
 }
 
