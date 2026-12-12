@@ -264,6 +264,18 @@ pub mod color {
         }
     }
 
+    /// AF-UI2-P1 (P1-3): the modal scrim (the ARC-63 lane's measured dim -
+    /// dark `from_black_alpha(110)`, light `from_black_alpha(60)`; the light
+    /// panel is already bright so a heavy dim would bury it). One function,
+    /// two themes, applied to the four confirms' `backdrop_color`.
+    pub fn scrim(dark: bool) -> egui::Color32 {
+        if dark {
+            egui::Color32::from_black_alpha(110)
+        } else {
+            egui::Color32::from_black_alpha(60)
+        }
+    }
+
     /// The AFUI-6 surface palette (the contrast-measured chrome colors).
     pub mod surface {
         pub const DARK_PANEL: egui::Color32 = egui::Color32::from_rgb(24, 26, 31);
@@ -370,6 +382,38 @@ pub mod color {
                 ACTIVE_FILL_DARK
             } else {
                 ACTIVE_FILL_LIGHT
+            }
+        }
+
+        /// AF-UI2-P1 (P1-3): the DESTRUCTIVE verb (the Remove confirm). The
+        /// ARC-63 finding: `Remove all` painted pixel-identically to
+        /// `Cancel`, a destructive verb with no hierarchy on the app's one
+        /// irreversible action. The AFUI-8 primary recipe re-inked to the
+        /// Bad tone: fill = the tone ink (dark `#FF8282`, light `#B91E1E`),
+        /// the 1 px outline TWO STEPS DARKER (the recipe's boundary rule
+        /// re-inked: on the dark panel the outline rides above the fill, on
+        /// the light panel below it), and the label ink that clears AA
+        /// (4.5:1) on the fill in BOTH themes (the lane's blessed values).
+        pub const DANGER_LABEL_DARK: egui::Color32 = egui::Color32::BLACK;
+        pub const DANGER_LABEL_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);
+        pub const DANGER_OUTLINE_DARK: egui::Color32 = egui::Color32::from_rgb(0x8A, 0x1E, 0x1E);
+        pub const DANGER_OUTLINE_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x12, 0x12);
+
+        pub fn danger_fill(dark: bool) -> egui::Color32 {
+            super::tone_color(dark, super::Tone::Bad)
+        }
+        pub fn danger_outline(dark: bool) -> egui::Color32 {
+            if dark {
+                DANGER_OUTLINE_DARK
+            } else {
+                DANGER_OUTLINE_LIGHT
+            }
+        }
+        pub fn danger_label(dark: bool) -> egui::Color32 {
+            if dark {
+                DANGER_LABEL_DARK
+            } else {
+                DANGER_LABEL_LIGHT
             }
         }
     }

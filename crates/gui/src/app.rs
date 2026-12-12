@@ -2783,29 +2783,38 @@ impl AppGui {
         // the drop's action is confirmed explicitly, never silently.
         if let Some(intent) = self.drop_pending.clone() {
             let mut run = None;
-            let resp = egui::Modal::new(egui::Id::unique("drop-confirm")).show(ctx, |ui| {
-                ui.heading("Drop to add");
-                ui.label(drop_confirm_text(&intent));
-                ui.horizontal(|ui| {
-                    let ok = match &intent {
-                        DropIntent::ScanFolder(_) => "Scan folder",
-                        DropIntent::InstallZip(_) => "Install zip",
-                    };
-                    let accept = ui.button(ok);
-                    tabs::set_a11y_label(
-                        &accept,
-                        egui::Role::Button,
-                        true,
-                        drop_confirm_text(&intent),
-                    );
-                    if accept.clicked() {
-                        run = Some(intent.clone());
-                    }
-                    if ui.button("Cancel").clicked() {
+            // AF-UI2-P1 (P1-3): the scrim (the lane's measured dim, one
+            // function per theme) + the ONE title language (Heading -12 % +
+            // small X, dismissal-only)
+            let dark = ctx.global_style().visuals.dark_mode;
+            let resp = egui::Modal::new(egui::Id::unique("drop-confirm"))
+                .backdrop_color(crate::design::color::scrim(dark))
+                .show(ctx, |ui| {
+                    if tabs::modal_title_row(ui, "Drop to add") {
                         run = None;
+                        self.drop_pending = None;
                     }
+                    ui.label(drop_confirm_text(&intent));
+                    ui.horizontal(|ui| {
+                        let ok = match &intent {
+                            DropIntent::ScanFolder(_) => "Scan folder",
+                            DropIntent::InstallZip(_) => "Install zip",
+                        };
+                        let accept = ui.button(ok);
+                        tabs::set_a11y_label(
+                            &accept,
+                            egui::Role::Button,
+                            true,
+                            drop_confirm_text(&intent),
+                        );
+                        if accept.clicked() {
+                            run = Some(intent.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            run = None;
+                        }
+                    });
                 });
-            });
             if resp.should_close() {
                 run = None;
                 self.drop_pending = None;
@@ -2840,72 +2849,79 @@ impl AppGui {
             // spec 2), a click outside = Skip (installs nothing). Skip gets
             // the keyboard focus on open (the safe default; deps_focus_on_open).
             let focus_open = std::mem::take(&mut self.dialog_focus_request);
-            let resp = egui::Modal::new(egui::Id::unique("deps-modal")).show(ctx, |ui| {
-                ui.heading("Dependencies");
-                ui.label(format!(
-                    "“{}” declares addons it depends on that are not installed:",
-                    dlg.addon
-                ));
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(crate::design::window::DEPS_LIST_MAX_H)
-                    .show(ui, |ui| {
-                        for e in entries.iter_mut() {
-                            let mut label = e.name.clone();
-                            label.push_str(if e.required {
-                                "  (required)"
-                            } else {
-                                "  (optional)"
-                            });
-                            match &e.source {
-                                None => label.push_str("  -  not found in providers"),
-                                // name the resolved project: provider ids are
-                                // recycled (a search hit is not a guarantee)
-                                Some((provider, id)) => {
-                                    label.push_str(&format!("  -  {} #{id}", provider.label()))
+            let dark = ctx.global_style().visuals.dark_mode;
+            let resp = egui::Modal::new(egui::Id::unique("deps-modal"))
+                .backdrop_color(crate::design::color::scrim(dark))
+                .show(ctx, |ui| {
+                    // P1-3: the title language; the X is the Skip path
+                    // (installs nothing - the dismissal-only rule)
+                    if tabs::modal_title_row(ui, "Dependencies") {
+                        close = true;
+                    }
+                    ui.label(format!(
+                        "“{}” declares addons it depends on that are not installed:",
+                        dlg.addon
+                    ));
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(crate::design::window::DEPS_LIST_MAX_H)
+                        .show(ui, |ui| {
+                            for e in entries.iter_mut() {
+                                let mut label = e.name.clone();
+                                label.push_str(if e.required {
+                                    "  (required)"
+                                } else {
+                                    "  (optional)"
+                                });
+                                match &e.source {
+                                    None => label.push_str("  -  not found in providers"),
+                                    // name the resolved project: provider ids are
+                                    // recycled (a search hit is not a guarantee)
+                                    Some((provider, id)) => {
+                                        label.push_str(&format!("  -  {} #{id}", provider.label()))
+                                    }
                                 }
-                            }
-                            ui.add_enabled_ui(e.source.is_some(), |ui| {
-                                ui.checkbox(&mut e.checked, label);
-                            });
-                        }
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let any = entries.iter().any(|e| e.checked && e.source.is_some());
-                    if ui
-                        .add_enabled(any, egui::Button::new("Install selected"))
-                        .clicked()
-                    {
-                        // AF-UI2-C1 (AFUI-1a): dep installs arm the apply
-                        // phase (count of installable checked entries).
-                        self.applying.start(
-                            entries
-                                .iter()
-                                .filter(|e| e.checked && e.source.is_some())
-                                .count(),
-                        );
-                        for e in entries.iter().filter(|e| e.checked) {
-                            if let Some((provider, id)) = &e.source {
-                                cmds.push(Cmd::InstallNew {
-                                    provider: *provider,
-                                    external_id: id.clone(),
-                                    name: e.name.clone(),
-                                    channel: None,
+                                ui.add_enabled_ui(e.source.is_some(), |ui| {
+                                    ui.checkbox(&mut e.checked, label);
                                 });
                             }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let any = entries.iter().any(|e| e.checked && e.source.is_some());
+                        if ui
+                            .add_enabled(any, egui::Button::new("Install selected"))
+                            .clicked()
+                        {
+                            // AF-UI2-C1 (AFUI-1a): dep installs arm the apply
+                            // phase (count of installable checked entries).
+                            self.applying.start(
+                                entries
+                                    .iter()
+                                    .filter(|e| e.checked && e.source.is_some())
+                                    .count(),
+                            );
+                            for e in entries.iter().filter(|e| e.checked) {
+                                if let Some((provider, id)) = &e.source {
+                                    cmds.push(Cmd::InstallNew {
+                                        provider: *provider,
+                                        external_id: id.clone(),
+                                        name: e.name.clone(),
+                                        channel: None,
+                                    });
+                                }
+                            }
+                            close = true;
                         }
-                        close = true;
-                    }
-                    let skip = ui.button("Skip");
-                    if focus_open && deps_focus_on_open() == "skip" {
-                        skip.request_focus();
-                    }
-                    if skip.clicked() {
-                        close = true;
-                    }
+                        let skip = ui.button("Skip");
+                        if focus_open && deps_focus_on_open() == "skip" {
+                            skip.request_focus();
+                        }
+                        if skip.clicked() {
+                            close = true;
+                        }
+                    });
                 });
-            });
             if resp.should_close() {
                 // Escape (topmost) / backdrop = Skip: installs nothing
                 close = true;
@@ -3040,59 +3056,78 @@ impl AppGui {
             // (topmost, no popup) - NEVER a click outside: the destructive
             // confirm does not dismiss on an stray click (lead call D6 keeps
             // the mouse-only confirm; AFUI-4 closes the keyboard REACH).
-            let resp = egui::Modal::new(egui::Id::unique("remove-confirm")).show(ctx, |ui| {
-                ui.heading(title);
-                if dlg.targets.len() == 1 {
-                    ui.label(format!(
-                        "Delete the folders of “{}” from the AddOns directory?",
-                        dlg.targets[0].1
-                    ));
-                } else {
-                    ui.label("Delete the folders of these addons from the AddOns directory?");
-                    egui::ScrollArea::vertical()
-                        .max_height(crate::design::window::REMOVE_LIST_MAX_H)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (_, name) in &dlg.targets {
-                                ui.label(egui::RichText::new(name).strong());
-                            }
-                        });
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    // MOUSE-ONLY BY DESIGN (spec 2): the destructive
-                    // confirm is never bound to a key - Enter/Space on a
-                    // focused confirm are suppressed here. The keyboard
-                    // path to dismissal is Cancel (focused on open) or
-                    // Escape.
-                    let confirm = ui.button(if dlg.targets.len() == 1 {
-                        "Remove"
+            // AF-UI2-P1 (P1-3): the scrim; the title row is the dialog's
+            // `Remove {n} addons?` (the count lives in the title - the verb
+            // is just `Remove`); the X is Cancel (dismissal-only, AF-UX3a).
+            let dark = ctx.global_style().visuals.dark_mode;
+            let resp = egui::Modal::new(egui::Id::unique("remove-confirm"))
+                .backdrop_color(crate::design::color::scrim(dark))
+                .show(ctx, |ui| {
+                    if tabs::modal_title_row(ui, &title) {
+                        dismissed = true; // Cancel's rule: no side effect
+                    }
+                    if dlg.targets.len() == 1 {
+                        ui.label(format!(
+                            "Delete the folders of “{}” from the AddOns directory?",
+                            dlg.targets[0].1
+                        ));
                     } else {
-                        "Remove all"
-                    });
-                    // mouse click fires; keyboard activation fires only if
-                    // the table binds the key (it returns "ignore" for
-                    // the confirm: MOUSE-ONLY BY DESIGN)
-                    let confirm_enter =
-                        dialog_key_outcome(ModalDialog::Remove, "confirm", DialogKey::Enter);
-                    if confirm.clicked_by(egui::PointerButton::Primary)
-                        || key_activation_fires(&confirm, confirm_enter)
-                    {
-                        for key in confirm_remove_dialog(&mut self.remove_dialog) {
-                            cmds.push(Cmd::Uninstall(key));
+                        ui.label("Delete the folders of these addons from the AddOns directory?");
+                        egui::ScrollArea::vertical()
+                            .max_height(crate::design::window::REMOVE_LIST_MAX_H)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (_, name) in &dlg.targets {
+                                    ui.label(egui::RichText::new(name).strong());
+                                }
+                            });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        // MOUSE-ONLY BY DESIGN (spec 2): the destructive
+                        // confirm is never bound to a key - Enter/Space on a
+                        // focused confirm are suppressed here. The keyboard
+                        // path to dismissal is Cancel (focused on open) or
+                        // Escape.
+                        // AF-UI2-P1 (P1-3): the destructive verb carries the
+                        // Bad-tone hierarchy (the AFUI-8 recipe re-inked) - it
+                        // no longer paints identically to Cancel. The label is
+                        // just `Remove`; the count is the title's (`Remove 2
+                        // addons?`). Mouse-only confirm rule unchanged.
+                        let confirm = ui.add(tabs::danger_button(
+                            "Remove",
+                            crate::design::control::PRIMARY_MIN_H,
+                            dark,
+                        ));
+                        tabs::set_a11y_label(
+                            &confirm,
+                            egui::Role::Button,
+                            true,
+                            format!("Remove {} addons (asks first)", dlg.targets.len()),
+                        );
+                        // mouse click fires; keyboard activation fires only if
+                        // the table binds the key (it returns "ignore" for
+                        // the confirm: MOUSE-ONLY BY DESIGN)
+                        let confirm_enter =
+                            dialog_key_outcome(ModalDialog::Remove, "confirm", DialogKey::Enter);
+                        if confirm.clicked_by(egui::PointerButton::Primary)
+                            || key_activation_fires(&confirm, confirm_enter)
+                        {
+                            for key in confirm_remove_dialog(&mut self.remove_dialog) {
+                                cmds.push(Cmd::Uninstall(key));
+                            }
+                            dismissed = true;
                         }
-                        dismissed = true;
-                    }
-                    let cancel = ui.button("Cancel");
-                    // the focus target comes from the model: Cancel
-                    if focus_open && remove_dialog_focus_on_open() == "cancel" {
-                        cancel.request_focus();
-                    }
-                    if cancel.clicked() {
-                        dismissed = true;
-                    }
+                        let cancel = ui.button("Cancel");
+                        // the focus target comes from the model: Cancel
+                        if focus_open && remove_dialog_focus_on_open() == "cancel" {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            dismissed = true;
+                        }
+                    });
                 });
-            });
             // the close rule the tests pin: Cancel, confirm, Escape
             // (topmost, no popup); a backdrop click NEVER dismisses
             // the destructive confirm
@@ -3120,9 +3155,16 @@ impl AppGui {
             // AF-UI2-C2 (AFUI-4): Modal (focus lock). Escape = Cancel, a
             // click outside = Cancel: both are no-side-effect dismissals,
             // the dialog's rule from the start (AF-P3-b spec 2).
+            // AF-UI2-P1 (P1-3): the scrim; the title row (X = Cancel's
+            // rule: the no-side-effect dismissal this dialog always had)
+            let dark = ctx.global_style().visuals.dark_mode;
             let resp = egui::Modal::new(egui::Id::unique("set-source-modal"))
+                .backdrop_color(crate::design::color::scrim(dark))
                 .show(ctx, |ui| {
-                    ui.heading("Set addon source");
+                    if tabs::modal_title_row(ui, "Set addon source") {
+                        self.source_editor = None;
+                        self.restore_modal_focus(ctx);
+                    }
                     ui.label("Manually bind this addon to a provider id:\nCurseForge: numeric mod id  |  GitHub: owner/repo  |  Tukui: slug\nMMOUI: file id  |  WowUp Hub: numeric id  |  Zip: download URL");
                     let mut provider = ed.provider;
                     egui::ComboBox::from_id_salt("src-provider")

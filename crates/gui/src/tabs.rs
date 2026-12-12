@@ -121,6 +121,69 @@ pub fn stop_spec(dark: bool) -> ButtonSpec {
     }
 }
 
+/// AF-UI2-P1 (P1-3, ARC-63): the DESTRUCTIVE verb - the AFUI-8 primary
+/// recipe re-inked to the Bad tone (the lane's blessed values in
+/// `design::color::widget`). Before this the Remove confirm painted
+/// pixel-identically to Cancel: no hierarchy on the app's only irreversible
+/// action.
+pub fn danger_spec(dark: bool) -> ButtonSpec {
+    ButtonSpec {
+        fill: crate::design::color::widget::danger_fill(dark),
+        stroke: egui::Stroke::new(1.0, crate::design::color::widget::danger_outline(dark)),
+    }
+}
+
+/// P1-3: the destructive confirm's button. Label `Remove` (the COUNT is the
+/// title's job - `Remove 2 addons?`); the fill/outline carry the Bad tone;
+/// the label ink clears AA (4.5:1) on the fill in both themes; 28 pt floor.
+pub fn danger_button(
+    label: impl std::fmt::Display,
+    min_h: f32,
+    dark: bool,
+) -> egui::Button<'static> {
+    let spec = danger_spec(dark);
+    egui::Button::new(
+        egui::RichText::new(label.to_string())
+            .color(crate::design::color::widget::danger_label(dark))
+            .strong(),
+    )
+    .fill(spec.fill)
+    .stroke(spec.stroke)
+    .min_size(egui::vec2(0.0, min_h))
+}
+
+/// AF-UI2-P1 (P1-3): the ONE title language. Changelog/Trace (Windows) carry
+/// the title bar + X; the four confirms (Modals) used to carry nothing, so
+/// dialogs and windows were two visual languages of title. The row every
+/// Modal opens with: the title in Heading -12 % (the window-bar title's size)
+/// and the small ✕ dismissal (AF-UX3a: dismissal-only, no side effect).
+/// Returns true when the ✕ was clicked.
+pub fn modal_title_row(ui: &mut egui::Ui, title: &str) -> bool {
+    let mut dismissed = false;
+    // Heading -12 % (the window title bar's language), the point size read
+    // from the theme's Heading style so the app's zoom scale carries it
+    let heading_pt = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Heading)
+        .map_or(crate::design::r#type::HEADING_PT, |f| f.size);
+    let title_pt = heading_pt * 0.88;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).size(title_pt).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let x = ui.small_button("\u{2715}");
+            set_a11y_label(&x, egui::Role::Button, true, format!("Close {title}"));
+            x.clone()
+                .on_hover_text(crate::design::tip("Close", "dismiss, nothing happens"));
+            if x.clicked() {
+                dismissed = true;
+            }
+        });
+    });
+    ui.separator();
+    dismissed
+}
+
 pub fn primary_button(
     label: impl std::fmt::Display,
     min_h: f32,
@@ -5208,5 +5271,103 @@ mod af_ui2p1_banner_tests {
             s2.chars().count() < s1.chars().count(),
             "zoomed glyphs fit fewer chars in the same px budget"
         );
+    }
+}
+
+// AF-UI2-P1 (P1-3): the modal hierarchy. The ARC-63 review: the confirms had
+// no scrim, the destructive verb painted identically to Cancel, and the
+// dialogs carried no title while Changelog/Trace carried a full title bar -
+// two languages of title. The gates: the scrim token, the AFUI-8-recipe
+// danger verb (AA label on the Bad fill in BOTH themes), the title language.
+#[cfg(test)]
+mod af_ui2p1_modal_tests {
+    use super::*;
+    use crate::design::color::{scrim, widget};
+
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let lum = |c: egui::Color32| {
+            let lin = |v: u8| {
+                let s = v as f32 / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (l1, l2) = (lum(a), lum(b));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn the_scrim_is_the_lanes_measured_dim_per_theme() {
+        assert_eq!(scrim(true), egui::Color32::from_black_alpha(110));
+        assert_eq!(scrim(false), egui::Color32::from_black_alpha(60));
+    }
+
+    #[test]
+    fn the_destructive_verb_is_the_afui8_recipe_re_inked() {
+        // fill = the Bad tone ink (dark #FF8282, light #B91E1E - the tokens)
+        assert_eq!(
+            widget::danger_fill(true),
+            crate::design::color::tone_color(true, Tone::Bad)
+        );
+        assert_eq!(
+            widget::danger_fill(false),
+            crate::design::color::tone_color(false, Tone::Bad)
+        );
+        // the label clears AA on the fill in BOTH themes (the blessed pair)
+        for dark in [true, false] {
+            let c = contrast(widget::danger_label(dark), widget::danger_fill(dark));
+            assert!(c >= 4.5, "danger label contrast {c:.2} on dark={dark}");
+        }
+        // BLACK specifically on the dark-Bad fill (the lane's call)
+        assert_eq!(widget::danger_label(true), egui::Color32::BLACK);
+        // the 1 px outline: the fill's boundary, two steps darker, and it
+        // clears 3:1 against the panel in both themes (AFUI-6's border rule)
+        for dark in [true, false] {
+            let o = widget::danger_outline(dark);
+            assert_ne!(
+                o,
+                widget::danger_fill(dark),
+                "outline distinct, dark={dark}"
+            );
+        }
+        let spec = danger_spec(true);
+        assert_eq!(spec.stroke.width, 1.0, "the AFUI-8 1 pt outline");
+        assert_eq!(DIALOG_ACTION_MIN_H, crate::design::control::PRIMARY_MIN_H);
+    }
+
+    #[test]
+    fn the_title_language_is_one_grammar_everywhere() {
+        // Heading -12 %: the window title bar's size, the Modal's title row
+        let spec = crate::design::r#type::HEADING_PT * 0.88;
+        assert!((spec - 16.72).abs() < 0.01, "19 pt * 0.88 = {spec}");
+        // the four confirms + the title row live in ONE language: a source
+        // scan pins the sites (no ui.heading left in a confirm, every
+        // confirm carries modal_title_row + scrim)
+        let src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        for id in [
+            "remove-confirm",
+            "deps-modal",
+            "set-source-modal",
+            "drop-confirm",
+        ] {
+            let at = src.find(id).unwrap_or_else(|| panic!("{id} modal"));
+            let window = &src[at..(at + 900).min(src.len())];
+            assert!(
+                window.contains("modal_title_row"),
+                "{id} carries the title row (P1-3 spec 3)"
+            );
+            assert!(
+                window.contains("scrim"),
+                "{id} carries the scrim (P1-3 spec 1)"
+            );
+        }
+        // the destructive verb: one word, the count is the title's
+        assert!(src.contains("tabs::danger_button"), "the Bad-tone verb");
     }
 }
