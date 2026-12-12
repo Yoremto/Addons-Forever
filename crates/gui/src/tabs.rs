@@ -1647,6 +1647,7 @@ pub fn sub_line_pt(density: crate::design::Density) -> f32 {
 /// sub-line visibility per density (Compact relocates it to the name's
 /// hover - AFUI-17 - so the shared-x contract governs the painted pair in
 /// Comfortable and the identical slot offset in Compact).
+#[cfg(test)]
 pub fn addon_text_left_x(density: crate::design::Density) -> (f32, f32, bool) {
     let x = crate::design::col::BADGE_CHIP + crate::design::space::S;
     (x, x, density == crate::design::Density::Comfortable)
