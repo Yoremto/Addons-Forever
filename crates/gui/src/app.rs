@@ -2392,6 +2392,8 @@ impl AppGui {
             // the job phase cluster + Stop (and the flavor/offline cluster
             // on the right). The Scan / Check updates / Update all / filter
             // toolbar is the My Addons tab's content (`toolbar_row`).
+            // AF-PR4 (item 1): this cluster rides the tab-strip row (the
+            // dedicated band above it left a blank strip when idle).
             let scope = top_bar_scope(self.tab, scanning || checking || enriching || applying);
             if scope.phase && (scanning || checking || applying) {
                 // AF-UI2-C3 (A-10): the top-bar spinner carries the job's
@@ -4304,9 +4306,17 @@ impl eframe::App for AppGui {
             });
         }
         egui::Panel::top("top").show(ui, |ui| {
-            self.top_bar(ui);
-            ui.add_space(2.0);
-            self.tab_bar(ui);
+            // AF-PR4 (item 1): ONE header row. The round-3 shape kept the
+            // app-wide cluster (phase + Stop, flavor/offline) in its own
+            // band above the tab strip; idle, that band is mostly empty —
+            // "at the top where the toolbar used to is now blank empty
+            // space". The tab strip is now the top row and carries the
+            // cluster at its right; content flows up on every tab.
+            ui.horizontal(|ui| {
+                self.tab_bar(ui);
+                ui.add_space(12.0);
+                self.top_bar(ui);
+            });
         });
         egui::Panel::bottom("status").show(ui, |ui| {
             self.status_bar(ui);
@@ -6325,6 +6335,134 @@ mod af_pr3b_app_tests {
             Some(Accel::Tab(Tab::Help))
         );
         assert!(Tab::Help.label() == "Help");
+    }
+}
+
+// AF-PR4 (item 1): the header band gates. The round-3 shape kept the
+// app-wide cluster (phase + Stop, flavor/offline) in its own band ABOVE
+// the tab strip; idle that band is empty space at the top of the window
+// ("at the top where the toolbar used to is now blank empty space").
+// The tab strip is now the ONLY top row and the cluster rides its right.
+#[cfg(test)]
+mod af_pr4_header_tests {
+    use super::AppGui;
+
+    fn paint_header(app: &mut AppGui, width: f32) -> Vec<(String, f32, f32)> {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::top("top").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        app.tab_bar(ui);
+                        ui.add_space(12.0);
+                        app.top_bar(ui);
+                    });
+                });
+            },
+        );
+        let v: Vec<(String, f32, f32)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.pos.x, t.pos.y))
+                }
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        v
+    }
+
+    #[test]
+    fn the_tab_strip_is_the_only_header_row() {
+        for width in [820.0, 1280.0, 2560.0] {
+            let mut app = AppGui::test_view();
+            let v = paint_header(&mut app, width);
+            let at = |needle: &str| -> (f32, f32) {
+                v.iter()
+                    .find(|(t, _, _)| t.contains(needle))
+                    .map(|(_, x, y)| (*x, *y))
+                    .unwrap_or_else(|| panic!("no {needle:?} painted in the header at w={width}"))
+            };
+            let (tabs_x, tabs_y) = at("My Addons");
+            let (flavor_x, flavor_y) = at("Forever"); // the default flavor label
+            assert!(
+                (tabs_y - flavor_y).abs() < 12.0,
+                "the tab strip and the flavor cluster must share ONE row at \
+                 w={width} (tabs y={tabs_y}, flavor y={flavor_y})"
+            );
+            assert!(
+                flavor_x > tabs_x,
+                "the app-wide cluster rides the RIGHT of the tab-strip row \
+                 at w={width} (tabs x={tabs_x}, flavor x={flavor_x})"
+            );
+            let ys: Vec<f32> = v.iter().map(|(_, _, y)| *y).collect();
+            let band = ys.iter().cloned().fold(f32::MIN, f32::max)
+                - ys.iter().cloned().fold(f32::MAX, f32::min);
+            assert!(
+                band < 40.0,
+                "the header paints {band:.1} px of rows at w={width} (one \
+                 row, no blank band, expected < 40)"
+            );
+            // the tab strip IS the top row: nothing paints above it
+            assert!(
+                tabs_y - ys.iter().cloned().fold(f32::MAX, f32::min) < 12.0,
+                "content paints above the tab strip at w={width} (the band \
+                 came back)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_job_shares_the_tab_strip_row() {
+        // the phase cluster + Stop never form their own band
+        let mut app = AppGui::test_view();
+        app.scanning = true;
+        let v = paint_header(&mut app, 1280.0);
+        let at = |needle: &str| -> (f32, f32) {
+            v.iter()
+                .find(|(t, _, _)| t.contains(needle))
+                .map(|(_, x, y)| (*x, *y))
+                .unwrap_or_else(|| panic!("no {needle:?} painted while scanning"))
+        };
+        let (tabs_x, tabs_y) = at("My Addons");
+        let (stop_x, stop_y) = at("Stop");
+        assert!(
+            (tabs_y - stop_y).abs() < 12.0,
+            "Stop shares the tab-strip row while a job runs (tabs \
+             y={tabs_y}, stop y={stop_y})"
+        );
+        assert!(stop_x > tabs_x, "Stop sits right of the tabs (x {stop_x})");
+    }
+
+    #[test]
+    fn the_top_panel_source_is_one_row_cluster_last() {
+        let src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let at = src.find("Panel::top(\"top\")").expect("the top panel");
+        let block = &src[at..at + 900];
+        let tabs = block.find("self.tab_bar(ui)").expect("tab_bar call");
+        let top = block.find("self.top_bar(ui)").expect("top_bar call");
+        assert!(
+            tabs < top,
+            "the tab strip renders first: it IS the top row (AF-PR4 item 1)"
+        );
+        assert!(
+            block.contains("ui.horizontal(|ui| {"),
+            "tab strip + cluster share ONE horizontal row"
+        );
+        assert!(
+            !block.contains("add_space(2.0)"),
+            "the old two-row band (top_bar, gap, tab_bar) is gone"
+        );
     }
 }
 
