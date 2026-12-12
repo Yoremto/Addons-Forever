@@ -340,6 +340,9 @@ pub enum Ev {
         total: usize,
         updated: usize,
         failed: usize,
+        /// AF-UI2-C1 (AFUI-1b): the batch ended at a cooperative Stop
+        /// boundary (per-addon); the rest was not attempted.
+        stopped: bool,
     },
     Failed {
         key: String,
@@ -500,6 +503,28 @@ fn worker_main(
             msg: format!("the background worker crashed: {msg}"),
         });
     }
+}
+
+/// AF-UI2-C1 (AFUI-1b): drain the command queue while an apply batch runs
+/// between addons. `do_apply` executes ON the command loop, so a `Cmd::Stop`
+/// that arrives mid-batch is stranded in the queue until the whole batch ends
+/// (the owner-reported "Stop does nothing during Update all"). This hook runs
+/// at every per-addon boundary: Stop is reported, everything else is pushed
+/// back into the queue (order preserved) for the loop.
+fn drain_apply_stop(
+    rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    fwd: &mpsc::UnboundedSender<Cmd>,
+) -> bool {
+    let mut stop = false;
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            Cmd::Stop => stop = true,
+            other => {
+                let _ = fwd.send(other);
+            }
+        }
+    }
+    stop
 }
 
 /// Panic payload to text, for the crash banner.
@@ -977,7 +1002,11 @@ impl Worker {
         self.emit_state();
     }
 
-    async fn do_apply(&mut self, infos: Vec<UpdateInfo>) {
+    async fn do_apply(
+        &mut self,
+        infos: Vec<UpdateInfo>,
+        cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    ) {
         if infos.is_empty() {
             self.log("nothing to update");
             return;
@@ -996,6 +1025,20 @@ impl Worker {
             .map(|(k, a)| (k.clone(), a.name.clone()))
             .collect();
         self.log(format!("updating {} addon(s)", infos.len()));
+        // AF-UI2-C1 (AFUI-1b): the command loop is INSIDE this batch, so a
+        // `Cmd::Stop` queued during apply is drained at every per-addon
+        // boundary and flips the per-job cancel flag (the same generation/
+        // cancel discipline the enrichment/check jobs use - no second
+        // channel). Non-Stop commands are pushed back, order preserved.
+        let fwd = self.cmd_tx.clone();
+        let mut stop_seen = false;
+        let mut on_between = || {
+            if drain_apply_stop(cmd_rx, &fwd) {
+                stop_seen = true;
+                self.cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
         let summary = update::apply_updates(
             &self.ctx,
             &mut self.store,
@@ -1017,6 +1060,8 @@ impl Worker {
                     total,
                 });
             },
+            &self.cancel,
+            &mut on_between,
         )
         .await;
         match summary {
@@ -1046,12 +1091,20 @@ impl Worker {
                     s.updated,
                     s.failed.len()
                 ));
+                if s.cancelled {
+                    let skipped = infos.len().saturating_sub(s.updated + s.failed.len());
+                    self.log(format!(
+                        "apply stopped by user: {skipped} addon(s) not started"
+                    ));
+                }
                 // AF-UX3b spec 5: completion surfaces in the UI (banner),
-                // not only the log.
+                // not only the log. AF-UI2-C1 (AFUI-1b): a cooperative Stop
+                // is reported in the same persistent banner, honestly.
                 let _ = ev.send(Ev::ApplyDone {
                     total: infos.len(),
                     updated: s.updated,
                     failed: s.failed.len(),
+                    stopped: s.cancelled,
                 });
             }
             Err(e) => {
@@ -1060,12 +1113,20 @@ impl Worker {
                     total: infos.len(),
                     updated: 0,
                     failed: infos.len(),
+                    stopped: false,
                 });
                 let _ = ev.send(Ev::Failed {
                     key: String::new(),
                     msg: format!("Apply: {e}"),
                 });
             }
+        }
+        if stop_seen {
+            // AF-UI2-C1 (AFUI-1b): complete the cooperative Stop with the
+            // established discipline (same as the enrichment/check jobs):
+            // supersede queued results, clear the chains, settle rows. The
+            // apply batch itself already finished the in-flight addon.
+            self.stop_background_jobs();
         }
     }
 
@@ -2148,7 +2209,7 @@ async fn run_inner(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                let d = dispatch(&mut w, cmd, &mut last_check).await;
+                let d = dispatch(&mut w, cmd, &mut *cmd_rx, &mut last_check).await;
                 if d.stop {
                     break;
                 }
@@ -2196,7 +2257,12 @@ struct Dispatch {
 /// enrichment and check commands are spawned background jobs, so a user command
 /// always dispatches at once; the generation guard (not a startup drain) is what
 /// drops a superseded background result.
-async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
+async fn dispatch(
+    w: &mut Worker,
+    cmd: Cmd,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    last_check: &mut i64,
+) -> Dispatch {
     let d = Dispatch::default();
     match cmd {
         Cmd::Rescan => {
@@ -2308,7 +2374,7 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                     if auto_apply && !apply_all {
                         w.log(format!("auto-update: {} addon(s)", targets.len()));
                     }
-                    w.do_apply(targets).await;
+                    w.do_apply(targets, cmd_rx).await;
                 }
                 *last_check = now_unix();
             }
@@ -2346,7 +2412,7 @@ async fn dispatch(w: &mut Worker, cmd: Cmd, last_check: &mut i64) -> Dispatch {
                 })
             });
             match info {
-                Some(i) => w.do_apply(vec![i]).await,
+                Some(i) => w.do_apply(vec![i], cmd_rx).await,
                 None => w.do_install_existing(key).await,
             }
         }
@@ -4500,5 +4566,33 @@ mod p3c_frame_budget {
             store.iter().any(|a| a.key == k0 && a.ignored),
             "the mutated rows are in the applied store"
         );
+    }
+}
+
+/// AF-UI2-C1 (AFUI-1b): the apply-loop Stop drain, pure.
+#[cfg(test)]
+mod af_ui2c1_apply_stop_tests {
+    use super::{drain_apply_stop, Cmd};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn stop_is_reported_and_the_rest_of_the_queue_is_forwarded_in_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+        let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel::<Cmd>();
+        tx.send(Cmd::Check).unwrap();
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Rescan).unwrap();
+        assert!(drain_apply_stop(&mut rx, &fwd_tx), "the Stop is seen");
+        assert!(!drain_apply_stop(&mut rx, &fwd_tx), "one Stop per drain is enough");
+        assert!(matches!(fwd_rx.try_recv(), Ok(Cmd::Check)), "Check forwarded first");
+        assert!(matches!(fwd_rx.try_recv(), Ok(Cmd::Rescan)), "Rescan forwarded after");
+        assert!(fwd_rx.try_recv().is_err(), "nothing else is forwarded");
+    }
+
+    #[test]
+    fn an_empty_queue_is_not_a_stop() {
+        let (_tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+        let (fwd_tx, _fwd_rx) = mpsc::unbounded_channel::<Cmd>();
+        assert!(!drain_apply_stop(&mut rx, &fwd_tx));
     }
 }

@@ -194,11 +194,22 @@ pub struct ApplyReport {
     pub updated: usize,
     /// How many failed.
     pub failed: usize,
+    /// AF-UI2-C1 (AFUI-1b): the batch ended at a cooperative Stop boundary;
+    /// the remaining addons were not attempted.
+    pub stopped: bool,
 }
 
 impl ApplyReport {
     pub fn summary(&self) -> String {
-        if self.failed == 0 {
+        if self.stopped {
+            // AF-UI2-C1 (AFUI-1b): honest stop language - a stopped batch is
+            // not "all done"; the counter shows how far the batch got.
+            format!(
+                "Update stopped: {} of {} installed",
+                self.updated.min(self.total),
+                self.total
+            )
+        } else if self.failed == 0 {
             format!("Update all: {} addon(s) updated", self.updated)
         } else {
             format!(
@@ -209,7 +220,7 @@ impl ApplyReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.failed == 0
+        self.failed == 0 && !self.stopped
     }
 }
 
@@ -345,6 +356,7 @@ mod tests {
             total: 5,
             updated: 5,
             failed: 0,
+            stopped: false,
         };
         assert!(clean.is_clean());
         assert_eq!(clean.summary(), "Update all: 5 addon(s) updated");
@@ -352,6 +364,7 @@ mod tests {
             total: 5,
             updated: 4,
             failed: 1,
+            stopped: false,
         };
         assert!(!partial.is_clean());
         assert_eq!(partial.summary(), "Update all: 4 updated, 1 failed");
@@ -359,6 +372,7 @@ mod tests {
             total: 3,
             updated: 0,
             failed: 3,
+            stopped: false,
         };
         assert_eq!(hard_fail.summary(), "Update all: 0 updated, 3 failed");
     }
@@ -372,5 +386,43 @@ mod tests {
         rs.running("k", "download", -2.0);
         assert!(matches!(rs.get("k"),
             Some(RowStatus::Running { frac, .. }) if *frac == 0.0));
+    }
+}
+
+/// AF-UI2-C1 (AFUI-1b): a cooperative Stop during an apply batch must be
+/// reported honestly in the persistent banner (not as a silent success).
+#[cfg(test)]
+mod af_ui2c1_apply_report_tests {
+    use super::ApplyReport;
+
+    #[test]
+    fn stopped_batch_reports_stopped_not_done() {
+        let rep = ApplyReport {
+            total: 5,
+            updated: 2,
+            failed: 0,
+            stopped: true,
+        };
+        assert_eq!(rep.summary(), "Update stopped: 2 of 5 installed");
+        assert!(!rep.is_clean(), "a stopped batch is not a clean Update all");
+    }
+
+    #[test]
+    fn unstopped_reports_keep_their_text() {
+        let clean = ApplyReport {
+            total: 4,
+            updated: 4,
+            failed: 0,
+            stopped: false,
+        };
+        assert_eq!(clean.summary(), "Update all: 4 addon(s) updated");
+        assert!(clean.is_clean());
+        let partial = ApplyReport {
+            total: 4,
+            updated: 3,
+            failed: 1,
+            stopped: false,
+        };
+        assert_eq!(partial.summary(), "Update all: 3 updated, 1 failed");
     }
 }

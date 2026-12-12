@@ -1330,6 +1330,7 @@ impl AppGui {
                 total,
                 updated,
                 failed,
+                stopped,
             } => {
                 // AF-UX3b spec 5: "Update all" (and every apply batch)
                 // completion is reported in the UI: a persistent status bar
@@ -1340,6 +1341,7 @@ impl AppGui {
                     total,
                     updated,
                     failed,
+                    stopped,
                 });
             }
             Ev::Failed { key, msg } => {
@@ -1746,6 +1748,10 @@ impl AppGui {
             if let Some(rep) = self.apply_banner.clone() {
                 let color = if rep.is_clean() {
                     tabs::tone(ui, tabs::Tone::Good)
+                } else if rep.stopped && rep.failed == 0 {
+                    // AF-UI2-C1 (AFUI-1b): a cooperative Stop is the user's
+                    // choice - a warning, not an error
+                    tabs::tone(ui, tabs::Tone::Warn)
                 } else {
                     tabs::tone(ui, tabs::Tone::Bad)
                 };
@@ -2764,6 +2770,7 @@ mod ux3b_app_tests {
             total: 4,
             updated: 4,
             failed: 0,
+            stopped: false,
         });
         assert_eq!(
             banner.as_ref().map(|b| b.summary()),
@@ -2773,6 +2780,7 @@ mod ux3b_app_tests {
             total: 4,
             updated: 2,
             failed: 2,
+            stopped: false,
         });
         assert!(!banner.as_ref().unwrap().is_clean());
         banner = None; // the status bar cross button
