@@ -194,6 +194,121 @@ impl EnrichUi {
     }
 }
 
+/// AF-UI2-C1 (AFUI-1a): the pure apply-phase UI state. `InstallProgress`
+/// arms it (every path: Update-all, row Update, dependency installs, the
+/// startup auto-apply), `ApplyDone` settles it. While it runs the top bar
+/// shows the honest `Updating x/N` cluster and Scan / Check / Update-all are
+/// gated (the install flow used to stay click-live and a second
+/// `Ctrl+Shift+U` chained into the store mutations of a finished install).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ApplyingUi {
+    /// a download/install batch is in flight (cluster + Stop + gating)
+    pub running: bool,
+    /// addons of this batch fully processed (done or failed)
+    pub done: usize,
+    /// batch size when known (the click that started it); `None` for a
+    /// background auto-apply, whose size the GUI never sees
+    pub total: Option<usize>,
+    /// name of the addon currently in flight (hover detail)
+    pub current: String,
+}
+
+impl ApplyingUi {
+    /// a user click started a batch of known size (Update-all / row Update)
+    pub fn start(&mut self, total: usize) {
+        self.running = true;
+        self.done = 0;
+        self.total = Some(total.max(1));
+        self.current.clear();
+    }
+
+    /// `Ev::InstallProgress`: arms the phase (auto-apply has no click) and
+    /// names the addon in flight.
+    pub fn on_install_progress(&mut self, name: &str) {
+        if !self.running {
+            self.running = true;
+            self.done = 0;
+        }
+        self.current = name.to_string();
+    }
+
+    pub fn on_install_done(&mut self) {
+        if self.running {
+            self.done += 1;
+        }
+        self.close_singleton();
+    }
+
+    /// a processed addon that failed counts toward `x` too (the ApplyDone
+    /// banner owns the updated/failed split; the cluster counts progress)
+    pub fn on_row_failure(&mut self) {
+        if self.running {
+            self.done += 1;
+        }
+        self.close_singleton();
+    }
+
+    /// `Ev::ApplyDone`: the batch finished (every path ends here for apply
+    /// batches; single installs close via their own completion).
+    pub fn on_apply_done(&mut self) {
+        self.finish();
+    }
+
+    pub fn on_worker_died(&mut self) {
+        self.finish();
+    }
+
+    /// a known batch of one (row Update, Install/re-install) is over when
+    /// its addon is processed - no ApplyDone follows those paths
+    fn close_singleton(&mut self) {
+        if self.running && self.total == Some(1) {
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        self.running = false;
+        self.done = 0;
+        self.total = None;
+        self.current.clear();
+    }
+
+    /// `Updating x / N` when the batch size is known, honest `Updating…`
+    /// (auto-apply) when it is not.
+    pub fn header_text(&self) -> Option<String> {
+        self.running.then(|| match self.total {
+            Some(t) => format!("Updating {} / {}", self.done.min(t), t),
+            None => "Updating\u{2026}".into(),
+        })
+    }
+}
+
+/// AF-UI2-C1 (AFUI-1a): the single source of truth for the top bar's busy
+/// gating - the buttons and the accelerators read the SAME gates (the
+/// accelerator dispatch mirrors the button state, AF-P3-b spec 1 rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobGates {
+    pub scan_enabled: bool,
+    pub check_enabled: bool,
+    pub apply_enabled: bool,
+    pub stop_visible: bool,
+}
+
+pub fn compute_job_gates(
+    scanning: bool,
+    checking: bool,
+    enrich_running: bool,
+    applying: bool,
+    updates: usize,
+) -> JobGates {
+    JobGates {
+        scan_enabled: !scanning && !enrich_running && !applying,
+        check_enabled: !checking && !enrich_running && !applying,
+        apply_enabled: updates > 0 && !applying,
+        stop_visible: scanning || checking || enrich_running || applying,
+    }
+}
+
 pub struct DiscoverState {
     pub provider: ProviderKind,
     pub query: String,
@@ -572,6 +687,10 @@ pub struct AppGui {
     /// single source the top bar renders; driven by the same events as the
     /// fields above (kept for the row badges).
     pub enrich: EnrichUi,
+    /// AF-UI2-C1 (AFUI-1a): the pure apply-phase UI state (`Updating x/N`
+    /// cluster + Scan/Check/Apply gating), armed by `InstallProgress`,
+    /// settled by `ApplyDone`.
+    pub applying: ApplyingUi,
     /// AF-UX3a spec 4: keys of a running selection-scoped check (bulk
     /// toolbar). Set when Cmd::CheckKeys is sent; consumed by the next
     /// CheckDone, which then MERGES the scoped results into `updates`
@@ -668,6 +787,7 @@ impl AppGui {
             enrich_total: 0,
             enrich_frac: None,
             enrich: EnrichUi::default(),
+            applying: ApplyingUi::default(),
             check_scope: None,
             window_size: None,
             last_size_save: None,
@@ -770,6 +890,7 @@ impl AppGui {
             enrich_total: 0,
             enrich_frac: None,
             enrich: EnrichUi::default(),
+            applying: ApplyingUi::default(),
             check_scope: None,
             window_size: None,
             last_size_save: None,
@@ -1172,6 +1293,10 @@ impl AppGui {
                 let frac = total
                     .map(|t| (bytes as f64 / t as f64) as f32)
                     .unwrap_or(0.0);
+                // AF-UI2-C1 (AFUI-1a): the apply phase is armed by the worker
+                // itself, so the busy guard covers auto-apply / dep installs /
+                // row Update clicks too, not only the Update-all button.
+                self.applying.on_install_progress(&name);
                 self.busy.insert(key.clone(), (phase.clone(), frac));
                 // AF-UX3b spec 5: per-row Running badge (the busy map owns the
                 // action-column spinner; the badge is the persistent column)
@@ -1185,6 +1310,9 @@ impl AppGui {
             }
             Ev::InstallDone { key, name, version } => {
                 self.job = None;
+                // AF-UI2-C1 (AFUI-1a): a processed addon advances the
+                // `Updating x/N` counter (and closes a single-install phase).
+                self.applying.on_install_done();
                 self.busy.remove(&key);
                 self.remove_update(&key); // AF-P3-c spec 5: keep the mirror in sync
                                           // AF-UX3b spec 5: success badge, self-dismissing after the TTL
@@ -1206,6 +1334,8 @@ impl AppGui {
                 // AF-UX3b spec 5: "Update all" (and every apply batch)
                 // completion is reported in the UI: a persistent status bar
                 // banner, dismissed by the user, not only a log line.
+                // AF-UI2-C1 (AFUI-1a): the same event closes the apply phase.
+                self.applying.on_apply_done();
                 self.apply_banner = Some(crate::rowstate::ApplyReport {
                     total,
                     updated,
@@ -1218,7 +1348,12 @@ impl AppGui {
                 self.check_scope = None; // AF-UX3a: a failed check ends the scope
                 self.job = None;
                 if !key.is_empty() {
-                    self.busy.remove(&key);
+                    // AF-UI2-C1 (AFUI-1a): a failed in-flight install is a
+                    // processed addon of the apply batch (counted; the
+                    // ApplyDone banner owns the updated/failed split).
+                    if self.busy.remove(&key).is_some() {
+                        self.applying.on_row_failure();
+                    }
                     // AF-UX3b spec 5: per-row Failed badge. Apply failures
                     // carry an addon key; flow-level failures ("search",
                     // "install-url") have no row.
@@ -1293,6 +1428,8 @@ impl AppGui {
                 self.check_scope = None;
                 self.job = None;
                 self.busy.clear();
+                // AF-UI2-C1 (AFUI-1a): no apply phase survives its worker.
+                self.applying.on_worker_died();
                 self.rows.clear();
                 self.push_log(format!("WORKER DIED: {msg}"));
             }
@@ -1413,10 +1550,18 @@ impl AppGui {
 
         ui.horizontal(|ui| {
             let scanning = self.scanning;
+            let checking = self.checking;
+            let enriching = self.enrich.running;
+            let applying = self.applying.running;
+            // AF-UI2-C1 (AFUI-1a): ONE gate set drives the buttons AND (in
+            // `accelerators`) the keyboard shortcuts - installs gate Scan /
+            // Check / Update-all, the install cluster carries Stop.
+            let gates =
+                compute_job_gates(scanning, checking, enriching, applying, self.updates.len());
             let scan_lbl = if scanning { "Scanning\u{2026}" } else { "Scan" };
             if ui
                 .add_enabled(
-                    !scanning,
+                    gates.scan_enabled,
                     egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, 30.0)),
                 )
                 .on_hover_text(format!("Re-scan the AddOns folder  -  F5 or {MOD_KEY}+R"))
@@ -1425,7 +1570,6 @@ impl AppGui {
                 self.scanning = true;
                 cmds.push(Cmd::Rescan);
             }
-            let checking = self.checking;
             let chk_lbl = if checking {
                 "Checking\u{2026}"
             } else {
@@ -1433,7 +1577,7 @@ impl AppGui {
             };
             if ui
                 .add_enabled(
-                    !checking,
+                    gates.check_enabled,
                     egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, 30.0)),
                 )
                 .on_hover_text(format!("Check for addon updates  -  {MOD_KEY}+U"))
@@ -1442,12 +1586,11 @@ impl AppGui {
                 self.checking = true;
                 cmds.push(Cmd::Check);
             }
-            if scanning || checking {
+            if scanning || checking || applying {
                 ui.spinner();
             }
             // AF-PERF Phase 3: the background enrichment is visible and
             // cancellable. Stop leaves the local list intact and settles rows.
-            let enriching = self.enrich.running;
             if enriching {
                 let txt = self.enrich.header_text().unwrap_or_default();
                 // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
@@ -1457,7 +1600,24 @@ impl AppGui {
                     egui::Label::new(egui::RichText::new(txt).strong()),
                 );
             }
-            if (enriching || scanning || checking) && ui.button("Stop").clicked() {
+            // AF-UI2-C1 (AFUI-1): the apply cluster. Downloads/installs used
+            // to be invisible to the top bar: no `Updating x/N`, no Stop, and
+            // Scan/Check stayed live. Stop is cooperative: the worker checks
+            // the per-job cancel flag BETWEEN addons (swaps are atomic).
+            if applying {
+                let txt = self.applying.header_text().unwrap_or_default();
+                let hover = if self.applying.current.is_empty() {
+                    "Installing updates".to_string()
+                } else {
+                    format!("Installing {}", self.applying.current)
+                };
+                ui.add_sized(
+                    [tabs::ENRICH_CLUSTER_W - 60.0, 30.0],
+                    egui::Label::new(egui::RichText::new(txt).strong()),
+                )
+                .on_hover_text(hover);
+            }
+            if gates.stop_visible && ui.button("Stop").clicked() {
                 cmds.push(Cmd::Stop);
             }
             let n = self.updates.len();
@@ -1468,21 +1628,28 @@ impl AppGui {
             };
             if ui
                 .add_enabled(
-                    n > 0,
+                    gates.apply_enabled,
                     egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)),
                 )
-                .on_hover_text(format!(
-                    "Install all available updates  -  {MOD_KEY}+Shift+U"
-                ))
+                .on_hover_text(if applying {
+                    "An install batch is already running".to_string()
+                } else {
+                    format!("Install all available updates  -  {MOD_KEY}+Shift+U")
+                })
                 .clicked()
             {
+                // AF-UI2-C1 (AFUI-1a): arm the busy phase from the click;
+                // the worker events keep the counter honest from here on.
+                self.applying.start(n);
                 cmds.push(Cmd::ApplyAll);
             }
 
             ui.add_space(6.0);
             // AF-UX3b spec 7: adaptive filter width (fixed 240 clipped at
-            // narrow window sizes)
-            let fw = tabs::filter_field_w(ui.available_width() - 100.0);
+            // narrow window sizes). The top bar reserves a cluster slot per
+            // visible progress cluster (AF-UX3b spec 7 fill contract).
+            let clusters = (enriching as i32 + applying as i32) as f32 * tabs::ENRICH_CLUSTER_W;
+            let fw = tabs::filter_field_w(ui.available_width() - 100.0 - clusters);
             ui.add_sized(
                 [fw, 30.0],
                 egui::TextEdit::singleline(&mut self.filter)
@@ -1692,6 +1859,14 @@ impl AppGui {
                             .add_enabled(any, egui::Button::new("Install selected"))
                             .clicked()
                         {
+                            // AF-UI2-C1 (AFUI-1a): dep installs arm the apply
+                            // phase (count of installable checked entries).
+                            self.applying.start(
+                                entries
+                                    .iter()
+                                    .filter(|e| e.checked && e.source.is_some())
+                                    .count(),
+                            );
                             for e in entries.iter().filter(|e| e.checked) {
                                 if let Some((provider, id)) = &e.source {
                                     cmds.push(Cmd::InstallNew {
@@ -1795,6 +1970,8 @@ impl AppGui {
                             close = true;
                         }
                         if ui.button("Install / re-install now").clicked() {
+                            // AF-UI2-C1 (AFUI-1a): arms the apply phase.
+                            self.applying.start(1);
                             cmds.push(Cmd::InstallExisting(a.key.clone()));
                             close = true;
                         }
@@ -2353,23 +2530,34 @@ impl AppGui {
         let Some(accel) = dispatch_accelerator(mods, akey, false) else {
             return;
         };
+        // AF-UI2-C1 (AFUI-1a): the SAME gates as the top-bar buttons (the
+        // AF-P3-b mirroring rule) - `Ctrl+Shift+U` used to chain a second
+        // apply-all the instant the first install ended.
+        let gates = compute_job_gates(
+            self.scanning,
+            self.checking,
+            self.enrich.running,
+            self.applying.running,
+            self.updates.len(),
+        );
         match accel {
             Accel::Tab(t) => self.tab = t,
             Accel::Cycle => self.tab = next_tab(self.tab),
             Accel::Rescan => {
-                if !self.scanning {
+                if gates.scan_enabled {
                     self.scanning = true;
                     self.send(Cmd::Rescan);
                 }
             }
             Accel::Check => {
-                if !self.checking {
+                if gates.check_enabled {
                     self.checking = true;
                     self.send(Cmd::Check);
                 }
             }
             Accel::ApplyAll => {
-                if !self.updates.is_empty() {
+                if gates.apply_enabled {
+                    self.applying.start(self.updates.len());
                     self.send(Cmd::ApplyAll);
                 }
             }
@@ -3303,5 +3491,95 @@ mod p3c_store_tests {
         assert!(tab_switch_arms_autodetect(Tab::Addons, Tab::Settings));
         assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Settings));
         assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Log));
+    }
+}
+
+/// AF-UI2-C1 (AFUI-1): the apply-phase truth. While downloads/installs are
+/// running the top bar shows `Updating x/N` + Stop, and Scan / Check /
+/// Update all (buttons AND accelerators) are gated - the install flow used to
+/// stay click-live, chain a second apply-all, and enqueue store mutations the
+/// instant an install ended. Pure state machine, headless, in the
+/// `enrich_ui_tests` style.
+#[cfg(test)]
+mod applying_ui_tests {
+    use super::{compute_job_gates, ApplyingUi};
+
+    #[test]
+    fn install_progress_arms_the_flag_from_the_worker_side_only() {
+        // background auto-apply: the user never clicked; the first
+        // InstallProgress starts the busy phase.
+        let mut a = ApplyingUi::default();
+        assert!(!a.running);
+        assert_eq!(a.header_text(), None);
+        a.on_install_progress("Details");
+        assert!(a.running);
+        // total unknown (auto-apply batch): honest "Updating...", no
+        // fabricated N
+        assert_eq!(a.header_text().as_deref(), Some("Updating\u{2026}"));
+        a.on_install_done();
+        a.on_apply_done();
+        assert!(!a.running);
+        assert_eq!(a.header_text(), None);
+    }
+
+    #[test]
+    fn update_all_click_knows_the_batch_size_and_counters_track_completion() {
+        let mut a = ApplyingUi::default();
+        a.start(4); // "Update all (4)"
+        assert_eq!(a.header_text().as_deref(), Some("Updating 0 / 4"));
+        a.on_install_progress("A");
+        a.on_install_done();
+        assert_eq!(a.header_text().as_deref(), Some("Updating 1 / 4"));
+        // a row failure is a processed addon too (the banner owns the split)
+        a.on_row_failure();
+        assert_eq!(a.header_text().as_deref(), Some("Updating 2 / 4"));
+        a.on_install_done();
+        a.on_install_done();
+        a.on_install_done();
+        // capped, never past N
+        assert_eq!(a.header_text().as_deref(), Some("Updating 4 / 4"));
+        a.on_apply_done();
+        assert!(!a.running);
+        assert_eq!(a.header_text(), None);
+    }
+
+    #[test]
+    fn single_install_finishes_on_its_own_completion() {
+        // a single Update / Install has no batch ApplyDone at its end
+        // (per-key installs): the 1/1 completion closes the busy phase
+        let mut a = ApplyingUi::default();
+        a.start(1);
+        a.on_install_progress("B");
+        assert!(a.running);
+        a.on_install_done();
+        assert!(!a.running, "the singleton ends at its completion");
+        a.on_apply_done();
+    }
+
+    #[test]
+    fn gates_block_scan_check_and_apply_while_applying() {
+        let g = compute_job_gates(false, false, false, true, 3);
+        assert!(!g.scan_enabled && !g.check_enabled && !g.apply_enabled);
+        assert!(g.stop_visible, "Stop lives in the applying cluster (AFUI-1b)");
+        // idle: everything available (updates present)
+        let g = compute_job_gates(false, false, false, false, 3);
+        assert!(g.scan_enabled && g.check_enabled && g.apply_enabled);
+        assert!(!g.stop_visible);
+        // startup enrichment gates scan/check and Stop is live
+        let g = compute_job_gates(false, false, true, false, 3);
+        assert!(!g.scan_enabled && !g.check_enabled && g.stop_visible);
+        // user scan: scan gated, stop live, no updates -> apply gated
+        let g = compute_job_gates(true, false, false, false, 0);
+        assert!(!g.scan_enabled && g.check_enabled && g.stop_visible && !g.apply_enabled);
+    }
+
+    #[test]
+    fn worker_death_clears_the_busy_phase() {
+        let mut a = ApplyingUi::default();
+        a.start(2);
+        a.on_install_progress("A");
+        a.on_worker_died();
+        assert!(!a.running);
+        assert_eq!(a.header_text(), None);
     }
 }

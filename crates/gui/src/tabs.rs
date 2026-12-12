@@ -301,6 +301,8 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 })
                 .clicked()
             {
+                // AF-UI2-C1 (AFUI-1a): arm the apply phase from the click.
+                app.applying.start(upd.len());
                 for k in upd {
                     cmds.push(Cmd::ApplyKey(k));
                 }
@@ -641,6 +643,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                 .on_hover_text(format!("Install update for {}", a.name))
                                 .clicked()
                         {
+                            // AF-UI2-C1 (AFUI-1a): single installs arm the
+                            // apply phase (the singleton closes itself).
+                            app.applying.start(1);
                             cmds.push(Cmd::ApplyKey(a.key.clone()));
                         }
                         if ui.small_button("Log").on_hover_text("Changelog").clicked() {
@@ -1388,6 +1393,8 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             if (ui.add_sized([bw, 30.0], egui::Button::new("Install")).clicked() || enter)
                 && !d.url.trim().is_empty()
             {
+                // AF-UI2-C1 (AFUI-1a): installs arm the apply phase.
+                app.applying.start(1);
                 cmds.push(Cmd::InstallUrl(d.url.trim().to_string()));
             }
         });
@@ -1650,6 +1657,9 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                     if is_installed {
                                         ui.weak("installed");
                                     } else if ui.button("Install").clicked() {
+                                        // AF-UI2-C1 (AFUI-1a): installs arm
+                                        // the apply phase.
+                                        app.applying.start(1);
                                         cmds.push(Cmd::InstallNew {
                                             provider: it.provider,
                                             external_id: it.external_id.clone(),
