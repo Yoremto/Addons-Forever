@@ -316,6 +316,60 @@ mod tests {
         assert_eq!(plan_asset(&rel, "x86_64-pc-windows-gnu").unwrap(), None);
     }
 
+    /// ARC-67: a release carrying both Windows zips (gnu + msvc) must select
+    /// the asset matching the runtime target triple — the `contains` match in
+    /// `plan_asset_forced` must not cross-match the sibling target.
+    #[test]
+    fn plan_asset_disambiguates_windows_gnu_and_msvc() {
+        let json = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "assets": [
+                {
+                    "id": 1,
+                    "name": "addons-forever-9.9.9-x86_64-pc-windows-gnu.zip",
+                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                    "browser_download_url": "https://github.com/o/r/releases/download/v9.9.9/gnu.zip"
+                },
+                {
+                    "id": 2,
+                    "name": "addons-forever-9.9.9-x86_64-pc-windows-msvc.zip",
+                    "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    "browser_download_url": "https://github.com/o/r/releases/download/v9.9.9/msvc.zip"
+                }
+            ]
+        });
+        let rel = parse_release(&json).unwrap();
+
+        let msvc = plan_asset(&rel, "x86_64-pc-windows-msvc")
+            .unwrap()
+            .expect("newer release");
+        assert_eq!(
+            msvc.asset_name,
+            "addons-forever-9.9.9-x86_64-pc-windows-msvc.zip"
+        );
+        // digest requirements are unchanged: the msvc asset's published
+        // sha256 is the plan's digest, and a missing digest fails closed.
+        assert_eq!(msvc.sha256, "2".repeat(64));
+        let mut no_digest = json.clone();
+        no_digest["assets"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("digest");
+        let rel = parse_release(&no_digest).unwrap();
+        let err = plan_asset(&rel, "x86_64-pc-windows-msvc").unwrap_err();
+        assert!(err.contains("no published digest"), "{err}");
+
+        let rel = parse_release(&json).unwrap();
+        let gnu = plan_asset(&rel, "x86_64-pc-windows-gnu")
+            .unwrap()
+            .expect("newer release");
+        assert_eq!(
+            gnu.asset_name,
+            "addons-forever-9.9.9-x86_64-pc-windows-gnu.zip"
+        );
+        assert_eq!(gnu.sha256, "1".repeat(64));
+    }
+
     /// Live release-feed check (FA_LIVE=1 cargo test -- --include-ignored).
     #[test]
     #[ignore]
