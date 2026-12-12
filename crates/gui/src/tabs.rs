@@ -1171,13 +1171,17 @@ fn addons_tab_inner(
                     });
 
                     row.col(|ui| {
+                        // AF-PR2A-3 (Fix B): the ellipsis budget tracks the
+                        // column - the text grows to the cell's full width,
+                        // truncation only on real overflow
+                        let cell_w = ui.available_width();
                         if has_update {
                             let v = a
                                 .pending_update
                                 .as_ref()
                                 .map(|p| p.version.clone())
                                 .unwrap_or_default();
-                            let shown = delimiter_ellipsis(display_version(&v), VERSION_MAX_CHARS);
+                            let shown = version_cell_text(&v, cell_w, app.cfg.ui.scale);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(shown)
@@ -1197,10 +1201,8 @@ fn addons_tab_inner(
                                 .unwrap_or_default();
                             // AF-UI2-C3 (AFUI-18 / F-06): unenriched = the
                             // dim dash, never blank
-                            let shown = delimiter_ellipsis(
-                                display_version(cell_or_dash(&latest)),
-                                VERSION_MAX_CHARS,
-                            );
+                            let shown =
+                                version_cell_text(cell_or_dash(&latest), cell_w, app.cfg.ui.scale);
                             ui.add(
                                 egui::Label::new(egui::RichText::new(shown).weak().small())
                                     .truncate(),
@@ -1566,6 +1568,30 @@ pub fn ellipsis_budget_w(scale: f32) -> f32 {
     row_height_at(ELLIPSIS_GLYPH_W, scale) + CELL_PAD
 }
 
+/// AF-PR2A-3 (Fix B): the Available column's width policy. The middle
+/// ellipsis budget is derived from the cell's own width (the R-1 headless
+/// width model), not the fixed 22-char cap: the version text grows to the
+/// column's available width and the ellipsis appears only when the text
+/// truly overflows the cell (the ARC-63 polish finding: update versions
+/// truncated with "..." in wide columns that had room for the full text).
+pub fn version_budget_chars(cell_w: f32, scale: f32) -> usize {
+    (cell_w.max(0.0) / row_height_at(CHAR_W_SMALL, scale)).floor() as usize
+}
+
+/// The Available cell's rendered text: the display-normalized version,
+/// delimiter-ellipsized at the column-derived budget (the P1-2 banner rule
+/// carries over: budget first, boundary second - the boundary walk must
+/// never overshoot the cell).
+pub fn version_cell_text(v: &str, cell_w: f32, scale: f32) -> String {
+    let max_chars = version_budget_chars(cell_w, scale);
+    let shown = delimiter_ellipsis(display_version(v), max_chars);
+    if shown.chars().count() <= max_chars.max(3) {
+        shown
+    } else {
+        middle_ellipsis(display_version(v), max_chars.max(3))
+    }
+}
+
 pub const TOOLBAR_H: f32 = crate::design::row::TOOLBAR_H;
 
 /// The CentralPanel's side margin (the panel width the toolbar measures
@@ -1623,11 +1649,7 @@ pub fn sub_line_pt(density: crate::design::Density) -> f32 {
 /// Comfortable and the identical slot offset in Compact).
 pub fn addon_text_left_x(density: crate::design::Density) -> (f32, f32, bool) {
     let x = crate::design::col::BADGE_CHIP + crate::design::space::S;
-    (
-        x,
-        x,
-        density == crate::design::Density::Comfortable,
-    )
+    (x, x, density == crate::design::Density::Comfortable)
 }
 
 /// AF-UI2-P1 (P2-6): the L3 band's edge stroke. At ZERO selection the band
@@ -4969,6 +4991,70 @@ mod af_pr2a3_align_tests {
             // Comfortable paints the sub-line (the shared-x pair is visible);
             // Compact relocates it to the name's hover (AFUI-17, unchanged)
             assert_eq!(sub_painted, d == Density::Comfortable);
+        }
+    }
+}
+
+// AF-PR2A-3 (Fix B): the Available column's width policy - the version
+// text grows with the column, ellipsis only on true overflow.
+#[cfg(test)]
+mod af_pr2a3_available_tests {
+    use super::{version_budget_chars, version_cell_text, CHAR_W_SMALL};
+
+    // a real-world marketing version (the F-09 fixture family): 34 chars,
+    // over the fixed 22-char cap the old policy truncated at in every column
+    const LONG: &str = "1.60.28-beta-20261210-plus-classic";
+
+    // narrow (the column floor regime), default (the BASE width), wide
+    const WIDTHS: [f32; 3] = [64.0, 84.0, 400.0];
+
+    #[test]
+    fn available_text_tracks_the_column_width() {
+        for &w in WIDTHS.iter() {
+            let shown = version_cell_text(LONG, w, 1.0);
+            let overflows = (LONG.chars().count() as f32) * CHAR_W_SMALL > w;
+            if overflows {
+                assert!(
+                    shown.contains('\u{2026}'),
+                    "w={w}: overflow must ellipsize, got {shown:?}"
+                );
+                // the ellipsized label fits the column it was cut for
+                assert!(
+                    (shown.chars().count() as f32) * CHAR_W_SMALL <= w + 0.01,
+                    "w={w}: the label overruns the column: {shown:?}"
+                );
+            } else {
+                assert!(
+                    !shown.contains('\u{2026}'),
+                    "w={w}: room for the full version, got {shown:?}"
+                );
+                assert_eq!(shown, LONG);
+            }
+        }
+    }
+
+    #[test]
+    fn the_budget_grows_monotonically_with_the_column() {
+        assert!(version_budget_chars(64.0, 1.0) < version_budget_chars(84.0, 1.0));
+        assert!(version_budget_chars(84.0, 1.0) < version_budget_chars(400.0, 1.0));
+        // the rendered text tracks it: a wider column shows more characters
+        let narrow = version_cell_text(LONG, 64.0, 1.0);
+        let wide = version_cell_text(LONG, 160.0, 1.0);
+        assert!(
+            wide.chars().count() > narrow.chars().count(),
+            "wide shows {wide:?}, narrow {narrow:?}"
+        );
+        // zoom grows the char advance, shrinking the char budget
+        assert!(version_budget_chars(200.0, 2.0) < version_budget_chars(200.0, 1.0));
+    }
+
+    #[test]
+    fn fitting_text_is_never_truncated_at_any_width() {
+        // the ellipsis appears only on true overflow - short versions and
+        // the unenriched dash ride every column width untouched
+        for &w in WIDTHS.iter() {
+            assert_eq!(version_cell_text("1.4.9", w, 1.0), "1.4.9");
+            assert_eq!(version_cell_text("\u{2014}", w, 1.0), "\u{2014}");
         }
     }
 }

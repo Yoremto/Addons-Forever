@@ -9,8 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A-1), built and verified locally; the
-offline suite is 437 tests (182 core + 255 GUI) with 12 ignored live/profiling
+AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A), built and verified locally; the
+offline suite is 447 tests (184 core + 263 GUI) with 12 ignored live/profiling
 tests.
 
 ### Added
@@ -333,6 +333,19 @@ tests.
   and its zero-request warm start are unchanged - the adoption binding IS the
   hint the first scan persists, the warm walk receives no folders, and a folder
   matching nothing stays a source-less `zip:local` row.
+- AF-PR2A-3 Fix A (ARC-63 polish): the addon row's title and the folder
+  sub-line below it share ONE left x. The title rides behind the reserved
+  status-chip slot; the sub-line painted at the cell edge, so the pair read
+  as two columns. The sub-line mirrors the title's horizontal (the same
+  chip-slot spacer), the name-never-shifts reservation is unchanged, and
+  Compact keeps the sub-line on the name's hover (AFUI-17). Gate-tested:
+  the shared left x per density variant.
+- AF-PR2A-3 Fix B (ARC-63 polish): the Available column's width policy -
+  the version text grows to the column's full width and the middle ellipsis
+  appears only on true overflow. The budget is derived from the cell width
+  (the R-1 headless width model, the P1-2 banner rule) instead of the fixed
+  22-char cap, which truncated update names in wide columns that had room
+  for the full text. Gate-tested at narrow/default/wide column widths.
 
 ## [0.3.11] - 2026-11-26
 
