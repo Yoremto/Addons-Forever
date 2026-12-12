@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
 AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A-1), built and verified locally; the
-offline suite is 417 tests (182 core + 235 GUI) with 12 ignored live/profiling
+offline suite is 437 tests (182 core + 255 GUI) with 12 ignored live/profiling
 tests.
 
 ### Added
@@ -164,6 +164,36 @@ tests.
   name their target, the two "Dismiss" controls got distinct names, and
   KEYBOARD.md documents the table's tab-cost depth (egui 0.37 limit; the
   row-name mitigation ships).
+- AF-UI2-P1 polish series (ARC-63 visual review, P1-1..P1-4 + the full P2
+  tier, P2-3..P2-9), one commit per item on `af-ui-v1`:
+  - P1-1 (the series' most serious): the addon store is RAII-guarded through
+    the render - the filter-to-zero path used to strand the moved-out store,
+    showing `No addons tracked yet` + `0 addons` from frame 2 on until the
+    next Scan; every early return (skeleton, store-empty, filter-empty) now
+    restores, gate-tested by driving real headless frames. The filter-empty
+    state quotes the active filter (`No addons match “{filter}”.`, the
+    40-char ellipsis) and rides a primary `Clear filter` button.
+  - P1-2: the flow banner budgets its label (panel − clusters − dismiss −
+    2x space::M, the R-1 delimiter ellipsis, full text in the AFUI-22
+    tooltip); the mid-glyph clip at 1080 and the unreachable dismiss cross
+    at 820 are gone, the X keeps its full 24x24 target.
+  - P1-3: the four confirms get the scrim (dark alpha-110 / light-60, one
+    token) and the ONE title language (Heading -12 % + small X - the window
+    bars' grammar, dismissal-only); the destructive verb carries the AFUI-8
+    recipe re-inked to the Bad tone (`Remove`, the count in the title, AA
+    label in both themes); Cancel stays the outline verb.
+  - P1-4: the Settings Save row is a pinned bar (Panel::bottom inside the
+    tab, above the global status bar) - `[ Save settings ]` primary +
+    `[ Revert ]` outline, the dirty state weak on the left (`3 unsaved
+    changes` / `saved`); the row that said "press Save settings below" is
+    never below the fold again.
+  - P2 sweep: `Remove` collapses into the row `.`-menu below 1700 pt (the
+    1360-1600 clip band); Discover `Web` goes icon-only (globe, named a11y)
+    at <= 1200 pt; the global filter dims to 55 % alpha off the Add-ons tab
+    and names its target; the zero-selection L3 band drops its frame stroke;
+    the Comfortable row sub-line grows Small +0.5 pt; the Discover empty
+    state offers Try "WeakAuras"; the Trace window sizes to its content
+    (360 pt cap, 480x200 floor).
 
 ### Changed
 
