@@ -76,6 +76,11 @@ suite is 305 tests (179 core + 126 GUI) with 12 ignored live/profiling tests.
 
 ### Changed
 
+- The official Windows release artifact is now `x86_64-pc-windows-msvc`
+  (ARC-60/ARC-67); `x86_64-pc-windows-gnu` is retained as a CI compile
+  check and published self-update compat asset, so existing GNU installs
+  keep self-updating. Self-update asset selection is unchanged: the runtime
+  target triple picks its own asset.
 - Change-set state updates (AF-P3-c spec 4): per-mutation worker emissions are
   `Ev::StatePatch { upsert, remove }` (dirty-key tracked at every mutation
   site) - one edited row transfers one row, not a 300-row deep clone;

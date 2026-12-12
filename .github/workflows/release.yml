@@ -13,6 +13,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           # the stock macos-latest queues chronically starve (jobs get
@@ -38,7 +40,7 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@v2
       - name: mingw toolchain (windows gnu build)
-        if: matrix.os == 'windows-latest'
+        if: matrix.target == 'x86_64-pc-windows-gnu'
         run: |
           echo "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
           echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc" | Out-File -FilePath $env:GITHUB_ENV -Append
