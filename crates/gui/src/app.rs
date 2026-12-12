@@ -702,19 +702,18 @@ pub fn compute_job_gates(
     }
 }
 
-/// AF-PR3B (review round 2, item 3): the toolbar scope table - which parts
-/// of the top bar live where. The owner's rule: the Scan / Check updates /
-/// Update all / filter row shows ONLY on the My Addons tab. The progress
-/// phase (AFUI-2) is NOT part of that row: it stays visible app-wide
-/// through the header indicator (and the Stop rides it), so scanning
-/// status is never lost on another tab. The flavor/offline cluster is the
-/// window's, not the tab's.
+/// AF-PR3B (review round 2, item 3) + AF-PR3C (item 4): the header scope
+/// table. The owner's rule, round 3: the toolbar (Scan / Check updates /
+/// Update all / filter) is MOVED INTO the My Addons tab content (rendered
+/// by `AppGui::toolbar_row` at the top of the tab, under the tab strip) —
+/// on the other tabs it leaves no blank band; hiding the global row (the
+/// round-2 shape) left the header blank, "obviously not what I meant".
+/// The progress phase (AFUI-2) is NOT a job control: the header phase
+/// indicator and its Stop stay app-wide, so scanning status is never lost
+/// on another tab. The flavor/offline cluster is the window's, not the
+/// tab's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TopBarScope {
-    /// Scan / Check updates / Update all buttons
-    pub job_buttons: bool,
-    /// the filter field + its clear button
-    pub filter: bool,
     /// the spinner + enrichment/apply cluster (visible whenever a job runs)
     pub phase: bool,
     /// the Stop button (with the phase)
@@ -722,10 +721,8 @@ pub struct TopBarScope {
 }
 
 pub fn top_bar_scope(tab: Tab, job_active: bool) -> TopBarScope {
-    let on_addons = tab == Tab::Addons;
+    let _ = tab; // AF-PR3C: the header's remaining content is app-wide
     TopBarScope {
-        job_buttons: on_addons,
-        filter: on_addons,
         phase: job_active,
         stop: job_active,
     }
@@ -1155,6 +1152,14 @@ pub struct AppGui {
     /// AF-P3-c spec 2: the field whose async clipboard read is in flight
     /// (Paste button busy state); cleared by `Ev::ClipboardText`.
     pub clipboard_busy: Option<crate::worker::ClipboardTarget>,
+    /// AF-PR3C (item 3): an OS-clipboard paste-bridge read is in flight
+    /// (one per paste gesture; cleared by its `Ev::ClipboardText`).
+    pub paste_bridge_pending: bool,
+    /// AF-PR3C (item 3): frames rendered so far (the bridge dedup clock).
+    pub frame_tick: u64,
+    /// AF-PR3C (item 3): the last frame in which a native (window-server)
+    /// Paste event with text arrived - the bridge dedup reference.
+    pub last_native_paste_frame: Option<u64>,
     /// AF-PR3B (item 2): the CURRENT Label text-selection's text, mirrored
     /// from egui's settled-selection output every frame (the copy shortcut
     /// routes it through the clipboard seam; cleared with the selection).
@@ -1323,6 +1328,9 @@ impl AppGui {
             paste_note: None,
             dialog_open: None,
             clipboard_busy: None,
+            paste_bridge_pending: false,
+            frame_tick: 0,
+            last_native_paste_frame: None,
             label_selection_text: String::new(),
             field_text: std::collections::HashMap::new(),
             field_text_used: Vec::new(),
@@ -1449,6 +1457,9 @@ impl AppGui {
             paste_note: None,
             dialog_open: None,
             clipboard_busy: None,
+            paste_bridge_pending: false,
+            frame_tick: 0,
+            last_native_paste_frame: None,
             label_selection_text: String::new(),
             field_text: std::collections::HashMap::new(),
             field_text_used: Vec::new(),
@@ -1614,14 +1625,36 @@ impl AppGui {
     }
 
     /// AF-P3-c spec 2: the async clipboard result fills the field that asked.
+    /// AF-PR3C (item 3): the Bridge result is the PASTE BRIDGE - the OS
+    /// clipboard content is pushed into egui's input clipboard (so
+    /// in-app paste targets see it) and delivered as a Paste event to the
+    /// focused widget (so external content lands on Ctrl+V / right-click
+    /// Paste even where the window server's own bridge is broken).
     fn on_clipboard_text(
         &mut self,
         target: crate::worker::ClipboardTarget,
         result: Result<String, String>,
+        ctx: &egui::Context,
     ) {
         self.clipboard_busy = None;
         use crate::worker::ClipboardTarget as T;
         match (target, result) {
+            (T::Bridge, Ok(text)) => {
+                self.paste_bridge_pending = false;
+                if text.is_empty() {
+                    self.paste_note = Some("clipboard is empty".into());
+                } else {
+                    // the bridge delivers: a Paste event for the focused
+                    // widget, next frame (the same event the native path
+                    // injects; deduped against a working native leg)
+                    let now = self.frame_tick;
+                    if Self::paste_bridge_injects(self.last_native_paste_frame, now) {
+                        ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+                    }
+                    self.paste_note = None;
+                    ctx.request_repaint();
+                }
+            }
             // AF-PR3B (item 5): the Discover paste target is gone with its
             // button - pasting the URL is native (Ctrl+V, the text field's
             // right-click Paste); the seam read serves the Settings field.
@@ -1636,7 +1669,12 @@ impl AppGui {
                     self.paste_note = None;
                 }
             }
-            (_, Err(e)) => self.paste_note = Some(format!("clipboard unavailable: {e}")),
+            (_, Err(e)) => {
+                // AF-PR3C (item 3): a failed paste-bridge read is reported
+                // too (the copy failure report above is the write twin)
+                self.paste_bridge_pending = false;
+                self.paste_note = Some(format!("clipboard unavailable: {e}"));
+            }
         }
     }
 
@@ -1649,6 +1687,24 @@ impl AppGui {
     /// call site is the injected flag, testable on every target.)
     pub fn clipboard_write_confirmed(result: &Result<(), String>, windows: bool) -> bool {
         result.is_ok() || !windows
+    }
+
+    /// AF-PR3C (item 3): the PASTE BRIDGE arming rule (pure): one OS read
+    /// per paste gesture; an in-flight read is never stacked.
+    pub fn paste_bridge_arms(gesture: bool, pending: bool) -> bool {
+        gesture && !pending
+    }
+
+    /// AF-PR3C (item 3): bridge delivery dedup (pure). The native path
+    /// (working winit clipboard on macOS/X11) delivers its own Paste event;
+    /// the async seam read lands a frame or two later - it must not paste a
+    /// SECOND time. The bridge result injects its Paste event only when the
+    /// native path has been silent for the last few frames.
+    pub fn paste_bridge_injects(native_paste_frame: Option<u64>, now_frame: u64) -> bool {
+        match native_paste_frame {
+            None => true,
+            Some(f) => now_frame.saturating_sub(f) > 3,
+        }
     }
 
     /// AF-PR3A (review point 4): the copy feedback, never silent: a
@@ -1725,7 +1781,7 @@ impl AppGui {
         let mut n = 0;
         while let Ok(ev) = self.rx.try_recv() {
             n += 1;
-            self.handle_event(ev);
+            self.handle_event(ev, ctx);
             if n >= 64 {
                 ctx.request_repaint();
                 break;
@@ -1749,7 +1805,7 @@ impl AppGui {
         }
     }
 
-    fn handle_event(&mut self, ev: Ev) {
+    fn handle_event(&mut self, ev: Ev, ctx: &egui::Context) {
         match ev {
             Ev::StateFull { addons } => {
                 let mut addons = addons;
@@ -1766,7 +1822,7 @@ impl AppGui {
                 self.on_dialog_result(purpose, outcome);
             }
             Ev::ClipboardText { target, result } => {
-                self.on_clipboard_text(target, result);
+                self.on_clipboard_text(target, result, ctx);
             }
             Ev::ClipboardWritten { feedback, result } => {
                 self.on_clipboard_written(feedback, result);
@@ -2320,8 +2376,6 @@ impl AppGui {
         // (egui zoom grows the glyphs, not the point sizes: at 2.5x a 30 pt
         // button clipped its own label).
         let ch = tabs::row_height_at(crate::design::control::HEIGHT, self.cfg.ui.scale);
-        // the filter field's text margin (points, integer in egui's Margin)
-        const FIELD_PAD_I8: i8 = crate::design::space::FIELD_PAD as i8;
         ui.style_mut().spacing.interact_size.y = ch;
 
         ui.horizontal(|ui| {
@@ -2334,52 +2388,11 @@ impl AppGui {
             // Check / Update-all, the install cluster carries Stop.
             let gates =
                 compute_job_gates(scanning, checking, enriching, applying, self.updates.len());
-            // AF-PR3B (review round 2, item 3): the toolbar scope. The
-            // owner: the Scan / Check updates / Update all / filter row is
-            // the My Addons tab's toolbar - on Discover, Settings, Log and
-            // Help it is hidden. The progress phase is NOT a job control:
-            // the header phase indicator (AFUI-2) and its Stop stay
-            // app-wide, so a scan/check/update is never "lost" by
-            // switching tabs (the pure `top_bar_scope` owns the table).
+            // AF-PR3C (item 4): the header carries ONLY the app-wide layer:
+            // the job phase cluster + Stop (and the flavor/offline cluster
+            // on the right). The Scan / Check updates / Update all / filter
+            // toolbar is the My Addons tab's content (`toolbar_row`).
             let scope = top_bar_scope(self.tab, scanning || checking || enriching || applying);
-            if scope.job_buttons {
-                let scan_lbl = if scanning { "Scanning\u{2026}" } else { "Scan" };
-                if ui
-                    .add_enabled(
-                        gates.scan_enabled,
-                        egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, ch)),
-                    )
-                    .on_hover_text(if enriching && !scanning {
-                        STARTUP_JOB_TIP.to_string()
-                    } else {
-                        scan_tip(MOD_KEY)
-                    })
-                    .clicked()
-                {
-                    self.scanning = true;
-                    cmds.push(Cmd::Rescan);
-                }
-                let chk_lbl = if checking {
-                    "Checking\u{2026}"
-                } else {
-                    "Check updates"
-                };
-                if ui
-                    .add_enabled(
-                        gates.check_enabled,
-                        egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, ch)),
-                    )
-                    .on_hover_text(if enriching && !checking {
-                        STARTUP_JOB_TIP.to_string()
-                    } else {
-                        crate::design::tip("Check for addon updates", &format!("{MOD_KEY}+U"))
-                    })
-                    .clicked()
-                {
-                    self.checking = true;
-                    cmds.push(Cmd::Check);
-                }
-            }
             if scope.phase && (scanning || checking || applying) {
                 // AF-UI2-C3 (A-10): the top-bar spinner carries the job's
                 // phase as its accessible name (a bare spinner is a
@@ -2468,80 +2481,6 @@ impl AppGui {
                     cmds.push(Cmd::Stop);
                 }
             }
-            if scope.job_buttons {
-                let n = self.updates.len();
-                let label = if n > 0 {
-                    format!("Update all ({n})")
-                } else {
-                    "Update all".into()
-                };
-                // AF-UI2-C3 (AFUI-8): the app's primary verb gets the tokenized
-                // accent fill + 1 px outline (F-02) - no longer pixel-identical
-                // to the gray secondary verbs beside it
-                if ui
-                    .add_enabled(
-                        gates.apply_enabled,
-                        tabs::primary_button(label, ch, ui.visuals().dark_mode),
-                    )
-                    .on_hover_text(if applying {
-                        crate::design::tip(
-                            "An install batch is already running",
-                            "Stop finishes it, Update all resumes after",
-                        )
-                    } else {
-                        crate::design::tip(
-                            "Install all available updates",
-                            &format!("{MOD_KEY}+Shift+U"),
-                        )
-                    })
-                    .clicked()
-                {
-                    // AF-UI2-C1 (AFUI-1a): arm the busy phase from the click;
-                    // the worker events keep the counter honest from here on.
-                    self.applying.start(n);
-                    cmds.push(Cmd::ApplyAll);
-                }
-            }
-            // AF-PR3B (item 3): the filter is the Addons tab's tool - it
-            // lives with its tab now (the owner's toolbar-scope rule
-            // retires the P2-5 inert-dim: a dimmed field on four tabs that
-            // are not its tab was a standing affordance lie)
-            if scope.filter {
-                ui.add_space(crate::design::space::M);
-                // AF-UX3b spec 7: adaptive filter width (fixed 240 clipped
-                // at narrow window sizes). The top bar reserves a cluster
-                // slot per visible progress cluster (fill contract).
-                let clusters = (enriching as i32 + applying as i32) as f32 * tabs::ENRICH_CLUSTER_W;
-                let fw = tabs::filter_field_w(
-                    ui.available_width() - crate::design::col::TOP_BAR_RIGHT_RESERVE - clusters,
-                );
-                let field = ui.add_sized(
-                    [fw, ch],
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("filter addons\u{2026}")
-                        .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
-                );
-                // AF-PR3B (item 2): the field's value for the copy shortcut
-                let filter_txt = self.filter.clone();
-                self.register_field_text(field.id, &filter_txt);
-                // AF-UI2-C3 (AFUI-8 / A-12): the ✕ renders only when there
-                // is something to clear - no phantom tab stop at an empty
-                // filter
-                if show_filter_clear(&self.filter) {
-                    let clear = ui.button("✕");
-                    // AF-P3-b spec 3: glyph-only button -> explicit a11y name
-                    tabs::set_a11y_label(
-                        &clear,
-                        egui::Role::Button,
-                        true,
-                        "Clear the filter".into(),
-                    );
-                    clear.clone().on_hover_text(clear_filter_tip());
-                    if clear.clicked() {
-                        self.filter.clear();
-                    }
-                }
-            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.cfg.network.offline {
@@ -2573,6 +2512,127 @@ impl AppGui {
             });
         });
 
+        for c in cmds {
+            self.send(c);
+        }
+    }
+
+    /// AF-PR3C (item 4): the My Addons toolbar — Scan / Check updates /
+    /// Update all / filter. The owner's round-3 note: the toolbar belongs
+    /// INSIDE the tab ("like underneath it"), not in the global header —
+    /// on the other tabs the header used to go blank, which "is obviously
+    /// not what I meant". Rendered by `tabs::addons_tab` as the FIRST row
+    /// of the tab content, directly under the tab strip; the tab strip,
+    /// the phase indicator, Stop, and the flavor cluster stay global.
+    pub fn toolbar_row(&mut self, ui: &mut egui::Ui) {
+        let mut cmds: Vec<Cmd> = Vec::new();
+        let ch = tabs::row_height_at(crate::design::control::HEIGHT, self.cfg.ui.scale);
+        const FIELD_PAD_I8: i8 = crate::design::space::FIELD_PAD as i8;
+        ui.style_mut().spacing.interact_size.y = ch;
+        let scanning = self.scanning;
+        let checking = self.checking;
+        let applying = self.applying.running;
+        let gates = compute_job_gates(
+            scanning,
+            checking,
+            self.enrich.running,
+            applying,
+            self.updates.len(),
+        );
+        ui.horizontal(|ui| {
+            let scan_lbl = if scanning { "Scanning\u{2026}" } else { "Scan" };
+            if ui
+                .add_enabled(
+                    gates.scan_enabled,
+                    egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, ch)),
+                )
+                .on_hover_text(if self.enrich.running && !scanning {
+                    STARTUP_JOB_TIP.to_string()
+                } else {
+                    scan_tip(MOD_KEY)
+                })
+                .clicked()
+            {
+                self.scanning = true;
+                cmds.push(Cmd::Rescan);
+            }
+            let chk_lbl = if checking {
+                "Checking\u{2026}"
+            } else {
+                "Check updates"
+            };
+            if ui
+                .add_enabled(
+                    gates.check_enabled,
+                    egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, ch)),
+                )
+                .on_hover_text(if self.enrich.running && !checking {
+                    STARTUP_JOB_TIP.to_string()
+                } else {
+                    crate::design::tip("Check for addon updates", &format!("{MOD_KEY}+U"))
+                })
+                .clicked()
+            {
+                self.checking = true;
+                cmds.push(Cmd::Check);
+            }
+            let n = self.updates.len();
+            let label = if n > 0 {
+                format!("Update all ({n})")
+            } else {
+                "Update all".into()
+            };
+            // AF-UI2-C3 (AFUI-8): the app's primary verb gets the tokenized
+            // accent fill + 1 px outline (F-02) - no longer pixel-identical
+            // to the gray secondary verbs beside it
+            if ui
+                .add_enabled(
+                    gates.apply_enabled,
+                    tabs::primary_button(label, ch, ui.visuals().dark_mode),
+                )
+                .on_hover_text(if applying {
+                    crate::design::tip(
+                        "An install batch is already running",
+                        "Stop finishes it, Update all resumes after",
+                    )
+                } else {
+                    crate::design::tip(
+                        "Install all available updates",
+                        &format!("{MOD_KEY}+Shift+U"),
+                    )
+                })
+                .clicked()
+            {
+                // AF-UI2-C1 (AFUI-1a): arm the busy phase from the click;
+                // the worker events keep the counter honest from here on.
+                self.applying.start(n);
+                cmds.push(Cmd::ApplyAll);
+            }
+            // AF-UX3b spec 7: adaptive filter width (the clear button gets
+            // its reserve inside `filter_field_w`)
+            let fw = tabs::filter_field_w(ui.available_width());
+            let field = ui.add_sized(
+                [fw, ch],
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("filter addons\u{2026}")
+                    .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
+            );
+            // AF-PR3B (item 2): the field's value for the copy shortcut
+            let filter_txt = self.filter.clone();
+            self.register_field_text(field.id, &filter_txt);
+            // AF-UI2-C3 (AFUI-8 / A-12): the ✕ renders only when there
+            // is something to clear - no phantom tab stop at an empty
+            // filter
+            if show_filter_clear(&self.filter) {
+                let clear = ui.button("✕");
+                // AF-P3-b spec 3: glyph-only button -> explicit a11y name
+                tabs::set_a11y_label(&clear, egui::Role::Button, true, "Clear the filter".into());
+                clear.clone().on_hover_text(clear_filter_tip());
+                if clear.clicked() {
+                    self.filter.clear();
+                }
+            }
+        });
         for c in cmds {
             self.send(c);
         }
@@ -3483,6 +3543,9 @@ impl AppGui {
                     }
                 });
             if copy_trace {
+                // AF-PR3C (item 3): egui clipboard push + seam (every copy
+                // output rides both legs of the bridge)
+                ctx.copy_text(lines.join("\n"));
                 self.send(Cmd::ClipboardWrite {
                     text: lines.join("\n"),
                     feedback: crate::worker::CopyFeedback::Toast("copied to clipboard".into()),
@@ -4002,9 +4065,42 @@ impl AppGui {
             .has_selection();
         if label_sel && !self.label_selection_text.is_empty() {
             let text = self.label_selection_text.clone();
+            // AF-PR3C (item 3): push into egui's in-process clipboard too
+            // (the native CopyText end-pass delivery is the leg the owner's
+            // Windows evidence found not reaching the OS; the seam write
+            // below is the guaranteed one, and the bridge the paste twin)
+            ctx.copy_text(text.clone());
             self.send(Cmd::ClipboardWrite {
                 text,
                 feedback: crate::worker::CopyFeedback::Toast("copied to clipboard".into()),
+            });
+        }
+    }
+
+    /// AF-PR3C (item 3): the PASTE BRIDGE. Every paste gesture — the
+    /// Ctrl/Cmd+V accelerator (the native `Event::Paste` rides it when the
+    /// window-server bridge works) and the Settings Paste button (it rides
+    /// the seam read already) — reads the SYSTEM clipboard through the
+    /// fresh-handle seam FIRST; the result lands in egui's input clipboard
+    /// and is delivered as a Paste event (deduped against a working native
+    /// path). On Windows the window-server bridge is the leg the owner's
+    /// evidence found broken (external content never pastes in); the seam
+    /// write (ARC-99) is the copy that demonstrably lands, and its read
+    /// twin is this bridge.
+    pub fn paste_bridge(&mut self, ctx: &egui::Context) {
+        let native_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(t) if !t.is_empty()))
+        });
+        if native_paste {
+            self.last_native_paste_frame = Some(self.frame_tick);
+        }
+        let gesture = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V));
+        if Self::paste_bridge_arms(gesture, self.paste_bridge_pending) {
+            self.paste_bridge_pending = true;
+            self.send(Cmd::ClipboardRead {
+                target: crate::worker::ClipboardTarget::Bridge,
             });
         }
     }
@@ -4168,6 +4264,8 @@ impl eframe::App for AppGui {
         // even with a modal open - the Changelog window IS one of the two
         // selectable surfaces, and Ctrl+C is never a destructive action.
         self.copy_shortcut(&ui.ctx().clone());
+        // AF-PR3C (item 3): the paste twin of the copy shortcut
+        self.paste_bridge(ui.ctx());
         self.worker_banner(ui);
         // AF-P3-b spec 8: "Update installed - Restart now / Later"
         self.update_ready_banner(ui);
@@ -4262,6 +4360,8 @@ impl eframe::App for AppGui {
         self.field_text
             .retain(|k, _| self.field_text_used.contains(k));
         self.field_text_used.clear();
+        // AF-PR3C (item 3): the bridge dedup clock
+        self.frame_tick += 1;
 
         ctx.request_repaint_after(std::time::Duration::from_millis(if self.job.is_some() {
             120
@@ -6020,19 +6120,166 @@ mod af_pr3b_app_tests {
     }
 
     #[test]
-    fn the_toolbar_row_lives_only_on_my_addons() {
-        for (tab, want) in [
-            (Tab::Addons, true),
-            (Tab::Discover, false),
-            (Tab::Settings, false),
-            (Tab::Log, false),
-            (Tab::Help, false),
+    fn the_toolbar_row_lives_in_the_tab_content_not_the_header() {
+        // AF-PR3C item 4: the header NEVER carries the toolbar (the round-2
+        // "hide it blankly" shape is retired); the toolbar is the Addons
+        // tab's first content row. The pure scope table keeps the app-wide
+        // phase/Stop; the content probe below is the pixel truth.
+        for tab in [
+            Tab::Addons,
+            Tab::Discover,
+            Tab::Settings,
+            Tab::Log,
+            Tab::Help,
         ] {
             let s = top_bar_scope(tab, false);
-            assert_eq!(s.job_buttons, want, "job buttons at {tab:?}");
-            assert_eq!(s.filter, want, "filter at {tab:?}");
             assert!(!s.phase, "idle: no phase at {tab:?}");
             assert!(!s.stop, "idle: no Stop at {tab:?}");
+        }
+        let body = fn_body_top_bar();
+        for needle in ["\"Scan", "Check updates", "Update all", "filter addons"] {
+            let q = format!("\"{needle}");
+            assert!(
+                !body.contains(&q),
+                "the header still renders {needle:?} (the toolbar must live \
+                 in the tab content, AF-PR3C item 4)"
+            );
+        }
+    }
+
+    fn fn_body_top_bar() -> String {
+        let src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let start = src.find("pub fn top_bar(&mut self").expect("top_bar");
+        let end = src[start..]
+            .find("pub fn toolbar_row")
+            .map(|e| start + e)
+            .expect("toolbar_row follows top_bar");
+        src[start..end].to_string()
+    }
+
+    /// AF-PR3C (item 4) gate: the tab-content layout probe. My Addons
+    /// paints Scan / Check updates / Update all / the filter as the TOP
+    /// rows of the tab content (above the table); Discover, Settings, Log
+    /// and Help paint none of them (no blank band, no ghost toolbar) and
+    /// their content starts immediately.
+    #[test]
+    fn the_toolbar_paints_at_the_top_of_my_addons_only() {
+        use crate::tabs;
+        fn probe_row() -> addons_forever_core::store::AddonState {
+            addons_forever_core::store::AddonState {
+                key: "curse:probe".into(),
+                provider: addons_forever_core::types::ProviderKind::Curse,
+                external_id: "probe".into(),
+                name: "Probe Addon".into(),
+                site_url: None,
+                repo_url: None,
+                icon_url: None,
+                folders: vec!["Probe".into()],
+                fingerprints: vec![],
+                installed_version: Some("1.0".into()),
+                size_bytes: 1024,
+                installed_file_id: None,
+                channel: addons_forever_core::types::Channel::Stable,
+                auto_update: false,
+                ignored: false,
+                manual: false,
+                cached_remote: None,
+                cached_at: None,
+                last_checked: None,
+                provider_data: serde_json::Value::Null,
+                pending_update: None,
+            }
+        }
+        fn paint_tab(tab: Tab) -> (Vec<String>, Vec<(String, f32)>) {
+            let mut app = AppGui::test_view();
+            app.tab = tab;
+            app.addons = vec![probe_row()];
+            let ctx = egui::Context::default();
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| match tab {
+                        Tab::Addons => tabs::addons_tab(&mut app, ui),
+                        Tab::Discover => tabs::discover_tab(&mut app, ui),
+                        Tab::Settings => tabs::settings_tab(&mut app, ui),
+                        Tab::Log => tabs::log_tab(&mut app, ui),
+                        Tab::Help => tabs::help_tab(&mut app, ui),
+                    });
+                },
+            );
+            let v: Vec<(String, f32)> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            let texts: Vec<String> = v.iter().map(|(s, _)| s.clone()).collect();
+            (texts, v)
+        }
+        let (addons, geo) = paint_tab(Tab::Addons);
+        for verb in [
+            "Scan",
+            "Check updates",
+            "Update all",
+            "filter addons\u{2026}",
+        ] {
+            assert!(
+                addons.iter().any(|t| t.contains(verb)),
+                "the Addons tab content has no {verb:?} row"
+            );
+        }
+        // the toolbar is the FIRST content row: Scan sits above the table
+        // header ("Addon")
+        let y_of = |needle: &str| -> f32 {
+            geo.iter()
+                .find(|(t, _)| t.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?} painted on Addons"))
+                .1
+        };
+        let scan_y = y_of("Scan");
+        let header_y = y_of("Addon");
+        assert!(
+            scan_y < header_y,
+            "the toolbar must sit at the content top (Scan y={scan_y}, table \
+             header y={header_y})"
+        );
+        for tab in [Tab::Discover, Tab::Settings, Tab::Log, Tab::Help] {
+            let (p, _) = paint_tab(tab);
+            // the toolbar's field signature (the filter hint string) is
+            // unique to the toolbar everywhere; the button row labels are
+            // checked where they are not legitimate tab content (the Help
+            // tab's shortcut TABLE documents "Scan"/"Check updates"/
+            // "Update all" - table rows, not buttons)
+            assert!(
+                !p.iter().any(|t| t.contains("filter addons\u{2026}")),
+                "{tab:?} content renders the filter field (the toolbar \
+                 leaked out of My Addons)"
+            );
+            if tab != Tab::Help {
+                assert!(
+                    !p.iter()
+                        .any(|t| t.trim() == "Scan" || t.trim() == "Scanning\u{2026}"),
+                    "{tab:?} content renders the Scan button (the toolbar \
+                     leaked out of My Addons)"
+                );
+                for verb in ["Check updates", "Update all"] {
+                    assert!(
+                        !p.iter().any(|t| t.contains(verb)),
+                        "{tab:?} content renders {verb:?} (the toolbar \
+                         leaked out of My Addons)"
+                    );
+                }
+            }
         }
     }
 
@@ -6078,5 +6325,137 @@ mod af_pr3b_app_tests {
             Some(Accel::Tab(Tab::Help))
         );
         assert!(Tab::Help.label() == "Help");
+    }
+}
+
+// AF-PR3C (item 3): the OS clipboard bridge gates. Copy outputs write
+// through the arboard seam (fresh handle + retry + report) AND push into
+// egui's clipboard; paste gestures read the SYSTEM clipboard through the
+// seam FIRST and deliver it into egui's input (the owner's Windows
+// evidence: copies stayed in-app, external content never landed).
+#[cfg(test)]
+mod af_pr3c_bridge_tests {
+    use super::{AppGui, Tab};
+    use crate::worker::{ClipboardTarget, Cmd, Ev};
+
+    #[test]
+    fn one_read_per_paste_gesture_never_stacks() {
+        assert!(AppGui::paste_bridge_arms(true, false));
+        assert!(
+            !AppGui::paste_bridge_arms(true, true),
+            "an in-flight read rides"
+        );
+        assert!(!AppGui::paste_bridge_arms(false, false));
+    }
+
+    #[test]
+    fn the_bridge_defers_to_a_working_native_leg() {
+        assert!(AppGui::paste_bridge_injects(None, 100));
+        assert!(AppGui::paste_bridge_injects(Some(50), 100));
+        assert!(
+            !AppGui::paste_bridge_injects(Some(99), 100),
+            "the native path just delivered - never paste twice"
+        );
+    }
+
+    #[test]
+    fn ctrl_v_arms_the_bridge_read() {
+        let mut app = AppGui::test_view();
+        app.tab = Tab::Addons;
+        // a live Cmd channel to observe the arming (the test default drops)
+        let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+        app.tx = tx;
+        let ctx = egui::Context::default();
+        let mut ri = egui::RawInput::default();
+        // the platform command modifier (egui's `Modifiers::command`)
+        let cmd = egui::Modifiers::COMMAND;
+        ri.events.push(egui::Event::ModifiersChanged(cmd));
+        ri.events.push(egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: cmd,
+        });
+        let out = ctx.run_ui(ri, |ui| {
+            app.paste_bridge(ui.ctx());
+        });
+        out.drop_without_applying_deltas();
+        let ev = cmd_rx.try_recv().expect("the bridge armed a seam read");
+        assert!(
+            matches!(
+                ev,
+                Cmd::ClipboardRead {
+                    target: ClipboardTarget::Bridge
+                }
+            ),
+            "the bridge must arm a Bridge seam read, got {ev:?}"
+        );
+        assert!(app.paste_bridge_pending);
+    }
+
+    #[test]
+    fn the_bridge_read_delivers_a_paste_event_and_reports_failure() {
+        // success: the OS text lands as a Paste event in egui's input
+        let mut app = AppGui::test_view();
+        app.paste_bridge_pending = true;
+        let ctx = egui::Context::default();
+        app.on_clipboard_text(
+            ClipboardTarget::Bridge,
+            Ok("C:\\World\\AddOns".into()),
+            &ctx,
+        );
+        assert!(!app.paste_bridge_pending);
+        assert!(app.paste_note.is_none());
+        let has_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(t) if t == "C:\\World\\AddOns"))
+        });
+        assert!(has_paste, "the bridge must inject the Paste event");
+
+        // failure: never silent
+        let mut app2 = AppGui::test_view();
+        app2.paste_bridge_pending = true;
+        app2.on_clipboard_text(ClipboardTarget::Bridge, Err("open failed".into()), &ctx);
+        assert!(!app2.paste_bridge_pending);
+        assert_eq!(
+            app2.paste_note.as_deref(),
+            Some("clipboard unavailable: open failed")
+        );
+    }
+
+    #[test]
+    fn the_native_paste_leg_suppresses_the_bridge_injection() {
+        let mut app = AppGui::test_view();
+        app.paste_bridge_pending = true;
+        app.last_native_paste_frame = Some(app.frame_tick);
+        let ctx = egui::Context::default();
+        app.on_clipboard_text(ClipboardTarget::Bridge, Ok("text".into()), &ctx);
+        let has_paste = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        assert!(
+            !has_paste,
+            "the native path is working - the bridge must not paste twice"
+        );
+    }
+
+    #[test]
+    fn every_copy_output_pushes_egui_and_writes_the_seam() {
+        // the copy contract: both legs at every site (selection Ctrl+C in
+        // fields and labels, Copy log, hovered-line copy, Copy trace)
+        let src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let tabs = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        assert!(src.matches("copy_text").count() >= 3, "app copy sites");
+        assert!(tabs.matches("copy_text").count() >= 2, "tabs copy sites");
+        assert!(
+            src.matches("Cmd::ClipboardWrite").count() >= 3,
+            "app seam sites"
+        );
+        assert!(
+            tabs.matches("Cmd::ClipboardWrite").count() >= 2,
+            "tabs seam sites"
+        );
     }
 }

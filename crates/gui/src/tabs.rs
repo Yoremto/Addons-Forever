@@ -399,6 +399,14 @@ fn addons_tab_inner(
     let visible: std::collections::HashSet<String> = rows.iter().map(|r| r.key.clone()).collect();
     app.prune_selection(&visible);
 
+    // AF-PR3C (item 4): the toolbar is the FIRST row of the tab content,
+    // directly under the tab strip (the owner's round-3 placement: on the
+    // other tabs it leaves no blank band in the header; the phase/Stop and
+    // the flavor cluster stay global). It paints before the empty states
+    // and the skeletons: Scan is the first verb a fresh install needs.
+    app.toolbar_row(ui);
+    ui.add_space(crate::design::space::S);
+
     // AF-UI2-C3 (AFUI-18 / F-06): the FIRST local walk paints skeleton
     // rows (header + 5 placeholder rows, stripe ink) - the pixel art is a
     // TERMINAL empty state, never mid-scan
@@ -686,10 +694,11 @@ fn addons_tab_inner(
             band_stroke,
             egui::StrokeKind::Inside,
         );
-        // AF-UI2-C3 (AFUI-16 / INT-12): the band never renders as an
-        // unexplained blank - the inert caption hints the verbs
+        // AF-PR3C (item 6): the owner retired the zero-selection helper
+        // caption. The band's L3 tint/stroke contract above is unchanged -
+        // at zero selection it is the calm empty layer, no explainer text;
+        // the verbs appear with the selection (the layer names itself then).
         if !toolbar_visible(sel_keys.len()) {
-            ui.weak(bulk_caption());
             return;
         }
         let (check_lbl, _update, remove_lbl) = toolbar_verb_labels(sel_keys.len(), 0);
@@ -1057,11 +1066,26 @@ fn addons_tab_inner(
                         } else {
                             ui.available_width()
                         };
+                        // AF-PR3C (item 1): the name paints LEFT in its
+                        // slot. `Ui::add_sized` lays its child out
+                        // `centered_and_justified`, which centers a
+                        // content-width galley in the full-width slot — the
+                        // ARC-103 checkbox column made the slot full-width,
+                        // so the owner's names rendered CENTER JUSTIFIED.
+                        // A left-aligned main axis restores the ARC-92
+                        // contract (name and sub-line share the cell edge
+                        // at every width and density); the slot keeps the
+                        // exact name_w truncation budget.
+                        let mut name_layout = egui::Layout::left_to_right(egui::Align::Center);
+                        name_layout.main_align = egui::Align::Min;
                         let sub_hover = sub_line(&a.folders, &a.name, a.manual);
+                        let name_resp = ui
+                            .allocate_ui_with_layout(egui::vec2(name_w, 0.0), name_layout, |ui| {
+                                ui.add(name)
+                            })
+                            .inner;
                         if compact && !sub_hover.is_empty() {
-                            let _ = ui.add_sized([name_w, 0.0], name).on_hover_text(sub_hover);
-                        } else {
-                            let _ = ui.add_sized([name_w, 0.0], name);
+                            let _ = name_resp.on_hover_text(sub_hover);
                         }
                         match (&badge, &chip) {
                             (Some(RowStatus::Running { phase, .. }), Some(label)) => {
@@ -1219,25 +1243,66 @@ fn addons_tab_inner(
                 row.col(|ui| {
                     // AF-PR2A-3 (Fix B): the ellipsis budget tracks the
                     // column - the text grows to the cell's full width,
-                    // truncation only on real overflow
+                    // truncation only on real overflow.
+                    // AF-PR3C (item 2): a prerelease target (the beta IS
+                    // an available update - AuctionMaster 12.0.0-beta1) is
+                    // MARKED, never dropped: a "beta" chip rides the cell
+                    // (the version text keeps the truncation budget left
+                    // of the chip).
                     let cell_w = ui.available_width();
                     if has_update {
-                        let v = a
-                            .pending_update
-                            .as_ref()
-                            .map(|p| p.version.clone())
-                            .unwrap_or_default();
-                        let shown = version_cell_text(&v, cell_w, app.cfg.ui.scale);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(shown)
-                                    .color(tone(ui, Tone::Good))
-                                    .small()
-                                    .strong(),
+                        let pend = a.pending_update.as_ref();
+                        let prerelease = pend.map(|p| p.prerelease).unwrap_or(false);
+                        let v = pend.map(|p| p.version.clone()).unwrap_or_default();
+                        let chip_w = if prerelease {
+                            est_text_w(ui, "beta", true, true) + 2.0 * crate::design::space::S
+                        } else {
+                            0.0
+                        };
+                        let shown = version_cell_text(
+                            &v,
+                            cell_w
+                                - chip_w
+                                - if prerelease {
+                                    crate::design::space::S
+                                } else {
+                                    0.0
+                                },
+                            app.cfg.ui.scale,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = crate::design::space::S;
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(shown)
+                                        .color(tone(ui, Tone::Good))
+                                        .small()
+                                        .strong(),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(v);
+                            .on_hover_text(v);
+                            if prerelease {
+                                let chip = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new("beta")
+                                            .color(tone(ui, Tone::Warn))
+                                            .small()
+                                            .strong(),
+                                    )
+                                    .selectable(false),
+                                );
+                                set_a11y_label(
+                                    &chip,
+                                    egui::Role::Status,
+                                    true,
+                                    "prerelease (beta) version".into(),
+                                );
+                                chip.on_hover_text(
+                                    "This is a prerelease (beta) version - installable update",
+                                );
+                            }
+                        });
                     } else {
                         let latest = a
                             .cached_remote
@@ -1676,12 +1741,9 @@ pub const TOOLBAR_H: f32 = crate::design::row::TOOLBAR_H;
 /// against is the window minus this twice).
 const PANEL_SIDE_MARGIN: f32 = 8.0;
 
-/// AF-UI2-C3 (AFUI-16 / INT-12): the inert caption of the reserved band
-/// at zero selection - the bulk verbs the checkboxes lead to, in the
-/// spec's exact wording.
-pub fn bulk_caption() -> String {
-    "Select addons for bulk actions \u{2014} Check \u{b7} Update \u{b7} Remove".to_string()
-}
+/// AF-UI2-C3 (AFUI-16 / INT-2) caption retired (AF-PR3C item 6): the
+/// zero-selection helper text the owner asked deleted — the band's tint is
+/// the layer, the verbs (selection 1+) are the explanation.
 
 /// AF-UI2-C3 (AFUI-16 / UX P2-3): the shortened verb labels - copy-level
 /// fix (lead call D7: the reserve mechanism stays), counts stay where they
@@ -3584,15 +3646,10 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.heading("App");
             ui.label(format!("Version {app_version}  -  app updates from {update_repo}"));
-            // AF-PR3B (review round 2, item 6): the keyboard-shortcut text
-            // moved to the Help tab (the authoritative shortcut table ships
-            // there, not as an About paragraph). The pointer line keeps the
-            // way there discoverable from Settings.
-            ui.label(
-                egui::RichText::new("Keyboard shortcuts, guides, and the project page: the Help tab.")
-                    .small()
-                    .weak(),
-            );
+            // AF-PR3C (item 6): the Settings pointer line ("Keyboard
+            // shortcuts, guides, and the project page: the Help tab.") is
+            // retired at the owner's ask - the Help tab is a tab, the
+            // discoverability affordance it explained is the tab strip.
             let mut cmds2: Vec<Cmd> = Vec::new();
             ui.horizontal(|ui| {
                 if ui.button("Check for app updates").clicked() {
@@ -5547,6 +5604,128 @@ mod af_pr2a3_align_tests {
             assert_eq!(sub_painted, d == Density::Comfortable);
         }
     }
+
+    /// AF-PR3C (item 1) gate: the real-paint left-x probe. The owner's
+    /// regression: after the ARC-103 checkbox column the names rendered
+    /// CENTER JUSTIFIED (the full-width name slot laid its child out
+    /// `centered_and_justified`). The contract: the NAME TEXT and the
+    /// SUB-LINE TEXT both start at the Addon column's content edge — the
+    /// same x the "Addon" header paints at — at 3 window widths x both
+    /// densities. (The static `addon_text_left_x` shared-x pair above is the
+    /// layout model; this probe is the pixel truth, the af_pr3b Discover
+    /// alignment probe's pattern.)
+    #[test]
+    fn name_and_sub_line_start_at_the_column_edge() {
+        use super::{addons_tab, AppGui};
+        use addons_forever_core::store::AddonState;
+        use addons_forever_core::types::{Channel, ProviderKind};
+        let row = AddonState {
+            key: "curse:alignrow".into(),
+            provider: ProviderKind::Curse,
+            external_id: "alignrow".into(),
+            name: "AlignProbe".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["AlignProbe".into(), "AlignExtra".into()],
+            fingerprints: vec![],
+            installed_version: Some("1.0.0".into()),
+            size_bytes: 1024,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        };
+        // 3 widths x 2 densities: density derives from the window width
+        // (Comfortable >= 1360, Compact below) — probe both sides plus the
+        // large width, and force each density via the window size.
+        for w in [820.0f32, 1280.0, 2560.0] {
+            for density in [
+                crate::design::Density::Comfortable,
+                crate::design::Density::Compact,
+            ] {
+                let mut app = AppGui::test_view();
+                app.tab = crate::app::Tab::Addons;
+                // density is FORCED via the config (window_size derives it
+                // from the width; the gate needs both densities at each
+                // width, the owner's "at all widths/densities")
+                app.window_size = None;
+                app.cfg = std::sync::Arc::new({
+                    let mut c = addons_forever_core::config::AppConfig::default();
+                    c.ui.density = density.label().to_string();
+                    c
+                });
+                app.addons = vec![row.clone()];
+                let ctx = egui::Context::default();
+                let out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            addons_tab(&mut app, ui);
+                        });
+                    },
+                );
+                let mut painted: Vec<(f32, f32, String)> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::epaint::Shape::Text(t) => {
+                            Some((t.pos.x, t.pos.y, t.galley.text().trim().to_string()))
+                        }
+                        _ => None,
+                    })
+                    .filter(|(_, _, s)| !s.is_empty())
+                    .collect();
+                out.drop_without_applying_deltas();
+                painted.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+                let find = |needle: &str| {
+                    painted
+                        .iter()
+                        .find(|(_, _, s)| s == needle)
+                        .unwrap_or_else(|| panic!("no {needle:?} painted at w={w} {density:?}"))
+                };
+                let header = find("Addon");
+                let name = find("AlignProbe");
+                assert!(
+                    (name.0 - header.0).abs() < 0.6,
+                    "w={w} {density:?}: the name starts at x={}, not the Addon \
+                     column's content edge x={} (the centered-names regression)",
+                    name.0,
+                    header.0
+                );
+                // the sub-line: painted only in Comfortable (Compact
+                // relocates it to the name's hover, AFUI-17)
+                let sub = painted.iter().find(|(_, _, s)| s == "AlignExtra");
+                match density {
+                    crate::design::Density::Comfortable => {
+                        let sub = sub.expect("Comfortable paints the folder sub-line");
+                        assert!(
+                            (sub.0 - name.0).abs() < 0.6,
+                            "w={w}: the sub-line starts at x={}, the name at x={} — \
+                             the pair must share ONE left x (ARC-92)",
+                            sub.0,
+                            name.0
+                        );
+                    }
+                    crate::design::Density::Compact => {
+                        assert!(sub.is_none(), "Compact must not paint the sub-line");
+                    }
+                }
+            }
+        }
+    }
 }
 
 // AF-PR3B (review round 2, item 1): the checkbox-to-name gap. The owner
@@ -5921,13 +6100,28 @@ mod af_ui2c3_toolbar_tests {
     use super::*;
 
     #[test]
-    fn the_zero_selection_band_explains_itself() {
-        // INT-12: the caption is inert (no widgets), it hints the verbs the
-        // checkboxes lead to - the exact spec string
-        assert_eq!(
-            bulk_caption(),
-            "Select addons for bulk actions \u{2014} Check \u{b7} Update \u{b7} Remove"
+    fn the_zero_selection_band_ships_no_caption() {
+        // AF-PR3C item 6: the owner retired the zero-selection bulk-actions
+        // helper text. The band is the L3 layer (tint, stroke with the
+        // verbs); the string must not appear in any shipped source.
+        let needle = format!("{}{}{}", "Select addons", " for bulk ", "actions");
+        // AF-PR3C item 6, string 2: the Settings pointer hint
+        let hint = format!(
+            "{}{}",
+            "Keyboard shortcuts, guides, ", "and the project page"
         );
+        for f in ["tabs.rs", "app.rs", "help.rs"] {
+            let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR")))
+                .expect("source");
+            assert!(
+                !src.contains(&needle),
+                "{f} still ships the bulk-actions caption"
+            );
+            assert!(
+                !src.contains(&hint),
+                "{f} still ships the Help-tab pointer hint"
+            );
+        }
     }
 
     #[test]
@@ -6707,9 +6901,9 @@ mod af_ui2p1_p2_tests {
 #[cfg(test)]
 mod af_pr3a_tests {
     use super::{
-        addon_row_height_for, addon_row_height_measured, bulk_caption, header_a11y_name,
-        header_first_row_gap, log_copy_request, remove_fits_inline_model, row_stack_h,
-        selection_label, sub_line, sub_line_pt, NOTES_BUTTON_LABEL,
+        addon_row_height_for, addon_row_height_measured, header_a11y_name, header_first_row_gap,
+        log_copy_request, remove_fits_inline_model, row_stack_h, selection_label, sub_line,
+        sub_line_pt, NOTES_BUTTON_LABEL,
     };
     use crate::design::color::surface::{
         DARK_NONINTERACTIVE_FILL, DARK_PANEL, DARK_WEAK, LIGHT_WEAK, STRIPE_DARK,
@@ -6888,11 +7082,6 @@ mod af_pr3a_tests {
         assert_eq!(
             header_a11y_name(Some(false)),
             "Select all visible addons: none selected"
-        );
-        assert!(bulk_caption().contains("addons"), "{}", bulk_caption());
-        assert!(
-            !bulk_caption().contains("row"),
-            "the caption is end-user copy"
         );
         assert_eq!(
             crate::app::clear_selection_tip(),
@@ -7357,5 +7546,103 @@ mod af_pr3b_discover_alignment_tests {
                 );
             }
         }
+    }
+}
+
+// AF-PR3C (item 2, UI): the Available cell marks a prerelease target with
+// a "beta" chip (the beta is a real, installable update for this audience
+// - it is shown, never silently dropped).
+#[cfg(test)]
+mod af_pr3c_beta_chip_tests {
+    use super::{addons_tab, AppGui};
+    use addons_forever_core::store::{AddonState, PendingUpdate};
+    use addons_forever_core::types::{Channel, ProviderKind};
+
+    fn update_row(key: &str, prerelease: bool, version: &str) -> AddonState {
+        AddonState {
+            key: key.into(),
+            provider: ProviderKind::GitHub,
+            external_id: key.rsplit(':').next().unwrap_or("x").into(),
+            name: key.rsplit(':').next().unwrap_or("x").into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![key.into()],
+            fingerprints: vec![],
+            installed_version: Some("11.9.3".into()),
+            size_bytes: 1024,
+            installed_file_id: Some("f-old".into()),
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: Some(PendingUpdate {
+                file_id: "f-new".into(),
+                version: version.into(),
+                prerelease,
+            }),
+        }
+    }
+
+    fn paint(app: &mut AppGui) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    addons_tab(app, ui);
+                });
+            },
+        );
+        let v: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().trim().to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.drop_without_applying_deltas();
+        v
+    }
+
+    #[test]
+    fn the_prerelease_update_carries_a_beta_chip_and_a_stable_one_does_not() {
+        let mut app = AppGui::test_view();
+        app.updates_set.insert("github:auctionmaster".to_string());
+        app.addons = vec![update_row("github:auctionmaster", true, "12.0.0-beta1")];
+        let painted = paint(&mut app);
+        assert!(
+            painted.iter().any(|t| t.contains("12.0.0-beta1")),
+            "the beta update must be SHOWN, not dropped: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|t| t == "beta"),
+            "the prerelease target must carry the beta chip: {painted:?}"
+        );
+
+        let mut app2 = AppGui::test_view();
+        app2.updates_set.insert("github:aux".to_string());
+        app2.addons = vec![update_row("github:aux", false, "auxForever 0.10.1")];
+        let painted2 = paint(&mut app2);
+        assert!(
+            painted2.iter().any(|t| t.contains("auxForever 0.10.1")),
+            "the stable update renders"
+        );
+        assert!(
+            !painted2.iter().any(|t| t == "beta"),
+            "a stable target must NOT carry the chip: {painted2:?}"
+        );
     }
 }

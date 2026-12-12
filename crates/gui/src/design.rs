@@ -119,6 +119,10 @@ pub mod col {
     /// the Stop-button share of the cluster (cluster - label width)
     pub const CLUSTER_STOP_W: f32 = 60.0;
     /// the right-aligned cluster the adaptive filter must not overlap
+    /// (AF-PR3C item 4: the filter moved into the tab content, so the
+    /// header row no longer consumes the reserve - the token stays as the
+    /// documented right-cluster width)
+    #[allow(dead_code)]
     pub const TOP_BAR_RIGHT_RESERVE: f32 = 100.0;
     /// the filter field's bounded share of the remaining bar
     pub const FILTER_CLEAR_RESERVE: f32 = 40.0;

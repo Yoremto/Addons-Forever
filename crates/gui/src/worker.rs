@@ -182,6 +182,15 @@ pub enum DialogOutcome {
 pub enum ClipboardTarget {
     /// The Settings "AddOns folder" form field.
     SettingsDir,
+    /// AF-PR3C (item 3): the OS-clipboard PASTE BRIDGE. Every paste
+    /// gesture (Ctrl/Cmd+V, the text field's right-click Paste, any paste
+    /// target) reads the SYSTEM clipboard through the fresh-handle seam
+    /// FIRST; the result is pushed into egui's input clipboard and
+    /// delivered as a Paste event, so external content lands in the app
+    /// even when the window server's clipboard bridge (winit's cached
+    /// handle) is not reaching the OS (the owner's Windows report: copies
+    /// paste in-app, never out, and external content never in).
+    Bridge,
 }
 
 /// AF-UI2-C3: one autosave patch of the `[ui]` section. Fields are
@@ -4596,10 +4605,44 @@ mod p3c_frame_budget {
         assert_eq!(result.as_deref(), Ok("  https://github.com/a/b  "));
     }
 
+    /// AF-PR3C (item 3): the PASTE BRIDGE target rides the same fresh-handle
+    /// seam read (retry budget, the ARC-99 driver) - the paste gesture is
+    /// answered by the OS clipboard FIRST, on the worker, off the UI thread.
+    #[tokio::test]
+    async fn the_paste_bridge_reads_the_os_through_the_seam() {
+        use super::ClipboardTarget;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Counted {
+            reads: AtomicUsize,
+        }
+        impl ClipboardDriver for Counted {
+            fn try_read(&self) -> Result<String, String> {
+                self.reads.fetch_add(1, SeqCst);
+                Ok("external text".into())
+            }
+            fn try_write(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let clip = Arc::new(Counted {
+            reads: AtomicUsize::new(0),
+        });
+        let mut rig = boot_with(1, None, Some(clip.clone())).await;
+        rig.cmd_tx
+            .send(Cmd::ClipboardRead {
+                target: ClipboardTarget::Bridge,
+            })
+            .expect("send");
+        let (target, result) = next_clip(&mut rig).await;
+        assert_eq!(target, ClipboardTarget::Bridge);
+        assert_eq!(result.as_deref(), Ok("external text"));
+        assert!(clip.reads.load(SeqCst) >= 1, "the OS read ran");
+    }
+
     /// AF-PR3A (review point 4): the write retry budget, clock-free (the read
     /// gate's sibling): a transiently locked clipboard recovers within the
-    /// budget; an exhausted budget reports the LAST error (never swallowed).
-    #[test]
+    /// budget; an exhausted budget reports the LAST error (never swallowed).    #[test]
     fn clipboard_write_retry_budget_recovers_and_reports() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering::SeqCst;
