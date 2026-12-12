@@ -24,6 +24,7 @@ mod imp {
         id_show: tray_icon::menu::MenuId,
         id_check: tray_icon::menu::MenuId,
         id_quit: tray_icon::menu::MenuId,
+        id_restart: tray_icon::menu::MenuId,
         item_restart: MenuItem,
     }
 
@@ -61,6 +62,7 @@ mod imp {
                 id_show: item_show.id().clone(),
                 id_check: item_check.id().clone(),
                 id_quit: item_quit.id().clone(),
+                id_restart: item_restart.id().clone(),
                 item_restart: item_restart.clone(),
             })
         }
