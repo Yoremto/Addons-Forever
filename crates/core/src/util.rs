@@ -150,10 +150,94 @@ fn version_tokens(s: &str) -> Vec<(String, Option<char>)> {
 /// Collapse everything after the core into the neutral `(0, "")` placeholder
 /// (a trailing `(0, "")` is exactly what the comparison pads with, so the
 /// qualifier never shifts the positional comparison).
-fn collapse_qualifier(out: &mut Vec<(u64, String)>, consumed_inclusive: usize, total: usize) {
+fn collapse_qualifier(out: &mut Vec<(i64, String)>, consumed_inclusive: usize, total: usize) {
     if consumed_inclusive + 1 < total {
         out.push((0, String::new()));
     }
+}
+
+/// Prerelease segment marker (AF-PR3C, semver precedence): a prerelease tail
+/// (`-beta1`, `-rc.2`) sorts BELOW the release of the same core, and the
+/// padded release tail `(0, "")` is exactly that release side, so the marker
+/// must be a negative number — `-1` is below every core digit and below the
+/// `(0, "")` padding, and equal markers order by their tag.
+const PRERELEASE: i64 = -1;
+
+/// Recognized prerelease keywords, mapped to the canonical label the packed
+/// tag rides (`pr` is the GitHub-release alias of `rc`). The labels sort
+/// lexicographically in the canonical order alpha < beta < rc.
+fn prerelease_keyword(word: &str) -> Option<&'static str> {
+    match word {
+        "alpha" => Some("alpha"),
+        "beta" => Some("beta"),
+        "rc" | "pr" => Some("rc"),
+        _ => None,
+    }
+}
+
+/// Canonical prerelease tag: keyword + zero-padded digits (`beta1` ->
+/// `beta0001`), so a byte-wise compare of tags is the prerelease ordering
+/// (beta1 < beta2 < beta10; keyword order alpha < beta < rc). Digits longer
+/// than the 8-byte tag budget keep their raw length (the documented packed-
+/// form limit, unchanged; `version_cmp` remains the authority).
+fn prerelease_tag(label: &str, digits: &str) -> String {
+    let width = 8usize.saturating_sub(label.len());
+    if digits.len() > width {
+        format!("{label}{digits}")
+    } else {
+        format!("{label}{}{digits}", "0".repeat(width - digits.len()))
+    }
+}
+
+/// `Some((PRERELEASE, tag))` for a canonical prerelease tail: `beta1`, `rc`,
+/// `alpha2`, `rc.2`, `beta-11` — a recognized keyword with an optional
+/// digit run, alone at the end of the string. `None` for everything else
+/// (git-describe `2-g6eb1eac`, build tags, free text): those stay identity
+/// qualifiers (AF-FIX V-1: text after a number carries no ordering).
+fn prerelease_parts(toks: &[(String, Option<char>)], start: usize) -> Option<(i64, String)> {
+    let (head, _) = toks.get(start)?;
+    let lower = head.to_lowercase();
+    let split = lower
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(lower.len());
+    let label = prerelease_keyword(&lower[..split])?;
+    let mut digits = lower[split..].to_string();
+    if !digits.is_empty() {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) || toks.len() > start + 1 {
+            return None;
+        }
+    } else {
+        match toks.get(start + 1) {
+            None => {}
+            Some((t, None)) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => {
+                digits = t.clone();
+                if toks.len() > start + 2 {
+                    return None;
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+    Some((PRERELEASE, prerelease_tag(label, &digits)))
+}
+
+/// AF-PR3C: the WoW-style trailing letter suffix — `"1.0.7 c"` is `1.0.7c`
+/// (a lone trailing letter after whitespace is the last core group's suffix,
+/// the classic `1.0.7c`-style WoW version), NOT an identity qualifier.
+fn wow_letter_suffix(toks: &[(String, Option<char>)], core_end: usize) -> Option<String> {
+    let sep = toks.get(core_end)?.1?;
+    if !sep.is_whitespace() {
+        return None;
+    }
+    let (tail, tsep) = toks.get(core_end + 1)?;
+    if tsep.is_some()
+        || tail.len() != 1
+        || !tail.bytes().all(|b| b.is_ascii_alphabetic())
+        || toks.len() > core_end + 2
+    {
+        return None;
+    }
+    Some(tail.to_lowercase())
 }
 
 /// Split into `(number, letter-suffix)` segments: `"1.0.0d"` ->
@@ -164,14 +248,17 @@ fn collapse_qualifier(out: &mut Vec<(u64, String)>, consumed_inclusive: usize, t
 /// joined by `.`; the FIRST group may carry a leading letter tag (`v`,
 /// `ver`, a product word). The first non-`.` separator (`-`, `_`, space,
 /// `+`) ends the core, and a text-only segment ends it too. Everything from
-/// there on is a qualifier and collapses to the neutral `(0, "")`
-/// placeholder, so a digit-bearing qualifier can never expose its digits as
-/// a version number: `1.0.0-rc1` / `1.0.0-beta2` / `1.60.28-2-g6eb1eac`
-/// compare EQUAL to `1.0.0` / `1.60.28`, not greater (the documented rule:
-/// text after a number carries no ordering information).
-pub fn version_parts(v: &str) -> Vec<(u64, String)> {
+/// there on is a qualifier. Two qualifier classes are ORDERING data and are
+/// kept (AF-PR3C): a WoW-style trailing ` letter` (`1.0.7 c` = `1.0.7c` >
+/// `1.0.7`) and a semver prerelease tail (`-beta1`, `-rc.2`), which sorts
+/// BELOW the release of the same version number (prerelease precedence).
+/// Everything else collapses to the neutral `(0, "")` placeholder, so a
+/// digit-bearing qualifier can never expose its digits as a version number:
+/// `1.0.0-build5` / `1.60.28-2-g6eb1eac` compare EQUAL to `1.0.0` /
+/// `1.60.28` (the documented rule: text after a number carries no ordering).
+pub fn version_parts(v: &str) -> Vec<(i64, String)> {
     let toks = version_tokens(&strip_flavor_suffix(v));
-    let mut out: Vec<(u64, String)> = Vec::new();
+    let mut out: Vec<(i64, String)> = Vec::new();
     let mut core_started = false;
     for (i, (seg, sep)) in toks.iter().enumerate() {
         let tag: String = seg
@@ -182,8 +269,9 @@ pub fn version_parts(v: &str) -> Vec<(u64, String)> {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if digits.is_empty() && !core_started {
             // text-only leading segment: a product-name prefix ("OpenMap
-            // v0.8.13", "Attune-Forever-v16001-45.zip") carries no ordering
-            // information and must not shift the positional comparison
+            // v0.8.13", "Attune-Forever-v16001-45.zip", "auxForever 0.10.1")
+            // carries no ordering information and must not shift the
+            // positional comparison
             continue;
         }
         // A core group is `digits[letters]`; the leading letter tag is allowed
@@ -195,12 +283,20 @@ pub fn version_parts(v: &str) -> Vec<(u64, String)> {
             return out;
         }
         out.push((
-            digits.parse::<u64>().unwrap_or(0),
+            digits.parse::<u64>().unwrap_or(0) as i64,
             rest[digits.len()..].to_lowercase(),
         ));
         core_started = true;
         if *sep != Some('.') {
             // a non-`.` separator (or the end of the string) closes the core
+            if let Some(letter) = wow_letter_suffix(&toks, i) {
+                out.last_mut().unwrap().1 = letter;
+                return out;
+            }
+            if let Some(p) = prerelease_parts(&toks, i + 1) {
+                out.push(p);
+                return out;
+            }
             collapse_qualifier(&mut out, i, toks.len());
             return out;
         }
@@ -220,27 +316,153 @@ fn pack_tag(tag: &[u8]) -> u64 {
     u64::from_be_bytes(buf)
 }
 
-/// True when an alphanumeric run follows `at` (does the string continue past
-/// the qualifier boundary? the packed twin of `collapse_qualifier`).
-fn has_more_alnum(b: &[u8], at: usize) -> bool {
-    b[at..].iter().any(|c| c.is_ascii_alphanumeric())
+/// The packed tail classification for [`version_sort_key`]: the letter
+/// suffix rides the last core group's tag slot, the prerelease rides the
+/// fixed marker slot pair, anything else is identity (collapse).
+enum Tail {
+    /// single trailing letter after whitespace (`1.0.7 c` = `1.0.7c`)
+    Letter(u64),
+    /// semver prerelease tag packed for the marker slot (`1.0.0-beta1`)
+    Pre(u64),
+    /// identity qualifier (`-build5`, git-describe, free text)
+    Identity,
+}
+
+/// Trailing client labels (the [`strip_flavor_suffix`] token set, plus the
+/// `WoW` word of the parenthesized form): the packed walk drops them from the
+/// tail before the qualifier match, so `1.0.0-beta-forever` keys like the
+/// stripped `1.0.0-beta` (the same equality `version_cmp` gives).
+fn is_flavor_word(word: &[u8]) -> bool {
+    matches!(
+        String::from_utf8_lossy(word).to_lowercase().as_str(),
+        "forever"
+            | "camelot"
+            | "mainline"
+            | "retail"
+            | "classic"
+            | "tbc"
+            | "wotlk"
+            | "vanilla"
+            | "wow"
+    )
+}
+
+/// The packed twins of [`wow_letter_suffix`] and [`prerelease_parts`], over
+/// the raw bytes of the string tail after the core closed at byte `at`.
+fn classify_tail(b: &[u8], at: usize) -> Tail {
+    let mut toks: Vec<(&[u8], Option<char>)> = Vec::new();
+    let mut cur = at;
+    let mut i = at;
+    while i < b.len() {
+        if b[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        if cur < i {
+            toks.push((&b[cur..i], Some(b[i] as char)));
+        }
+        i += 1;
+        cur = i;
+    }
+    if cur < b.len() {
+        toks.push((&b[cur..], None));
+    }
+    // strip trailing client labels (the packed `strip_flavor_suffix`)
+    while toks.last().is_some_and(|(t, _)| {
+        !t.is_empty() && t.iter().all(|c| c.is_ascii_alphabetic()) && is_flavor_word(t)
+    }) {
+        toks.pop();
+    }
+    if let Some(last) = toks.last_mut() {
+        last.1 = None; // the tail now ends at the string end
+    }
+    if toks.is_empty() {
+        return Tail::Identity;
+    }
+    if toks.len() == 1
+        && toks[0].1.is_none()
+        && toks[0].0.len() == 1
+        && toks[0].0[0].is_ascii_alphabetic()
+        && b.get(at).is_some_and(|c| c.is_ascii_whitespace())
+    {
+        return Tail::Letter(pack_tag(toks[0].0));
+    }
+    let head = String::from_utf8_lossy(toks[0].0).to_lowercase();
+    let split = head
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(head.len());
+    let Some(label) = prerelease_keyword(&head[..split]) else {
+        return Tail::Identity;
+    };
+    let mut digits = head[split..].to_string();
+    if !digits.is_empty() {
+        if !digits.bytes().all(|c| c.is_ascii_digit()) || toks.len() > 1 {
+            return Tail::Identity;
+        }
+    } else {
+        match toks.get(1) {
+            None => {}
+            Some((t, None)) if !t.is_empty() && t.iter().all(|c| c.is_ascii_digit()) => {
+                digits = String::from_utf8_lossy(t).to_string();
+                if toks.len() > 2 {
+                    return Tail::Identity;
+                }
+            }
+            Some(_) => return Tail::Identity,
+        }
+    }
+    Tail::Pre(pack_tag(prerelease_tag(label, &digits).as_bytes()))
+}
+
+/// The fixed 18-slot key: 8 `(number, tag)` core pairs zero-padded, then the
+/// marker pair — `(u64::MAX, u64::MAX)` for a release, `(0, pack_tag)` for a
+/// prerelease (below the release marker: semver precedence). Fixed width keeps
+/// `1` == `1.0` == `1.0.0` (the pairs pad `(0, 0)`, and both end on the same
+/// release marker), the packed form of the `(0, "")` padding equality of
+/// [`version_cmp`]. Core groups past the 8-pair budget are truncated (the
+/// caller's string tiebreak decides, `version_cmp` remains the authority).
+fn finish_packed(out: &mut Vec<u64>, tail: Tail) -> Vec<u64> {
+    if let Tail::Letter(tag) = tail {
+        if let Some(last) = out.last_mut() {
+            *last = tag;
+        }
+    }
+    while out.len() < 16 {
+        out.push(0);
+    }
+    out.truncate(16);
+    match tail {
+        Tail::Pre(tag) => {
+            out.push(0);
+            out.push(tag);
+        }
+        _ => {
+            out.push(u64::MAX);
+            out.push(u64::MAX);
+        }
+    }
+    std::mem::take(out)
 }
 
 /// AF-IMP4 I-1: the packed, allocation-light form of [`version_parts`] for
-/// per-row SORT keys — `[n0, tag0, n1, tag1, …]`, where `tagN` is that
-/// segment's lowercased letter tag packed by [`pack_tag`].
+/// per-row SORT keys — 8 `(number, tag)` pairs where `tagN` is that
+/// segment's lowercased letter tag packed by [`pack_tag`], plus the release/
+/// prerelease marker pair (see [`finish_packed`]).
 ///
-/// It implements exactly the AF-FIX V-1 core walk above, so the lexicographic
-/// `Vec<u64>` order equals [`version_cmp`]'s for every tag that fits 8 bytes
-/// (`c`, `d`, `rc1`, `beta2`, …): the letter tag is ORDERING DATA, not a
-/// string afterthought, and a `v`/product prefix stays identity
-/// (`v1.0.0` keys equal to `1.0.0`).
+/// It implements exactly the AF-FIX V-1 core walk above plus the AF-PR3C
+/// qualifier rules, so the lexicographic `Vec<u64>` order equals
+/// [`version_cmp`]'s for every tag that fits 8 bytes (`c`, `d`, `rc1`,
+/// `beta2`, …): the letter tag is ORDERING DATA, not a string afterthought,
+/// a `v`/product prefix stays identity (`v1.0.0` keys equal to `1.0.0`), a
+/// WoW-style ` letter` suffix rides its core group, and a prerelease sorts
+/// below the release of the same core.
 ///
-/// Why not just call [`version_parts`]? A `(u64, String)` per segment is an
+/// Why not just call [`version_parts`]? An `(i64, String)` per segment is an
 /// allocation per segment on top of the `Vec`; the GUI caches one key per row
 /// per sort, and at 300 rows x 300 frames that tripled the frame-path wall
-/// time and blew the AF-P3-c frame budget. This is ONE `Vec<u64>` per row,
-/// like [`version_key`] — plus the tags `version_key` throws away.
+/// time and blew the AF-P3-c frame budget. This is ONE fixed 18-`u64`
+/// `Vec` per row, like [`version_key`] — plus the tags `version_key` throws
+/// away.
 ///
 /// The documented limits, identical to `version_parts`/`version_cmp` except:
 /// a tag LONGER than 8 bytes is truncated, so two versions differing only
@@ -251,13 +473,12 @@ fn has_more_alnum(b: &[u8], at: usize) -> bool {
 ///
 /// It does NOT call [`strip_flavor_suffix`]: the core walk stops at the first
 /// non-`.` separator, so a trailing client label (`1.60.28-forever`,
-/// `OpenMap v0.8.13 (WoW Forever)`) only earns the collapse placeholder, and
-/// [`trim_neutral_tail`] removes it — byte-identical to the stripped key, with
-/// no per-key String. Pinned against `version_cmp` over the flavor-suffix
-/// corpus in the tests.
+/// `OpenMap v0.8.13 (WoW Forever)`) only earns the identity tail —
+/// byte-identical to the stripped key, with no per-key String. Pinned
+/// against `version_cmp` over the flavor-suffix corpus in the tests.
 pub fn version_sort_key(v: &str) -> Vec<u64> {
     let b = v.as_bytes();
-    let mut out: Vec<u64> = Vec::with_capacity(6);
+    let mut out: Vec<u64> = Vec::with_capacity(18);
     let mut core_started = false;
     let mut i = 0usize;
     while i < b.len() {
@@ -287,11 +508,7 @@ pub fn version_sort_key(v: &str) -> Vec<u64> {
         // a core group is `digits[letters]`; the leading letter tag is allowed
         // only on the FIRST group. Anything else opens the qualifier.
         if !has_digits || (t > 0 && core_started) {
-            if has_more_alnum(b, i) {
-                out.push(0);
-                out.push(0); // the neutral (0, "") placeholder
-            }
-            return trim_neutral_tail(&mut out);
+            return finish_packed(&mut out, Tail::Identity);
         }
         let number = std::str::from_utf8(&seg[t..d])
             .ok()
@@ -302,29 +519,16 @@ pub fn version_sort_key(v: &str) -> Vec<u64> {
         core_started = true;
         if b.get(i) != Some(&b'.') {
             // a non-`.` separator (or the end of the string) closes the core
-            if has_more_alnum(b, i) {
-                out.push(0);
-                out.push(0);
-            }
-            return trim_neutral_tail(&mut out);
+            return finish_packed(&mut out, classify_tail(b, i));
         }
         i += 1;
     }
-    trim_neutral_tail(&mut out)
+    finish_packed(&mut out, Tail::Identity)
 }
 
-/// Drop the trailing `(0, "")` padding pairs: a shorter version is padded with
-/// exactly that, so `1`, `1.0` and `1.0.0` are EQUAL under [`version_cmp`] and
-/// must key equal here too. The qualifier placeholder is the same pair, which
-/// is exactly the point (a collapsed tail is identity).
-fn trim_neutral_tail(out: &mut Vec<u64>) -> Vec<u64> {
-    while out.len() >= 2 && out[out.len() - 2] == 0 && out[out.len() - 1] == 0 {
-        out.truncate(out.len() - 2);
-    }
-    std::mem::take(out)
-}
-
-/// Compare two version strings with letter suffixes honored.
+/// Compare two version strings with letter suffixes, WoW-style ` letter`
+/// suffixes and semver prerelease precedence honored (`1.0.7 d` > `1.0.7 c`,
+/// `12.0.0-beta1` > `11.9.3`, `12.0.0-beta1` < `12.0.0`).
 ///
 /// AF-IMP4 I-1: [`version_sort_key`] is the packed, allocation-light key form
 /// of this ordering (the GUI caches one per row).
@@ -495,6 +699,21 @@ mod tests {
             "v1.0",
             "WoW",
             "",
+            // AF-PR3C: the owner's round-3 corpus classes
+            "1.0.7 c",
+            "1.0.7 d",
+            "1.0.7c",
+            "1.0.7",
+            "12.0.0-beta1",
+            "12.0.0",
+            "11.9.3",
+            "auxForever 0.10.1",
+            "forever-0.8.2",
+            "1.0.0-beta10",
+            "1.0.0-beta9",
+            "1.0.0-rc.2",
+            "1.0.0-pr1",
+            "1.0.0-build5",
         ];
         for a in corpus {
             for b in corpus {
@@ -508,13 +727,41 @@ mod tests {
             }
         }
         // the packed form of the AF-IMP4 I-1 corpus (the tag is the lowercased
-        // ASCII bytes, big-endian, so a numeric compare is a byte-wise compare)
+        // ASCII bytes, big-endian, so a numeric compare is a byte-wise
+        // compare), in the fixed 18-slot layout AF-PR3C: 8 `(number, tag)`
+        // core pairs + the release marker `(u64::MAX, u64::MAX)`
         assert_eq!(
             version_sort_key("1.0.0c"),
-            vec![1, 0, 0, 0, 0, 0x6300_0000_0000_0000]
+            vec![
+                1,
+                0,
+                0,
+                0,
+                0,
+                0x6300_0000_0000_0000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                u64::MAX,
+                u64::MAX
+            ]
         );
         assert_eq!(version_sort_key("v1.0.0"), version_sort_key("1.0.0"));
-        assert_eq!(version_sort_key("1.0.0-rc1"), version_sort_key("1.0.0"));
+        assert!(version_sort_key("1.0.0-rc") < version_sort_key("1.0.0-rc1"));
+        // AF-PR3C: the prerelease keys BELOW the release (semver precedence),
+        // the WoW letter suffix rides its core group's tag
+        assert!(version_sort_key("1.0.0-rc1") < version_sort_key("1.0.0"));
+        assert_eq!(version_sort_key("1.0.7 c"), version_sort_key("1.0.7c"));
+        assert!(version_sort_key("1.0.7 d") > version_sort_key("1.0.7 c"));
+        assert!(version_sort_key("1.0.0-beta1") < version_sort_key("1.0.0-beta10"));
+        assert!(version_sort_key("1.0.0-beta10") < version_sort_key("1.0.0-rc1"));
     }
 
     #[test]
@@ -577,26 +824,84 @@ mod tests {
         );
         assert_eq!(
             version_cmp("1.0.0-beta", "1.0.0"),
-            std::cmp::Ordering::Equal
+            std::cmp::Ordering::Less,
+            "AF-PR3C: a prerelease orders below the release of the same core"
         );
     }
 
-    /// AF-FIX V-1: a digit-bearing qualifier (`rc1`, `beta2`, a git-describe
-    /// `2-g6eb1eac`) must NOT expose its digits as ordering data: text after a
-    /// number carries no ordering information, so `1.0.0-rc1` is not "newer"
-    /// than `1.0.0` (the old code stripped the leading letters of a text
-    /// segment and promoted the trailing digits, surfacing prereleases and
+    /// AF-PR3C: the owner's three round-3 cases as named fixtures — every
+    /// one of them must read as NEWER (the update-detection acceptance set;
+    /// `engine::update` re-tests the live behavior through the update rule).
+    #[test]
+    fn owner_round3_version_cases() {
+        // AuctionMaster: 11.9.3 installed, 12.0.0-beta1 available — a
+        // higher-major prerelease IS newer (a beta is an available update
+        // for this audience).
+        assert_eq!(
+            version_cmp("11.9.3", "12.0.0-beta1"),
+            std::cmp::Ordering::Less,
+            "12.0.0-beta1 is an update over 11.9.3"
+        );
+        assert!(version_is_newer("12.0.0-beta1", "11.9.3"));
+        // ...and prerelease precedence keeps its direction: the beta is NOT
+        // an update over the RELEASE of the same core.
+        assert!(!version_is_newer("12.0.0-beta1", "12.0.0"));
+        assert_eq!(
+            version_cmp("12.0.0-beta1", "12.0.0"),
+            std::cmp::Ordering::Less
+        );
+        // auxForever: the version token is embedded in a prefixed string —
+        // parse past the leading word, 0.8.2 < 0.10.1.
+        assert_eq!(
+            version_cmp("forever-0.8.2", "auxForever 0.10.1"),
+            std::cmp::Ordering::Less,
+            "auxForever 0.10.1 is an update over forever-0.8.2"
+        );
+        assert!(version_is_newer("auxForever 0.10.1", "forever-0.8.2"));
+        // Dialogue UI: the WoW-style trailing ` letter` suffix is ordering
+        // data — 1.0.7 c > 1.0.7, and d > c.
+        assert_eq!(
+            version_cmp("1.0.7 c", "1.0.7 d"),
+            std::cmp::Ordering::Less,
+            "1.0.7 d is an update over 1.0.7 c"
+        );
+        assert!(version_is_newer("1.0.7 d", "1.0.7 c"));
+        assert!(version_is_newer("1.0.7 c", "1.0.7"));
+        assert_eq!(
+            version_cmp("1.0.7 c", "1.0.7c"),
+            std::cmp::Ordering::Equal,
+            "the spaced letter is the packed letter"
+        );
+        // the prerelease keyword classes order alpha < beta < rc, digits
+        // numerically (beta2 < beta10)
+        assert!(version_is_newer("1.0.0-beta10", "1.0.0-beta2"));
+        assert!(version_is_newer("1.0.0-rc1", "1.0.0-beta9"));
+        assert!(version_is_newer("1.0.0-beta1", "1.0.0-alpha1"));
+        assert!(version_is_newer("1.0.0-rc2", "1.0.0-rc1"));
+        assert!(version_is_newer("1.0.0", "1.0.0-rc1"));
+    }
+
+    /// AF-FIX V-1: a digit-bearing qualifier (`build5`, a git-describe
+    /// `2-g6eb1eac`) must NOT expose its digits as ordering data: text after
+    /// a number carries no ordering information, so `1.0.0-build5` is not
+    /// "newer" than `1.0.0` (the old code stripped the leading letters of a
+    /// text segment and promoted the trailing digits, surfacing build tags and
     /// git-describe strings as stable updates).
+    ///
+    /// AF-PR3C narrowed this rule: the recognized prerelease keywords
+    /// (`alpha`, `beta`, `rc`/`pr`) ARE ordering data — a prerelease orders
+    /// BELOW the release of the same core (see `owner_round3_version_cases`).
+    /// The free-text qualifier classes stay identity.
     ///
     /// NB: the original QA paste-in asserted `version_cmp("1.0.0", "1.0.0-rc1")
     /// == Greater` alongside `version_cmp("1.0.0-rc1", "1.0.0") == Equal`; the
     /// two are contradictory under the antisymmetry law the comparator must
     /// satisfy (see `version_cmp_is_a_total_preorder`). "Carries no ordering"
-    /// means Equal in both directions, which is also what the green corpus
-    /// requires (`1.0.0-beta == 1.0.0`, `1.60.28 == 1.60.28-forever`).
+    /// means Equal in both directions, which is what the green corpus
+    /// requires (`1.60.28 == 1.60.28-forever`).
     #[test]
     fn digit_qualifier_suffixes_carry_no_ordering() {
-        for q in ["rc1", "beta2", "alpha1", "dev3", "build5", "2-g6eb1eac"] {
+        for q in ["build5", "2-g6eb1eac", "dev3", "nightly7", "snapshot1"] {
             assert_eq!(
                 version_cmp(&format!("1.0.0-{q}"), "1.0.0"),
                 std::cmp::Ordering::Equal,
@@ -627,7 +932,7 @@ mod tests {
     /// as permanent members of the corpus).
     #[test]
     fn version_cmp_is_a_total_preorder() {
-        const CORPUS: [&str; 34] = [
+        const CORPUS: [&str; 42] = [
             "1.0.0",
             "1.0.0-beta",
             "1.0.0-rc1",
@@ -662,6 +967,15 @@ mod tests {
             "OpenMap v0.8.13 (WoW Forever)",
             "v427.8",
             "427.8",
+            // AF-PR3C: the owner's round-3 classes in the permanent corpus
+            "11.9.3",
+            "12.0.0-beta1",
+            "12.0.0",
+            "forever-0.8.2",
+            "auxForever 0.10.1",
+            "1.0.7 c",
+            "1.0.7 d",
+            "1.0.7",
         ];
         let o = |x: std::cmp::Ordering| match x {
             std::cmp::Ordering::Less => -1i8,

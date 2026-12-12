@@ -2243,6 +2243,7 @@ mod tests {
                 pending_update: Some(crate::store::PendingUpdate {
                     file_id: "file-11".into(),
                     version: "1.1.0".into(),
+                    prerelease: false,
                 }),
             });
             store

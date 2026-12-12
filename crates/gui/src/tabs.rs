@@ -3074,6 +3074,7 @@ mod p3c_sort_tests {
                 r.pending_update = Some(PendingUpdate {
                     file_id: "u".into(),
                     version: format!("9.{}", 40 - i),
+                    prerelease: false,
                 });
             }
             if i % 4 == 0 {
@@ -3106,6 +3107,7 @@ mod p3c_sort_tests {
                 r.pending_update = Some(PendingUpdate {
                     file_id: format!("u{i}"),
                     version: v.into(),
+                    prerelease: false,
                 });
             }
             rows.push(r);
@@ -3188,6 +3190,7 @@ mod p3c_sort_tests {
             r.pending_update = Some(PendingUpdate {
                 file_id: "f".into(),
                 version: v.into(),
+                prerelease: false,
             });
             avail.push(r);
         }

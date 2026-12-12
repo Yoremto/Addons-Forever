@@ -66,6 +66,11 @@ pub struct AddonState {
 pub struct PendingUpdate {
     pub file_id: String,
     pub version: String,
+    /// AF-PR3C: the target came from a prerelease tier (beta/alpha channel
+    /// file). The update is real — the UI marks it (the "beta" chip in the
+    /// Available cell) instead of dropping it.
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 impl AddonState {

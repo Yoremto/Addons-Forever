@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use crate::error::Result;
 use crate::providers::Registry;
 use crate::store::{AddonState, PendingUpdate, StateStore};
-use crate::types::{AppCtx, FileSelect, ProviderKind, RemoteFile, RemoteMeta};
+use crate::types::{AppCtx, Channel, FileSelect, ProviderKind, RemoteFile, RemoteMeta};
 use crate::util::{version_cmp, version_is_newer, version_key};
 
 use super::install::{self, InstallProgress};
@@ -117,6 +117,56 @@ pub(crate) fn is_update(
         target_date.unwrap_or(0) > 0
     } else {
         version_is_newer(target_version, current)
+    }
+}
+
+/// AF-PR3C: the update target, allowing a PRERELEASE that is a genuine
+/// update. The community ships the next release as a GitHub prerelease /
+/// beta-channel file (the owner's AuctionMaster 11.9.3 -> 12.0.0-beta1):
+/// for this audience a beta IS an available update — do not drop it. The
+/// channel pick (`provider.pick` at the user's channel) is the baseline;
+/// the all-channel pick is escalated to ONLY when it is strictly newer than
+/// the channel pick AND is a real update by [`is_update`] (so a prerelease
+/// of the user's exact release — `12.0.0-beta1` vs installed `12.0.0` —
+/// stays identity, and stable wins ties). The escalated file keeps its
+/// `channel` so the UI can mark the prerelease (the Available cell "beta"
+/// chip).
+fn pick_with_prerelease(
+    provider: &dyn crate::types::Provider,
+    meta: &RemoteMeta,
+    sel: &FileSelect,
+    state: &AddonState,
+    picked: Option<RemoteFile>,
+) -> Option<RemoteFile> {
+    if sel.channel >= Channel::Alpha {
+        return picked; // the channel already allows every prerelease tier
+    }
+    let all = FileSelect {
+        channel: Channel::Alpha,
+        ..sel.clone()
+    };
+    let Some(pre) = provider.pick(meta, &all) else {
+        return picked;
+    };
+    if picked.as_ref().is_some_and(|p| p.file_id == pre.file_id) {
+        return picked; // the channel pick already IS the newest file
+    }
+    let beats_channel_pick = match &picked {
+        None => true,
+        Some(p) => version_cmp(pre.version.trim(), p.version.trim()) == std::cmp::Ordering::Greater,
+    };
+    if beats_channel_pick
+        && is_update(
+            state.installed_file_id.as_deref(),
+            state.installed_version.as_deref(),
+            &pre.file_id,
+            &pre.version,
+            pre.date,
+        )
+    {
+        Some(pre)
+    } else {
+        picked
     }
 }
 
@@ -313,7 +363,11 @@ pub async fn check_updates_inner_cancelled(
                 channel: state.channel,
                 ..sel.clone()
             };
-            let Some(target) = provider.pick(&meta, &sel) else {
+            let target = provider.pick(&meta, &sel);
+            // AF-PR3C: a beta-channel prerelease that is a genuine update is
+            // an update (do not drop it) — see `pick_with_prerelease`.
+            let target = pick_with_prerelease(provider, &meta, &sel, state, target);
+            let Some(target) = target else {
                 state.pending_update = None;
                 continue;
             };
@@ -321,6 +375,7 @@ pub async fn check_updates_inner_cancelled(
                 state.pending_update = Some(PendingUpdate {
                     file_id: target.file_id.clone(),
                     version: target.version.clone(),
+                    prerelease: target.channel > Channel::Stable,
                 });
                 updates.push(UpdateInfo {
                     key: key.clone(),
@@ -875,6 +930,259 @@ mod tests {
             !update_needed(&st, &file("old-file", "1.1", 5)),
             "id match wins over version"
         );
+    }
+
+    fn file_ch(id: &str, version: &str, channel: Channel, date: i64) -> RemoteFile {
+        RemoteFile {
+            channel,
+            ..file(id, version, date)
+        }
+    }
+
+    /// AF-PR3C: the update rule (the exact `is_update` comparison path) over
+    /// the owner's three round-3 cases — every one must read as an update,
+    /// and the prerelease rule must stay symmetric (the beta is NOT an update
+    /// over the release of the same core).
+    #[test]
+    fn owner_round3_update_rule() {
+        let mut st = state(ProviderKind::GitHub, "a/b", &["AuctionMaster"]);
+        // AuctionMaster: 11.9.3 installed, 12.0.0-beta1 published
+        st.installed_version = Some("11.9.3".into());
+        st.installed_file_id = Some("f-1193".into());
+        assert!(
+            is_update(
+                Some("f-1193"),
+                Some("11.9.3"),
+                "f-beta",
+                "12.0.0-beta1",
+                Some(9)
+            ),
+            "12.0.0-beta1 is an update over 11.9.3 (a beta is an available update)"
+        );
+        // the prerelease of the user's exact release is NOT an update
+        st.installed_version = Some("12.0.0".into());
+        assert!(
+            !is_update(
+                Some("f-1200"),
+                Some("12.0.0"),
+                "f-beta",
+                "12.0.0-beta1",
+                Some(9)
+            ),
+            "prerelease < release of the same core"
+        );
+        // auxForever: version token embedded in a prefixed string
+        assert!(is_update(
+            Some("f-old"),
+            Some("forever-0.8.2"),
+            "f-new",
+            "auxForever 0.10.1",
+            Some(9)
+        ));
+        assert!(!is_update(
+            Some("f-new"),
+            Some("auxForever 0.10.1"),
+            "f-old",
+            "forever-0.8.2",
+            Some(9)
+        ));
+        // Dialogue UI: WoW-style trailing ` letter` suffix
+        assert!(is_update(
+            Some("f-c"),
+            Some("1.0.7 c"),
+            "f-d",
+            "1.0.7 d",
+            Some(9)
+        ));
+        assert!(!is_update(
+            Some("f-d"),
+            Some("1.0.7 d"),
+            "f-c",
+            "1.0.7 c",
+            Some(9)
+        ));
+        assert!(is_update(None, Some("1.0.7 c"), "f-d", "1.0.7 d", Some(9)),);
+        assert!(
+            !is_update(None, Some("1.0.7 c"), "f-c", "1.0.7 c", Some(9)),
+            "equal (spaced letter) → up to date"
+        );
+    }
+
+    /// AF-PR3C live behavior: the full check loop over the owner's exact
+    /// cases must surface all three as updates, the beta with its prerelease
+    /// flag, the stable-channel pick unchanged everywhere else.
+    #[tokio::test]
+    async fn owner_round3_check_finds_all_three_updates() {
+        let mut store = StateStore::default();
+        let mut am = state(
+            ProviderKind::GitHub,
+            "auctionmaster/auctionmaster",
+            &["AuctionMaster"],
+        );
+        am.installed_version = Some("11.9.3".into());
+        am.installed_file_id = Some("f-1193".into());
+        store.upsert(am);
+        let mut aux = state(
+            ProviderKind::GitHub,
+            "warcraftforever/auxforever",
+            &["auxForever"],
+        );
+        aux.installed_version = Some("forever-0.8.2".into());
+        aux.installed_file_id = Some("f-82".into());
+        store.upsert(aux);
+        let mut dlg = state(
+            ProviderKind::GitHub,
+            "dialogueui/dialogue-ui",
+            &["DialogueUI"],
+        );
+        dlg.installed_version = Some("1.0.7 c".into());
+        dlg.installed_file_id = Some("f-c".into());
+        store.upsert(dlg);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gh = MetaProvider {
+            kind: ProviderKind::GitHub,
+            metas: vec![
+                meta_with(
+                    ProviderKind::GitHub,
+                    "auctionmaster/auctionmaster",
+                    // stable channel pick is the installed 11.9.3; the
+                    // 12.0.0-beta1 is a prerelease (Beta channel) file
+                    vec![
+                        file_ch("f-beta", "12.0.0-beta1", Channel::Beta, 300),
+                        file_ch("f-1193", "11.9.3", Channel::Stable, 200),
+                    ],
+                ),
+                meta_with(
+                    ProviderKind::GitHub,
+                    "warcraftforever/auxforever",
+                    vec![
+                        file_ch("f-new", "auxForever 0.10.1", Channel::Stable, 300),
+                        file_ch("f-82", "forever-0.8.2", Channel::Stable, 200),
+                    ],
+                ),
+                meta_with(
+                    ProviderKind::GitHub,
+                    "dialogueui/dialogue-ui",
+                    vec![
+                        file_ch("f-d", "1.0.7 d", Channel::Stable, 300),
+                        file_ch("f-c", "1.0.7 c", Channel::Stable, 200),
+                    ],
+                ),
+            ],
+            calls,
+        };
+        let providers: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::GitHub, &gh as &dyn Provider)]
+                .into_iter()
+                .collect();
+
+        let app = ctx();
+        let outcome = check_updates_inner(
+            &app,
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            None,
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_clean());
+        let mut found: Vec<(String, String, bool)> = outcome
+            .updates
+            .iter()
+            .map(|u| {
+                (
+                    u.key.clone(),
+                    u.version.clone(),
+                    u.target.channel > Channel::Stable,
+                )
+            })
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                (
+                    "github:auctionmaster/auctionmaster".to_string(),
+                    "12.0.0-beta1".to_string(),
+                    true
+                ),
+                (
+                    "github:dialogueui/dialogue-ui".to_string(),
+                    "1.0.7 d".to_string(),
+                    false
+                ),
+                (
+                    "github:warcraftforever/auxforever".to_string(),
+                    "auxForever 0.10.1".to_string(),
+                    false
+                ),
+            ],
+            "all three owner cases must show as updates"
+        );
+        let am = store
+            .get(ProviderKind::GitHub, "auctionmaster/auctionmaster")
+            .unwrap();
+        let p = am.pending_update.as_ref().unwrap();
+        assert!(p.prerelease, "the beta badge carries the prerelease flag");
+        assert_eq!(p.file_id, "f-beta");
+    }
+
+    /// AF-PR3C escalation guard: the prerelease pick is offered ONLY when it
+    /// is a real update; the stable release of the same core never loses to
+    /// its own prerelease (and an installed release stays up to date against
+    /// its beta).
+    #[tokio::test]
+    async fn prerelease_escalation_never_supersedes_its_release() {
+        let mut store = StateStore::default();
+        let mut st = state(ProviderKind::GitHub, "x/y", &["Y"]);
+        st.installed_version = Some("12.0.0".into());
+        st.installed_file_id = Some("f-1200".into());
+        store.upsert(st);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gh = MetaProvider {
+            kind: ProviderKind::GitHub,
+            metas: vec![meta_with(
+                ProviderKind::GitHub,
+                "x/y",
+                // newest-first as providers publish; the beta key [12,0,0,1]
+                // ranks above the release key [12,0,0] on digits alone
+                vec![
+                    file_ch("f-beta", "12.0.0-beta1", Channel::Beta, 300),
+                    file_ch("f-1200", "12.0.0", Channel::Stable, 200),
+                ],
+            )],
+            calls,
+        };
+        let providers: BTreeMap<ProviderKind, &dyn Provider> =
+            [(ProviderKind::GitHub, &gh as &dyn Provider)]
+                .into_iter()
+                .collect();
+        let app = ctx();
+        let outcome = check_updates_inner(
+            &app,
+            &mut store,
+            &providers,
+            &sel(),
+            None,
+            None,
+            &mut |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome.updates.is_empty(),
+            "12.0.0-beta1 is not an update over an installed 12.0.0: {:?}",
+            outcome.updates
+        );
+        assert!(store
+            .get(ProviderKind::GitHub, "x/y")
+            .unwrap()
+            .pending_update
+            .is_none());
     }
 
     fn offline_cfg() -> std::sync::Arc<AppConfig> {
