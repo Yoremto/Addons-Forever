@@ -422,7 +422,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // AF-UI2-C2 (AFUI-4): focus returns to the toolbar on close
                 app.modal_return_focus = Some(bulk_remove.id);
             }
-            if ui.button("Clear selection").clicked() {
+            let clear_sel = ui.button("Clear selection");
+            clear_sel
+                .clone()
+                .on_hover_text(crate::app::clear_selection_tip());
+            if clear_sel.clicked() {
                 app.selection.clear();
             }
         });

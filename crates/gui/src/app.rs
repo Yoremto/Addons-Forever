@@ -330,6 +330,42 @@ pub fn show_filter_clear(filter: &str) -> bool {
     !filter.is_empty()
 }
 
+/// AF-UI2-C3 (AFUI-22 / INT-10): the hover texts of the four bare buttons,
+/// in the one `"{what} — {detail}"` format. The truth they carry: Stop is
+/// cooperative (the atomic swap finishes), Esc reaches the same state as the
+/// clear buttons, dismissal never deletes the log.
+pub fn stop_tip() -> String {
+    crate::design::tip(
+        "Stop the background job",
+        "the current addon finishes atomically, the batch stops after it",
+    )
+}
+
+pub fn clear_filter_tip() -> String {
+    crate::design::tip("Clear the filter", "Escape also clears it")
+}
+
+pub fn clear_selection_tip() -> String {
+    crate::design::tip("Clear the selection", "leaves every row unselected")
+}
+
+pub fn dismiss_flow_tip() -> String {
+    crate::design::tip("Dismiss the failure message", "the Log keeps the record")
+}
+
+pub fn dismiss_apply_tip() -> String {
+    crate::design::tip(
+        "Dismiss the update-all report",
+        "the row badges keep their state",
+    )
+}
+
+/// AF-UI2-C3 (AFUI-22): the Scan hover in the one format (accelerator
+/// detail included - the top bar's `"Action - Key"` drift is closed).
+pub fn scan_tip(mod_key: &str) -> String {
+    crate::design::tip("Re-scan the AddOns folder", &format!("F5 or {mod_key}+R"))
+}
+
 /// AF-UI2-C2 (AFUI-5): the About keyboard line (KEYBOARD.md is the full
 /// table; this is the in-app summary - kept in one place, tested).
 pub fn tabs_keyboard_help(mod_key: &str) -> String {
@@ -1862,7 +1898,7 @@ impl AppGui {
                 .on_hover_text(if enriching && !scanning {
                     STARTUP_JOB_TIP.to_string()
                 } else {
-                    format!("Re-scan the AddOns folder  -  F5 or {MOD_KEY}+R")
+                    scan_tip(MOD_KEY)
                 })
                 .clicked()
             {
@@ -1882,7 +1918,7 @@ impl AppGui {
                 .on_hover_text(if enriching && !checking {
                     STARTUP_JOB_TIP.to_string()
                 } else {
-                    format!("Check for addon updates  -  {MOD_KEY}+U")
+                    crate::design::tip("Check for addon updates", &format!("{MOD_KEY}+U"))
                 })
                 .clicked()
             {
@@ -1930,10 +1966,7 @@ impl AppGui {
                 // AF-UI2-C3 (AFUI-8): the outlined warn Stop (F-02)
                 let stop = ui.add(tabs::stop_button(ch, ui.visuals().dark_mode));
                 // AF-UI2-C3 (AFUI-22 / INT-10): the emergency exit is not bare
-                stop.clone().on_hover_text(crate::design::tip(
-                    "Stop the background job",
-                    "installs finish the current addon, rows keep what resolved",
-                ));
+                stop.clone().on_hover_text(stop_tip());
                 if stop.clicked() {
                     cmds.push(Cmd::Stop);
                 }
@@ -1953,9 +1986,15 @@ impl AppGui {
                     tabs::primary_button(label, ch, ui.visuals().dark_mode),
                 )
                 .on_hover_text(if applying {
-                    "An install batch is already running".to_string()
+                    crate::design::tip(
+                        "An install batch is already running",
+                        "Stop finishes it, Update all resumes after",
+                    )
                 } else {
-                    format!("Install all available updates  -  {MOD_KEY}+Shift+U")
+                    crate::design::tip(
+                        "Install all available updates",
+                        &format!("{MOD_KEY}+Shift+U"),
+                    )
                 })
                 .clicked()
             {
@@ -1985,6 +2024,7 @@ impl AppGui {
                 let clear = ui.button("✕");
                 // AF-P3-b spec 3: glyph-only button -> explicit a11y name
                 tabs::set_a11y_label(&clear, egui::Role::Button, true, "Clear the filter".into());
+                clear.clone().on_hover_text(clear_filter_tip());
                 if clear.clicked() {
                     self.filter.clear();
                 }
@@ -2167,6 +2207,7 @@ impl AppGui {
                     true,
                     "Dismiss the failure message".into(),
                 );
+                dismiss.clone().on_hover_text(dismiss_flow_tip());
                 if dismiss.clicked() {
                     self.flow_banner = None;
                 }
@@ -2201,6 +2242,7 @@ impl AppGui {
                     true,
                     "Dismiss the update-all report".into(),
                 );
+                dismiss.clone().on_hover_text(dismiss_apply_tip());
                 if dismiss.clicked() {
                     self.apply_banner = None;
                 }
@@ -4425,5 +4467,45 @@ mod af_ui2c3_primary_tests {
             );
         }
         assert_eq!(crate::design::control::ACTION_MIN_H, 22.0);
+    }
+}
+
+// AF-UI2-C3 (AFUI-22 / INT-10): tooltip hygiene. The four bare buttons
+// (Stop, the filter ✕, Clear selection, the banner dismissals) had no
+// hover text, and the top bar drifted between `"Action - Key"` and bare
+// labels. One format everywhere: `"{what} — {detail}"`.
+#[cfg(test)]
+mod af_ui2c3_tooltip_tests {
+    use super::*;
+
+    #[test]
+    fn every_tip_carries_the_one_em_dash_format() {
+        for t in [
+            stop_tip(),
+            clear_filter_tip(),
+            clear_selection_tip(),
+            dismiss_flow_tip(),
+            dismiss_apply_tip(),
+        ] {
+            assert!(t.contains(" \u{2014} "), "tip missing the em dash: {t}");
+            let (what, detail) = t.split_once(" \u{2014} ").unwrap();
+            assert!(!what.is_empty() && !detail.is_empty(), "tip: {t}");
+        }
+    }
+
+    #[test]
+    fn the_stop_tip_tells_the_truth_about_the_swap_boundary() {
+        // the cooperative Stop contract (AFUI-1b): the current addon
+        // finishes atomically, the batch stops between addons
+        let t = stop_tip();
+        assert!(t.starts_with("Stop the background job"));
+        assert!(t.contains("current addon"), "{t}");
+    }
+
+    #[test]
+    fn the_top_bar_hovers_are_one_format_too() {
+        let t = scan_tip(crate::app::MOD_KEY);
+        assert!(t.contains(" \u{2014} "), "{t}");
+        assert!(t.contains("F5"), "{t}");
     }
 }
