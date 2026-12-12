@@ -2451,7 +2451,7 @@ async fn dispatch(
                 // whole view -> full sync (measured in the frame-budget rig).
                 w.save_state_full();
                 w.log(format!(
-                    "scan done: {matched} matched, {unmatched} unmanaged"
+                    "Listed {matched} addons from disk ({unmatched} unmanaged)"
                 ));
                 let _ = w.ev.send(Ev::ScanDone { matched, unmatched });
             }
@@ -2479,7 +2479,7 @@ async fn dispatch(
                 let resolved = report.matched.len();
                 let unresolved = report.unmatched.len();
                 w.log(format!(
-                    "sources resolved: {resolved} matched, {unresolved} unmanaged"
+                    "Identified sources: {resolved} matched, {unresolved} unmanaged"
                 ));
                 let _ = w.ev.send(Ev::EnrichDone {
                     resolved,

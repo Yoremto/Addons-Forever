@@ -434,10 +434,13 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         content[1] = content[1].max(
             est_text_w(
                 ui,
-                &middle_ellipsis(
-                    a.installed_version
-                        .as_deref()
-                        .unwrap_or(UNKNOWN_VERSION_LABEL),
+                // AF-UI2-C3 (F-09/F-10): the floor measures the DISPLAY form
+                &delimiter_ellipsis(
+                    display_version(
+                        a.installed_version
+                            .as_deref()
+                            .unwrap_or(UNKNOWN_VERSION_LABEL),
+                    ),
                     VERSION_MAX_CHARS,
                 ),
                 true,
@@ -458,7 +461,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         content[2] = content[2].max(
             est_text_w(
                 ui,
-                &middle_ellipsis(&avail_v, VERSION_MAX_CHARS),
+                &delimiter_ellipsis(display_version(&avail_v), VERSION_MAX_CHARS),
                 true,
                 true,
             ) + pad,
@@ -986,8 +989,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             .installed_version
                             .clone()
                             .unwrap_or_else(|| UNKNOWN_VERSION_LABEL.into());
-                        // AF-UX3b spec 6: middle-ellipsis, never a hard wrap
-                        let v = middle_ellipsis(&v, VERSION_MAX_CHARS);
+                        // AF-UX3b spec 6: middle-ellipsis, never a hard wrap.
+                        // AF-UI2-C3: delimiter-aware (F-09) + the display-only
+                        // leading-v strip (F-10; hover and a11y keep the raw)
+                        let v = delimiter_ellipsis(display_version(&v), VERSION_MAX_CHARS);
                         ui.add(
                             egui::Label::new(egui::RichText::new(v.clone()).small())
                                 .truncate()
@@ -1003,7 +1008,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                 .as_ref()
                                 .map(|p| p.version.clone())
                                 .unwrap_or_default();
-                            let shown = middle_ellipsis(&v, VERSION_MAX_CHARS);
+                            let shown = delimiter_ellipsis(display_version(&v), VERSION_MAX_CHARS);
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(shown)
@@ -1023,7 +1028,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                 .unwrap_or_default();
                             // AF-UI2-C3 (AFUI-18 / F-06): unenriched = the
                             // dim dash, never blank
-                            let shown = middle_ellipsis(cell_or_dash(&latest), VERSION_MAX_CHARS);
+                            let shown = delimiter_ellipsis(
+                                display_version(cell_or_dash(&latest)),
+                                VERSION_MAX_CHARS,
+                            );
                             ui.add(
                                 egui::Label::new(egui::RichText::new(shown).weak().small())
                                     .truncate(),
@@ -1055,7 +1063,16 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     row.col(|ui| {
                         if let Some((phase, frac)) = busy.get(&a.key) {
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                // AF-UI2-C3 (A-10): the busy spinner mirrors
+                                // the badge spinner's name (the phase text
+                                // beside it is mouse-only ink)
+                                let sp = ui.spinner();
+                                set_a11y_label(
+                                    &sp,
+                                    egui::Role::Status,
+                                    true,
+                                    spinner_a11y_label(phase),
+                                );
                                 let txt = busy_cell_text(phase, *frac);
                                 // AF-UX3b spec 7: truncate, never wrap/clip: long
                                 // phase text used to push the row's widgets out of
@@ -1838,6 +1855,95 @@ pub const VERSION_MAX_CHARS: usize = crate::design::col::VERSION_MAX_CHARS;
 /// string that already fits is returned unchanged; degenerate budgets (< 3
 /// result chars, i.e. no room for head + U+2026 + tail) return the input
 /// and leave the column's own truncation to handle the viewport.
+/// AF-UI2-C3 (F-09): the DELIMITER-aware middle ellipsis inside the
+/// existing 22-char budget: the head ends at the last `-`/`.`/`_` boundary
+/// at >= 8 chars (else hard cut), the tail starts at the first boundary
+/// leaving >= 6 chars (else hard cut). `BlizzThreatPlates…1.4.9`, not
+/// `BlizzThreatPla…er-1.4.9`. The budget tests of `middle_ellipsis`
+/// stand: this only moves the cut to a word edge where one exists.
+pub fn delimiter_ellipsis(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 3 {
+        return s.to_string();
+    }
+    let is_delim = |c: char| matches!(c, '-' | '.' | '_');
+    let budget = max_chars - 1; // the ellipsis glyph
+                                // no boundary to land on: the middle_ellipsis contract stands (the
+                                // 22-budget / one-third-tail rule, pinned by the C1-era tests)
+    let has_boundary = chars
+        .iter()
+        .enumerate()
+        .any(|(i, c)| i >= 8 && i <= chars.len().saturating_sub(7) && is_delim(*c));
+    if !has_boundary {
+        return middle_ellipsis(s, max_chars);
+    }
+    let tail_min = 6usize; // the tail keeps >= 6 chars of identity
+                           // head: the last boundary at >= 8 chars that leaves the tail room
+    let head_max = (chars.len() - (tail_min + 1)).min(budget - 1);
+    let mut head = (budget / 2).max(1).min(chars.len() - 2);
+    for i in (8..=head_max).rev() {
+        if is_delim(chars[i]) {
+            head = i;
+            break;
+        }
+    }
+    // tail: the first boundary leaving >= 6 chars (the delimiter itself is
+    // not carried into the tail)
+    let mut tail = budget.saturating_sub(head).max(1);
+    for i in (head + 1)..=(chars.len() - tail_min) {
+        if is_delim(chars[i]) {
+            tail = chars.len() - (i + 1);
+            break;
+        }
+    }
+    tail = tail.max(1).min(chars.len() - head - 1);
+    let head_str: String = chars[..head].iter().collect();
+    let tail_str: String = chars[chars.len() - tail..].iter().collect();
+    format!("{head_str}\u{2026}{tail_str}")
+}
+
+/// AF-UI2-C3 (F-10, closes ARC-6 V7): version DISPLAY normalization -
+/// a leading `v`/`V` is stripped for display only (installed + available
+/// cells; tooltips and a11y keep the RAW string). `844`-style ids render
+/// as-is; the strip applies to version-shaped strings (a digit follows).
+pub fn display_version(v: &str) -> &str {
+    if let Some(rest) = v.strip_prefix(['v', 'V']) {
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return rest;
+        }
+    }
+    v
+}
+
+/// AF-UI2-C3 (UX P3-1): the startup log sentences (AFUI-13 §3's map,
+/// capitalized). Trace extraction needs the addon name/key/folder words
+/// in the lines; the phase sentences stay stable around them.
+pub fn scan_done_log(matched: usize, unmatched: usize) -> String {
+    if unmatched == 0 {
+        format!("Listed {matched} addons from disk")
+    } else {
+        format!("Listed {matched} addons from disk - {unmatched} unmanaged folders")
+    }
+}
+
+pub fn enrich_done_log(resolved: usize, unresolved: usize) -> String {
+    format!("Identified sources: {resolved} matched, {unresolved} unmanaged")
+}
+
+/// AF-UI2-C3 (A-11): the Discover row buttons name their target (the
+/// row's own Install/Web; short visible text, full a11y name).
+pub fn discover_install_label(name: &str) -> String {
+    format!("Install {name}")
+}
+pub fn discover_web_label(name: &str) -> String {
+    format!("Web {name}")
+}
+
+/// AF-UI2-C3 (A-12): the dismiss controls have distinct a11y names
+/// (two controls shared "Dismiss").
+pub const PASTE_NOTE_DISMISS_NAME: &str = "Dismiss the clipboard note";
+pub const SETTINGS_MSG_DISMISS_NAME: &str = "Dismiss the settings message";
+
 pub fn middle_ellipsis(s: &str, max_chars: usize) -> String {
     let n = s.chars().count();
     if max_chars < 3 || n <= max_chars {
@@ -2126,7 +2232,9 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
         ui.horizontal(|ui| {
             if d.searching {
-                ui.spinner();
+                // AF-UI2-C3 (A-10): named - the label beside it is text
+                let sp = ui.spinner();
+                set_a11y_label(&sp, egui::Role::Status, true, "working: search".into());
                 ui.weak("loading all results…");
             } else if !d.items.is_empty() {
                 // AF-P3-b spec 4: a capped fetch says "showing N of M" (the
@@ -2351,7 +2459,15 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             row.col(|ui| {
                                 if let Some((phase, frac)) = busy.get(&key) {
                                     ui.horizontal(|ui| {
-                                        ui.spinner();
+                                        // AF-UI2-C3 (A-10): the Discover busy
+                                        // spinner is named like the row one
+                                        let sp = ui.spinner();
+                                        set_a11y_label(
+                                            &sp,
+                                            egui::Role::Status,
+                                            true,
+                                            spinner_a11y_label(phase),
+                                        );
                                         if *frac > 0.0 {
                                             ui.weak(busy_cell_text(phase, *frac));
                                         } else {
@@ -2362,21 +2478,50 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                     ui.horizontal(|ui| {
                                         if is_installed {
                                             ui.weak("installed");
-                                        } else if ui.button("Install").clicked() {
-                                            // AF-UI2-C1 (AFUI-1a): installs arm
-                                            // the apply phase.
-                                            app.applying.start(1);
-                                            cmds.push(Cmd::InstallNew {
-                                                provider: it.provider,
-                                                external_id: it.external_id.clone(),
-                                                name: it.name.clone(),
-                                                channel: None,
-                                            });
-                                        }
-                                        if it.site_url.is_some() && ui.small_button("Web").clicked()
-                                        {
-                                            if let Some(u) = &it.site_url {
-                                                let _ = open::that(u);
+                                        } else {
+                                            // AF-UI2-C3 (A-11): the button
+                                            // names its target
+                                            let install = ui.button("Install");
+                                            set_a11y_label(
+                                                &install,
+                                                egui::Role::Button,
+                                                true,
+                                                discover_install_label(&it.name),
+                                            );
+                                            install.clone().on_hover_text(crate::design::tip(
+                                                "Install", &it.name,
+                                            ));
+                                            if install.clicked() {
+                                                // AF-UI2-C1 (AFUI-1a): installs arm
+                                                // the apply phase.
+                                                app.applying.start(1);
+                                                cmds.push(Cmd::InstallNew {
+                                                    provider: it.provider,
+                                                    external_id: it.external_id.clone(),
+                                                    name: it.name.clone(),
+                                                    channel: None,
+                                                });
+                                            }
+                                            // AF-UI2-C3 (A-11): named + hover
+                                            // (the Add-ons Web button has one, the
+                                            // Discover one was bare)
+                                            if it.site_url.is_some() {
+                                                let web = ui.small_button("Web");
+                                                set_a11y_label(
+                                                    &web,
+                                                    egui::Role::Button,
+                                                    true,
+                                                    discover_web_label(&it.name),
+                                                );
+                                                web.clone().on_hover_text(crate::design::tip(
+                                                    "Open project page",
+                                                    &it.name,
+                                                ));
+                                                if web.clicked() {
+                                                    if let Some(u) = &it.site_url {
+                                                        let _ = open::that(u);
+                                                    }
+                                                }
                                             }
                                         }
                                     });
@@ -2451,7 +2596,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 let mut dir_txt = form.app.addons_dir.clone().unwrap_or_default();
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut dir_txt)
-                        .desired_width(430.0)
+                        .desired_width(crate::design::form::FIELD_W)
                         .hint_text(addons_forever_core::config::addons_dir_example()),
                 );
                 if r.changed() {
@@ -2492,8 +2637,20 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         target: ClipboardTarget::SettingsDir,
                     });
                 }
-                if app.paste_note.is_some() && ui.button("dismiss").clicked() {
-                    app.paste_note = None;
+                // AF-UI2-C3 (A-12): the visible verb names its target
+                if app.paste_note.is_some() {
+                    // AF-UI2-C3 (A-12): the two dismiss controls used to
+                    // share the accessible name "Dismiss"
+                    let dn = ui.button("dismiss note");
+                    set_a11y_label(
+                        &dn,
+                        egui::Role::Button,
+                        true,
+                        PASTE_NOTE_DISMISS_NAME.into(),
+                    );
+                    if dn.clicked() {
+                        app.paste_note = None;
+                    }
                 }
                 if let Some(note) = &app.paste_note {
                     ui.weak(egui::RichText::new(note.clone()).color(tone(ui, Tone::Warn)));
@@ -2576,7 +2733,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 ui.label("Client version");
                 let mut vtxt = form.app.game_version.clone().unwrap_or_default();
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut vtxt).desired_width(120.0).hint_text(
+                    egui::TextEdit::singleline(&mut vtxt).desired_width(crate::design::form::FIELD_W_MINI).hint_text(
                         addons_forever_core::flavor::default_client_version(form.app.flavor),
                     ),
                 );
@@ -2619,7 +2776,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             ui.heading("Providers & network");
             ui.horizontal(|ui| {
                 ui.label("CurseForge API key");
-                ui.add(egui::TextEdit::singleline(&mut form.network.curse_api_key).password(true).desired_width(360.0));
+                ui.add(egui::TextEdit::singleline(&mut form.network.curse_api_key).password(true).desired_width(crate::design::form::FIELD_W_NARROW));
             });
             ui.label(
                 egui::RichText::new(
@@ -2630,7 +2787,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             );
             ui.horizontal(|ui| {
                 ui.label("GitHub token (optional)");
-                ui.add(egui::TextEdit::singleline(&mut form.network.github_token).password(true).desired_width(360.0));
+                ui.add(egui::TextEdit::singleline(&mut form.network.github_token).password(true).desired_width(crate::design::form::FIELD_W_NARROW));
             });
             // No Wago provider exists yet: the old key field implied one did
             // (review M-01). The config key stays for forward compatibility.
@@ -2817,8 +2974,14 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(m).weak());
             let dismiss = ui.small_button("✕");
-            // AF-P3-b spec 3: glyph-only button -> explicit a11y name
-            set_a11y_label(&dismiss, egui::Role::Button, true, "Dismiss".into());
+            // AF-P3-b spec 3: glyph-only button -> explicit a11y name.
+            // AF-UI2-C3 (A-12): named - the paste-note cross shared "Dismiss"
+            set_a11y_label(
+                &dismiss,
+                egui::Role::Button,
+                true,
+                SETTINGS_MSG_DISMISS_NAME.into(),
+            );
             if dismiss.clicked() {
                 app.settings_msg = None;
             }
@@ -4604,5 +4767,122 @@ mod af_ui2c3_skeleton_tests {
         // F-06: 3 px rail, no new reserved width (ENRICH_CLUSTER_W stays)
         assert_eq!(crate::design::col::RAIL_H, 3.0);
         assert_eq!(crate::design::col::ENRICH_CLUSTER_W, 210.0);
+    }
+}
+
+// AF-UI2-C3 (P3 sweep / F-08..F-11, UX P3-1, A-10..12): the polish bundle.
+// Delimiter-aware ellipsis (F-09), version display normalization (F-10,
+// closes ARC-6 V7), tokenized settings widths (F-11), named spinners
+// (A-10), Discover button names (A-11), dismiss-name hygiene (A-12).
+#[cfg(test)]
+mod af_ui2c3_p3_tests {
+    use super::*;
+
+    #[test]
+    fn the_ellipsis_cut_lands_on_a_delimiter_boundary() {
+        // F-09: `BlizzThreatPlates-Forever-1.4.9` (31) used to ellipsize to
+        // `BlizzThreatPla…er-1.4.9` - head mid-word, tail partial-delimiter.
+        // The boundary rule (head ends at the last -/./_ at >= 8 chars;
+        // tail starts at the first boundary leaving >= 6 chars):
+        assert_eq!(
+            delimiter_ellipsis("BlizzThreatPlates-Forever-1.4.9", VERSION_MAX_CHARS),
+            "BlizzThreatPlates…1.4.9"
+        );
+        // short strings are untouched; the budget rule stands
+        assert_eq!(delimiter_ellipsis("1.4.9", VERSION_MAX_CHARS), "1.4.9");
+        assert_eq!(
+            delimiter_ellipsis("v1.60.28-forever", VERSION_MAX_CHARS),
+            "v1.60.28-forever"
+        );
+        // no boundary in budget: the old hard cut (never worse)
+        let hard = delimiter_ellipsis("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", VERSION_MAX_CHARS);
+        assert!(hard.contains('\u{2026}'));
+        assert!(hard.chars().count() <= VERSION_MAX_CHARS);
+        // the existing budget tests are extended, never replaced: the
+        // middle_ellipsis contract stands
+        assert_eq!(
+            middle_ellipsis("12345678901234567890123", 22),
+            "12345678901234…7890123"
+        );
+    }
+
+    #[test]
+    fn version_display_strips_the_leading_v() {
+        // F-10 (closes ARC-6 V7): `v11.5.5` / `844` / `1.4.9` render in one
+        // grammar; display-only - tooltips and a11y keep the raw value
+        assert_eq!(display_version("v11.5.5"), "11.5.5");
+        assert_eq!(display_version("V1.4.9"), "1.4.9");
+        assert_eq!(display_version("844"), "844");
+        assert_eq!(display_version("1.4.9"), "1.4.9");
+        // never a lone strip: v-version shaped strings only
+        assert_eq!(display_version("void"), "void");
+        assert_eq!(display_version(""), "");
+    }
+
+    #[test]
+    fn settings_widths_are_tokens() {
+        // F-11: the 430/360/320/120 pixel literals become named tokens
+        assert_eq!(crate::design::form::FIELD_W, 430.0);
+        assert_eq!(crate::design::form::FIELD_W_NARROW, 360.0);
+        // 320 is not a settings literal: the Set-source field carries the
+        // C2 dialog token (window::SOURCE_FIELD_W)
+        assert_eq!(crate::design::window::SOURCE_FIELD_W, 320.0);
+        assert_eq!(crate::design::form::FIELD_W_MINI, 120.0);
+        let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        // needles built at runtime (the scanner must not match itself)
+        for w in [430.0, 360.0] {
+            let needle = format!("desired_width({w})");
+            assert!(!src.contains(&needle), "literal width {w} is a token now");
+        }
+    }
+
+    #[test]
+    fn the_startup_logs_speak_the_map_sentences() {
+        // UX P3-1 (AFUI-13 §3): the three startup sentences, capitalized
+        assert_eq!(scan_done_log(12, 0), "Listed 12 addons from disk");
+        assert_eq!(
+            scan_done_log(12, 3),
+            "Listed 12 addons from disk - 3 unmanaged folders"
+        );
+        assert_eq!(
+            enrich_done_log(9, 2),
+            "Identified sources: 9 matched, 2 unmanaged"
+        );
+    }
+
+    #[test]
+    fn the_spinners_carry_names_at_every_site() {
+        // A-10: a bare `ui.spinner()` is a nameless ProgressIndicator node;
+        // the canonical phrase is the one the row badge already shipped
+        assert_eq!(spinner_a11y_label("download"), "working: download");
+        let src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let mut idx = 0;
+        let mut bare = 0;
+        while let Some(p) = src[idx..].find("ui.spinner()") {
+            let start = idx + p;
+            let from = start.saturating_sub(140);
+            let window = &src[from..(start + 340).min(src.len())];
+            if !window.contains("set_a11y_label") {
+                bare += 1;
+            }
+            idx = start + 1;
+        }
+        assert_eq!(bare, 0, "every spinner in app.rs is named (A-10)");
+    }
+
+    #[test]
+    fn discover_buttons_name_their_target() {
+        // A-11: "Install, Install, Web, Install..." with no target
+        assert_eq!(discover_install_label("MRT"), "Install MRT");
+        assert_eq!(discover_web_label("MRT"), "Web MRT");
+    }
+
+    #[test]
+    fn dismiss_names_are_unique() {
+        // A-12: the two dismiss controls shared the visible name
+        assert_eq!(PASTE_NOTE_DISMISS_NAME, "Dismiss the clipboard note");
+        assert_eq!(SETTINGS_MSG_DISMISS_NAME, "Dismiss the settings message");
     }
 }

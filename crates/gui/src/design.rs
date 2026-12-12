@@ -178,6 +178,20 @@ pub fn density_for_width(w: f32) -> Density {
     }
 }
 
+/// AF-UI2-C3 (F-11): the settings form widths (the 430/360/320/120
+/// pixel literals, named). Values unchanged: tokenization, not a layout
+/// change (the AFUI-7 rule).
+pub mod form {
+    /// path fields (AddOns folder, data dir)
+    pub const FIELD_W: f32 = 430.0;
+    /// the narrow path fields (export/import, update repo)
+    pub const FIELD_W_NARROW: f32 = 360.0;
+    /// ids and slugs (the Set-source field lives in the dialog layer: the
+    /// C2 token `window::SOURCE_FIELD_W` is its 320, not a form literal)
+    /// the mini numeric fields (API key row, sliders' companions)
+    pub const FIELD_W_MINI: f32 = 120.0;
+}
+
 /// AF-UI2-C3 (AFUI-22 / INT-10): the ONE tooltip format - em-dash pattern
 /// the top bar already shipped ("Re-scan the AddOns folder - F5"). One
 /// format, applied: `"{what} — {detail}"`.

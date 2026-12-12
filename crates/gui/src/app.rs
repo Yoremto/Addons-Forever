@@ -1695,9 +1695,8 @@ impl AppGui {
                 // AF-UX3b spec 5: the scan pass is over; scan badges end with
                 // it (download/install badges live by their own rules).
                 self.rows.clear_running_with_phase_prefix("scanning");
-                self.push_log(format!(
-                    "Scan: {matched} matched, {unmatched} unmanaged folders"
-                ));
+                // AF-UI2-C3 (UX P3-1): the §3 startup sentence
+                self.push_log(tabs::scan_done_log(matched, unmatched));
             }
             Ev::EnrichProgress { phase, done, total } => {
                 // AF-PERF Phase 3: the provider pass is a visible, cancellable
@@ -1735,9 +1734,8 @@ impl AppGui {
                 // rows settle: resolving badges end (failures persist); a row the
                 // enrichment resolved gets a self-dismissing Done badge.
                 self.rows.clear_running_with_phase_prefix("enriching");
-                self.push_log(format!(
-                    "Sources: {resolved} resolved, {unresolved} unmanaged"
-                ));
+                // AF-UI2-C3 (UX P3-1): the §3 startup sentence
+                self.push_log(tabs::enrich_done_log(resolved, unresolved));
             }
             Ev::RowFailed { key, msg } => {
                 // AF-PERF Phase 3: persistent per-row failure with the
@@ -1819,7 +1817,7 @@ impl AppGui {
                 } else if updates.is_empty() {
                     self.push_log("Check: all addons are up to date");
                 } else {
-                    self.push_log(format!("Updates available: {}", updates.len()));
+                    self.push_log(format!("Check updates: {} available", updates.len()));
                 }
             }
             Ev::InstallProgress {
@@ -2275,7 +2273,23 @@ impl AppGui {
                 cmds.push(Cmd::Check);
             }
             if scanning || checking || applying {
-                ui.spinner();
+                // AF-UI2-C3 (A-10): the top-bar spinner carries the job's
+                // phase as its accessible name (a bare spinner is a
+                // nameless ProgressIndicator node)
+                let sp = ui.spinner();
+                let phase = if applying {
+                    "download"
+                } else if scanning {
+                    "scanning"
+                } else {
+                    "checking"
+                };
+                tabs::set_a11y_label(
+                    &sp,
+                    egui::Role::Status,
+                    true,
+                    tabs::spinner_a11y_label(phase),
+                );
             }
             // AF-PERF Phase 3: the background enrichment is visible and
             // cancellable. Stop leaves the local list intact and settles rows.
@@ -2548,7 +2562,14 @@ impl AppGui {
                         );
                     }
                     None => {
-                        ui.spinner();
+                        // AF-UI2-C3 (A-10): the indeterminate job spinner
+                        let sp = ui.spinner();
+                        tabs::set_a11y_label(
+                            &sp,
+                            egui::Role::Status,
+                            true,
+                            tabs::spinner_a11y_label(&crate::rowstate::phase_label(&j.phase)),
+                        );
                     }
                 }
             } else if self.cfg.network.offline {

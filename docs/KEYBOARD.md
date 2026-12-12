@@ -79,3 +79,14 @@ not a full assistive-technology UX audit. The addons table is exposed as
 labeled rows, not as a structured grid with per-cell row/column headers;
 focus traversal uses egui's tab order (a modal dialog locks it inside the
 dialog; the addons table adds the arrow-navigated row layer above).
+
+Table depth (AF-UI2-C3, A-13): each row registers ~7 tab stops (its select
+checkbox + 5-6 action buttons), so a visible page of 50 rows is roughly 350
+Tab stops before the arrow layer. This is egui 0.37's structural limit - the
+toolkit emits per-widget names to AccessKit and has no grid / roving-focus
+semantics; a true table grid needs egui 0.38+ with AccessKit table support.
+The mitigations that DO exist at this API level ship: the row's FIRST
+focus stop reads the whole row (name, source, installed, available
+version, state, selection), the header checkbox names the tri-state
+(none/some/all), and every spinner/badge is named. Tabbing the raw button
+run is the documented cost, not a shortcut skipped.
