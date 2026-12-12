@@ -131,6 +131,16 @@ pub mod col {
     /// above this window width (points, scale 1)
     pub const STATUS_WIDE_W: f32 = 940.0;
     /// the middle-ellipsis budget of a version cell
+    /// AF-UI2-P1 (P2-3): the window width at/above which the six-verb row
+    /// keeps the inline `Remove` (below it the verb collapses into the
+    /// `.`-menu so it never clips at the panel edge - the 1360-1600 pt band
+    /// finding)
+    pub const REMOVE_INLINE_MIN_W: f32 = 1700.0;
+    /// AF-UI2-P1 (P2-4): the Discover Web button renders the `Web` word down
+    /// to this window width; below it the icon-only globe variant takes over
+    /// (the word clipped to `W…` in the <= 1200 pt band)
+    pub const WEB_ICON_MAX_W: f32 = 1200.0;
+    /// the middle-ellipsis budget of a version cell
     pub const VERSION_MAX_CHARS: usize = 22;
     /// headless text-width model (the layout probe): mean char advance of
     /// the table's Small font at scale 1, and the ellipsis glyph width
@@ -225,7 +235,15 @@ pub mod window {
     /// measured at scale 1; eframe multiplies it by pixels_per_point)
     pub const MIN: [f32; 2] = [820.0, 540.0];
     pub const CHANGELOG_DEFAULT: [f32; 2] = [640.0, 420.0];
-    pub const TRACE_DEFAULT: [f32; 2] = [560.0, 320.0];
+    /// AF-UI2-P1 (P2-9): the Trace window's FLOOR (480x200) - the height
+    /// rides the content (`tabs::trace_body_h`), the fixed 560x320 default
+    /// left a box mostly empty for a short trace
+    pub const TRACE_DEFAULT: [f32; 2] = [480.0, 200.0];
+    /// the measured monospace log row (the Small face + the row pitch)
+    pub const TRACE_LINE_H: f32 = 16.0;
+    /// the window chrome above/below the body (title row, the line-count +
+    /// Copy row, the Close row, the frame margins)
+    pub const TRACE_CHROME_H: f32 = 120.0;
     /// the Dependencies scroll list cap
     pub const DEPS_LIST_MAX_H: f32 = 240.0;
     /// the bulk Remove target list cap

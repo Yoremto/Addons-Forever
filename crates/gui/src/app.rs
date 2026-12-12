@@ -2401,12 +2401,44 @@ impl AppGui {
             let fw = tabs::filter_field_w(
                 ui.available_width() - crate::design::col::TOP_BAR_RIGHT_RESERVE - clusters,
             );
-            ui.add_sized(
-                [fw, ch],
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("filter addons\u{2026}")
-                    .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
-            );
+            // AF-UI2-P1 (P2-5): off the Add-ons tab the filter is INERT (it
+            // filters My Addons) - the field dims to 55 % alpha and names
+            // its target on hover (an always-live field on four tabs that
+            // are not the filter's tab is a standing affordance lie)
+            let filter_inert = self.tab != Tab::Addons;
+            // the filter moves out for the inert scope (the closure's
+            // borrow model: the field is local, the scope owns it)
+            let mut filter = std::mem::take(&mut self.filter);
+            let (field, filter) = if filter_inert {
+                let mut style = (*ui.ctx().global_style()).clone();
+                tabs::dim_visuals_to_inert(&mut style.visuals);
+                ui.scope(move |ui| {
+                    *ui.visuals_mut() = style.visuals;
+                    let r = ui.add_sized(
+                        [fw, ch],
+                        egui::TextEdit::singleline(&mut filter)
+                            .hint_text("filter addons\u{2026}")
+                            .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
+                    );
+                    (r, filter)
+                })
+                .inner
+            } else {
+                let r = ui.add_sized(
+                    [fw, ch],
+                    egui::TextEdit::singleline(&mut filter)
+                        .hint_text("filter addons\u{2026}")
+                        .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
+                );
+                (r, filter)
+            };
+            self.filter = filter;
+            if filter_inert {
+                field.clone().on_hover_text(crate::design::tip(
+                    "Filters My Addons",
+                    "switch to that tab",
+                ));
+            }
             // AF-UI2-C3 (AFUI-8 / A-12): the ✕ renders only when there is
             // something to clear - no phantom tab stop at an empty filter
             if show_filter_clear(&self.filter) {
@@ -3284,10 +3316,15 @@ impl AppGui {
             });
             let mut close = false;
             let mut ack = false;
+            // AF-UI2-P1 (P2-9): the window sizes to its content - the fixed
+            // 560x320 default left a large empty box for a 2-line trace (and
+            // the lane's 480x200 floor). body = content height capped at 360
+            // (the scroll area owns the overflow past the floor)
+            let body_h = tabs::trace_body_h(lines.len(), self.cfg.ui.scale);
             egui::Window::new(format!("Trace: {name}"))
                 .collapsible(false)
                 .resizable(true)
-                .default_size(crate::design::window::TRACE_DEFAULT)
+                .default_size([crate::design::window::TRACE_DEFAULT[0], body_h])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     if let Some((text, acknowledged)) = &failure {

@@ -639,7 +639,14 @@ fn addons_tab_inner(
         // AF-UI2-C3 (AFUI-16 / F-05): the L3 band tint - the reserved
         // strip is the SELECTION layer, painted at zero selection too
         let band = ui.max_rect();
-        let band_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        // AF-UI2-P1 (P2-6): the zero-selection band is the TINT plus the
+        // inert caption - the 1 pt stroke framed an empty strip and read as
+        // a content region with nothing in it (INT-12); the stroke returns
+        // with the verbs (the band is then the selection layer it names)
+        let band_stroke = l3_band_stroke(
+            sel_keys.len(),
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
         ui.painter().rect(
             band,
             0.0,
@@ -1102,7 +1109,11 @@ fn addons_tab_inner(
                         };
                         if !sub.is_empty() && !compact {
                             let sub = cap_chars(&sub, 96);
-                            let rich = egui::RichText::new(sub).small();
+                            // AF-UI2-P1 (P2-7): the sub-line bumps to Small
+                            // +0.5 pt in Comfortable (the 11 pt weak read at
+                            // the row foot); Compact keeps the base Small on
+                            // the name's hover (unchanged)
+                            let rich = egui::RichText::new(sub).size(sub_line_pt(density));
                             let rich = if failure_reason.is_some() {
                                 rich.color(tone(ui, Tone::Bad))
                             } else {
@@ -1331,13 +1342,48 @@ fn addons_tab_inner(
                                     app.modal_return_focus = Some(options.id);
                                     acts.push(Act::OpenMenu(a.key.clone()));
                                 }
-                                let remove = ui
-                                    .small_button("Remove")
-                                    .on_hover_text("Remove this addon (asks first)");
-                                if remove.clicked() {
-                                    // AF-UI2-C2 (AFUI-4): focus returns here on close
-                                    app.modal_return_focus = Some(remove.id);
-                                    acts.push(Act::ConfirmUninstall(a.key.clone(), a.name.clone()));
+                                // AF-UI2-P1 (P2-3): the six-verb Update row
+                                // clipped `Remove` at the panel edge in the
+                                // 1360-1600 pt band - below 1700 pt the
+                                // destructive verb collapses into the
+                                // `.`-menu (the mouse-only confirm rule
+                                // travels with it); inline at >= 1700.
+                                let win_w = ui.ctx().viewport_rect().width();
+                                if remove_inline_at(win_w) {
+                                    let remove = ui
+                                        .small_button("Remove")
+                                        .on_hover_text("Remove this addon (asks first)");
+                                    if remove.clicked() {
+                                        // AF-UI2-C2 (AFUI-4): focus returns here on close
+                                        app.modal_return_focus = Some(remove.id);
+                                        acts.push(Act::ConfirmUninstall(
+                                            a.key.clone(),
+                                            a.name.clone(),
+                                        ));
+                                    }
+                                } else {
+                                    let more = ui.small_button("\u{22ef}");
+                                    set_a11y_label(
+                                        &more,
+                                        egui::Role::Button,
+                                        true,
+                                        format!("More actions for {}", a.name),
+                                    );
+                                    more.clone().on_hover_text(crate::design::tip(
+                                        "More actions",
+                                        "Remove",
+                                    ));
+                                    egui::Popup::menu(&more).show(|ui| {
+                                        let mremove = ui
+                                            .small_button("Remove")
+                                            .on_hover_text("Remove this addon (asks first)");
+                                        if mremove.clicked() {
+                                            acts.push(Act::ConfirmUninstall(
+                                                a.key.clone(),
+                                                a.name.clone(),
+                                            ));
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -1525,6 +1571,40 @@ pub fn toolbar_verb_labels(n_selected: usize, n_updates: usize) -> (String, Stri
         "Update".to_string()
     };
     ("Check".to_string(), upd, format!("Remove ({n_selected})"))
+}
+
+/// AF-UI2-P1 (P2-3): the six-verb row (Update + Notes + Trace + Web +
+/// Options + Remove) clips `Remove` at the panel edge in the 1360-1600 pt
+/// band. The window carries the full inline Remove only at >= 1700 pt; below
+/// it the verb collapses into the `.`-menu (the mouse-only confirm rule
+/// travels with it). The threshold is the panel width that fits all six
+/// verbs plus the Actions floor.
+pub fn remove_inline_at(window_w: f32) -> bool {
+    window_w >= crate::design::col::REMOVE_INLINE_MIN_W
+}
+
+/// AF-UI2-P1 (P2-7): the row sub-line's point size per density. The lane's
+/// read: the folder sub-line at the 11 pt weak measured a half-point small
+/// for the two-line row - Comfortable carries Small + 0.5 pt (the row height
+/// budget `SUB_LINE_H` is the measured home for it); Compact keeps the base
+/// Small (the sub-line rides the name's hover there - unchanged).
+pub fn sub_line_pt(density: crate::design::Density) -> f32 {
+    match density {
+        crate::design::Density::Comfortable => crate::design::r#type::SMALL_PT + 0.5,
+        crate::design::Density::Compact => crate::design::r#type::SMALL_PT,
+    }
+}
+
+/// AF-UI2-P1 (P2-6): the L3 band's edge stroke. At ZERO selection the band
+/// is a calm tint + the inert caption (INT-12); the 1 pt frame is dropped -
+/// the tint carries the layer on its own. The stroke returns with the verbs
+/// (selection >= 1), where the border names the selection layer.
+pub fn l3_band_stroke(n_selected: usize, frame: egui::Stroke) -> egui::Stroke {
+    if toolbar_visible(n_selected) {
+        frame
+    } else {
+        egui::Stroke::NONE
+    }
 }
 
 /// AF-UI2-C3 (AFUI-16 / F-05): the L3 layer tint - the selection-verbs
@@ -2119,6 +2199,53 @@ pub fn discover_web_label(name: &str) -> String {
     format!("Web {name}")
 }
 
+/// AF-UI2-P1 (P2-4): the Discover `Web` verb renders its icon-only globe
+/// variant at/below the 1200 pt window width (the word clipped to `W...` in
+/// the narrow Actions column; the globe is unambiguous, the a11y name carries
+/// the full target unchanged).
+pub fn web_icon_only(window_w: f32) -> bool {
+    window_w <= crate::design::col::WEB_ICON_MAX_W
+}
+
+/// AF-UI2-P1 (P2-9): the Trace window's content-fit body height. The fixed
+/// 320 pt default painted a large empty box for a two-line trace: the body
+/// rides the line count (the measured monospace row, scale-carrying) plus the
+/// window's own chrome, clamped to the 200 pt floor / 360 pt cap (the lane's
+/// contract: `content.height().min(360)`, the 480x200 floor kept).
+pub fn trace_body_h(lines: usize, scale: f32) -> f32 {
+    let row = row_height_at(crate::design::window::TRACE_LINE_H, scale);
+    let chrome = row_height_at(crate::design::window::TRACE_CHROME_H, scale);
+    (lines as f32 * row + chrome).clamp(200.0, 360.0)
+}
+
+/// AF-UI2-P1 (P2-5): the inert-control dim level: 55 % alpha (the lane's
+/// measure). Applied to the field's inks (fg + frame), not the fill.
+pub const INERT_ALPHA: f32 = 140.0; // 55 % of 255, rounded
+
+/// AF-UI2-P1 (P2-5): the inert-control dim: 55 % alpha on the widget inks
+/// and the frame (the filter field's off-tab state - visible, quiet, NOT
+/// disabled: the tooltip names the target). The lane's 55 % is measured on
+/// the ink channel, applied to the foreground inks + the frame strokes (the
+/// fill stays: a ghost fill over the bar is a second surface).
+pub fn dim_visuals_to_inert(visuals: &mut egui::Visuals) {
+    let dim = |c: egui::Color32| c.gamma_multiply(INERT_ALPHA / 255.0);
+    for w in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+    ] {
+        w.fg_stroke.color = dim(w.fg_stroke.color);
+        w.bg_stroke.color = dim(w.bg_stroke.color);
+    }
+}
+
+/// AF-UI2-P1 (P2-8): the Discover empty state's suggested query - a term
+/// that resolves on every provider (the lane's named example).
+pub fn discover_suggestion() -> &'static str {
+    "WeakAuras"
+}
+
 /// AF-UI2-C3 (A-12): the dismiss controls have distinct a11y names
 /// (two controls shared "Dismiss").
 pub const PASTE_NOTE_DISMISS_NAME: &str = "Dismiss the clipboard note";
@@ -2456,6 +2583,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
         if items.is_empty() && !d.searching {
+            let mut cta_search: Option<String> = None;
             ui.vertical_centered(|ui| {
                 ui.add_space(crate::design::space::SECTION_TOP);
                 ui.add(art(ui.ctx(), ART_EMPTY_DISCOVER, "bytes://empty-discover.png", 96.0, 96.0));
@@ -2465,8 +2593,40 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 } else {
                     "No results. Try different keywords, a spellcheck pass, or another source."
                 });
+                // AF-UI2-P1 (P2-8): the empty state offers a way out - a
+                // ghost/outline CTA that fills the query with a known-good
+                // term and runs the search (the primary Search verb stays on
+                // the bar; this is the second-order exit)
+                ui.add_space(crate::design::space::L);
+                let cta = ui.button(format!(
+                    "Try \u{201c}{}\u{201d}",
+                    discover_suggestion()
+                ));
+                set_a11y_label(
+                    &cta,
+                    egui::Role::Button,
+                    true,
+                    format!("Search for {}", discover_suggestion()),
+                );
+                cta.clone().on_hover_text(crate::design::tip(
+                    "Fill the query and search",
+                    discover_suggestion(),
+                ));
+                if cta.clicked() {
+                    cta_search = Some(discover_suggestion().to_string());
+                }
                 ui.add_space(crate::design::space::SECTION_TOP);
             });
+            if let Some(q) = cta_search {
+                d.query = q.clone();
+                d.searching = true;
+                d.page = 0;
+                cmds.push(Cmd::Search {
+                    provider: d.provider,
+                    query: q,
+                    page: 0,
+                });
+            }
         }
         if !items.is_empty() || d.searching {
             const DISCOVER_INSTALL_W: f32 = 110.0;
@@ -2686,7 +2846,27 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                             // (the Add-ons Web button has one, the
                                             // Discover one was bare)
                                             if it.site_url.is_some() {
-                                                let web = ui.small_button("Web");
+                                                // AF-UI2-P1 (P2-4): the Web
+                                                // word clips to `W...` in
+                                                // the <= 1200 pt band - the
+                                                // icon-only globe takes the
+                                                // narrow slot (a11y name
+                                                // unchanged: the target
+                                                // rides the accessible node)
+                                                let icon_only =
+                                                    web_icon_only(ui.ctx().viewport_rect().width());
+                                                let web = ui.add(egui::Button::new(
+                                                    egui::RichText::new(if icon_only {
+                                                        "\u{1F310}"
+                                                    } else {
+                                                        "Web"
+                                                    })
+                                                    .size(if icon_only {
+                                                        crate::design::r#type::SMALL_PT + 3.0
+                                                    } else {
+                                                        crate::design::r#type::SMALL_PT
+                                                    }),
+                                                ));
                                                 set_a11y_label(
                                                     &web,
                                                     egui::Role::Button,
@@ -2694,7 +2874,11 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                                     discover_web_label(&it.name),
                                                 );
                                                 web.clone().on_hover_text(crate::design::tip(
-                                                    "Open project page",
+                                                    if icon_only {
+                                                        "Open in browser"
+                                                    } else {
+                                                        "Open project page"
+                                                    },
                                                     &it.name,
                                                 ));
                                                 if web.clicked() {
@@ -5547,5 +5731,114 @@ mod af_ui2p1_settings_bar_tests {
         assert!(tail.contains("form = (*cfg_snapshot).clone()"), "Revert");
         // the a11y names: the primary names the write, the outline the target
         assert!(src.contains("Save settings - writes addons-forever.ini"));
+    }
+}
+
+// AF-UI2-P1 (P2-3..P2-9): the capacity bundle. Each item is the ARC-63
+// review's P2 with its own pure gate.
+#[cfg(test)]
+mod af_ui2p1_p2_tests {
+    use super::*;
+
+    #[test]
+    fn remove_collapses_below_1700_and_returns_at_it() {
+        // P2-3: the six-verb Update row clipped `Remove` at 1360-1600 pt;
+        // the verb moves into the `.`-menu below the threshold, inline at it
+        assert!(!remove_inline_at(1360.0));
+        assert!(!remove_inline_at(1600.0));
+        assert!(!remove_inline_at(1699.9));
+        assert!(remove_inline_at(1700.0));
+        assert!(remove_inline_at(2000.0));
+    }
+
+    #[test]
+    fn the_web_button_goes_icon_only_in_the_narrow_band() {
+        // P2-4: `Web` rendered `W...` at <= 1200 pt; the globe takes the
+        // slot (a11y name unchanged, tooltip names the action)
+        assert!(web_icon_only(820.0));
+        assert!(web_icon_only(1200.0));
+        assert!(!web_icon_only(1200.1));
+        assert!(!web_icon_only(1600.0));
+        // the a11y name carries the target in BOTH variants (unchanged)
+        assert_eq!(discover_web_label("MRT"), "Web MRT");
+    }
+
+    #[test]
+    fn the_inert_filter_field_dims_to_55_percent() {
+        // P2-5: off the Add-ons tab the field dims to 55 % alpha + the
+        // tooltip names the target
+        assert!((INERT_ALPHA / 255.0 - 0.55).abs() < 0.005, "{INERT_ALPHA}");
+        let mut v = egui::Visuals::dark();
+        let before = v.widgets.inactive.fg_stroke.color;
+        dim_visuals_to_inert(&mut v);
+        let after = v.widgets.inactive.fg_stroke.color;
+        assert!(after != before, "the ink dims");
+        let chan = |c: egui::Color32| {
+            0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+        };
+        // gamma_multiply(0.55): the channel mean lands at ~55 % of the source
+        let ratio = chan(after) / chan(before);
+        assert!((0.42..=0.66).contains(&ratio), "dim ratio {ratio:.2}");
+    }
+
+    #[test]
+    fn the_zero_selection_band_drops_the_frame() {
+        // P2-6 (INT-12): the tint + inert caption stay, the 1 pt box goes
+        let frame = egui::Stroke::new(1.0, egui::Color32::GRAY);
+        assert_eq!(l3_band_stroke(0, frame), egui::Stroke::NONE);
+        assert_eq!(l3_band_stroke(1, frame), frame, "verbs: the layer frame");
+        assert_eq!(l3_band_stroke(2, frame), frame);
+    }
+
+    #[test]
+    fn the_sub_line_grows_half_a_point_in_comfortable_only() {
+        // P2-7: Small + 0.5 in Comfortable (the 11 pt weak read small at
+        // the row foot); Compact unchanged
+        use crate::design::Density::*;
+        assert_eq!(
+            sub_line_pt(Comfortable),
+            crate::design::r#type::SMALL_PT + 0.5
+        );
+        assert_eq!(sub_line_pt(Compact), crate::design::r#type::SMALL_PT);
+        assert_eq!(
+            crate::design::row::SUB_LINE_H,
+            12.0,
+            "the row budget stands"
+        );
+    }
+
+    #[test]
+    fn the_discover_empty_state_offers_the_named_query() {
+        // P2-8: the ghost CTA names a term that resolves and fills it
+        assert_eq!(discover_suggestion(), "WeakAuras");
+        let cta_label = format!("Try \u{201c}{}\u{201d}", discover_suggestion());
+        assert_eq!(cta_label, "Try \u{201c}WeakAuras\u{201d}");
+    }
+
+    #[test]
+    fn the_trace_window_sizes_to_its_content() {
+        // P2-9: body = content.height().min(360), the 480x200 floor kept
+        let few = trace_body_h(2, 1.0);
+        assert!((200.0..360.0).contains(&few), "{few}");
+        // 2 rows + chrome lands under the floor: the 200 pt floor rules
+        assert_eq!(few, 200.0, "the floor");
+        // 10 rows: the content rides the height, not the floor
+        assert_eq!(trace_body_h(10, 1.0), 10.0 * 16.0 + 120.0);
+        let many = trace_body_h(200, 1.0);
+        assert_eq!(many, 360.0, "the cap (the scroll owns the overflow)");
+        // the floor: zero lines
+        assert_eq!(trace_body_h(0, 1.0), 200.0);
+        // the scale carries the budget (the R-1 rule; under the cap)
+        assert!(trace_body_h(5, 2.0) > trace_body_h(5, 1.0));
+        assert_eq!(
+            crate::design::window::TRACE_DEFAULT[0],
+            480.0,
+            "the 480 floor"
+        );
+        assert_eq!(
+            crate::design::window::TRACE_DEFAULT[1],
+            200.0,
+            "the 200 floor"
+        );
     }
 }
