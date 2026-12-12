@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
 AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A-1), built and verified locally; the
-offline suite is 312 tests (181 core + 131 GUI) with 12 ignored live/profiling
+offline suite is 326 tests (180 core + 146 GUI) with 12 ignored live/profiling
 tests.
 
 ### Added
@@ -74,6 +74,20 @@ tests.
   when the count is unknown.
 - Unmanaged addons read "Unmanaged (local folder)" in the Source column and
   tooltip (AF-P3-b spec 5) - "Zip URL" was never true for them.
+- AF-UI2-C1 state truth (AFUI-1/2/3): installs run behind a busy guard -
+  the top bar shows `Updating x/N` + Stop during downloads/installs and
+  Scan / Check / Update-all (buttons AND accelerators) are gated, with a
+  cooperative Stop that ends the batch between addons (never mid-swap) and
+  reports "Update stopped: x of N installed"; the header renders its own
+  phase (the chained check says "Checking", not "Enriching"); flow-level
+  failures (search, install-URL, restart) get a persistent dismissible
+  banner with focus-on-fire, `check incomplete` became a
+  "k sources failed - results may be stale" warning opening a per-source
+  popover, and toasts gained an info/error tone channel (WCAG 2.2.1).
+- AF-UI2-C1 R-1 row layout: measured, font-scaled row heights (the fixed
+  38 px row clipped the two-line addon row at every zoom); the toolbar,
+  header, top bar and Discover budgets carry the font scale; the ellipsized
+  version is a content floor and no column drops below the ellipsis budget.
 
 ### Changed
 
