@@ -70,6 +70,9 @@ pub enum Cmd {
     },
     /// Install by pasting a URL (github repo, curse slug page, mmoui file, zip URL).
     InstallUrl(String),
+    /// AF-UI2-C3 (AFUI-19): install a LOCAL zip dropped onto the window -
+    /// the offline half of the pipeline (no download, no hash source).
+    InstallLocalZip(std::path::PathBuf),
     SaveConfig(Box<AppConfig>),
     /// AF-IMP-1: the UI's autosaves (window autosize, zoom shortcut) go
     /// through the command channel: the worker is the only ini writer, so a
@@ -1380,6 +1383,107 @@ impl Worker {
         self.save_state();
     }
 
+    /// AF-UI2-C3 (AFUI-19): install a zip the user dropped on the window.
+    /// The row lands in the `local:` family (the same contract as an
+    /// unmanaged folder: checks skip it, it is updated by dropping a newer
+    /// archive - there is no remote to fetch).
+    async fn do_install_local_zip(&mut self, path: std::path::PathBuf) {
+        let Some(dir) = self.addons_dir() else {
+            self.log("install: no AddOns directory configured (set it in Settings and press Save settings)");
+            return;
+        };
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dropped-addon".to_string());
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "addon.zip".to_string());
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let external_id = format!("local:{name}");
+        let key = AddonState::key(ProviderKind::Zip, &external_id);
+        let meta = addons_forever_core::types::RemoteMeta {
+            provider: ProviderKind::Zip,
+            external_id: external_id.clone(),
+            name: name.clone(),
+            author: None,
+            site_url: None,
+            repo_url: None,
+            description: None,
+            icon_url: None,
+            downloads: None,
+            updated_at: None,
+            files: vec![local_zip_file(&file_name, &name, &path, size)],
+        };
+        let file = meta.files[0].clone();
+        let ev = self.ev.clone();
+        let ev_prog = ev.clone();
+        let key_c = key.clone();
+        let name_c = name.clone();
+        let mut prog = move |p: InstallProgress| {
+            let (phase, bytes, total) = match p {
+                InstallProgress::Downloading { bytes, total } => ("download", bytes, total),
+                other => (phase_str(&other), 0, None),
+            };
+            let _ = ev_prog.send(Ev::InstallProgress {
+                key: key_c.clone(),
+                name: name_c.clone(),
+                phase: phase.into(),
+                bytes,
+                total,
+            });
+        };
+        let owned = self.store.folder_owners();
+        let res = addons_forever_core::engine::install::install_from_zip_file(
+            &self.ctx, &dir, &meta, &file, &path, &owned, &key, &mut prog,
+        )
+        .await;
+        match res {
+            Ok(outcome) => {
+                let st = AddonState {
+                    key: key.clone(),
+                    provider: ProviderKind::Zip,
+                    external_id: external_id.clone(),
+                    name: name.clone(),
+                    site_url: None,
+                    repo_url: None,
+                    icon_url: None,
+                    folders: outcome.folders.clone(),
+                    fingerprints: vec![],
+                    installed_version: outcome.version.clone(),
+                    installed_file_id: Some(file.file_id.clone()),
+                    size_bytes: outcome.size_bytes,
+                    channel: self.cfg.updates.channel,
+                    auto_update: false,
+                    ignored: false,
+                    // the local family: pinned, never rebound by a scan
+                    manual: true,
+                    cached_remote: None,
+                    cached_at: None,
+                    last_checked: None,
+                    provider_data: serde_json::Value::Null,
+                    pending_update: None,
+                };
+                self.store.upsert(st);
+                self.touch(&key);
+                self.log(format!("{}: installed from dropped archive", name));
+                let _ = ev.send(Ev::InstallDone {
+                    key: key.clone(),
+                    name: name.clone(),
+                    version: outcome.version.clone(),
+                });
+                self.check_install_deps(&outcome.folders, &name).await;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(format!("install {name} failed: {msg}"));
+                let _ = ev.send(Ev::Failed { key, msg });
+            }
+        }
+        self.save_state();
+    }
+
     async fn do_uninstall(&mut self, key: String) {
         let Some(st) = self.store.addons.get(&key).cloned() else {
             return;
@@ -2053,6 +2157,32 @@ fn apply_ui_config(cfg: &mut AppConfig, patch: UiPatch) -> bool {
     changed
 }
 
+/// AF-UI2-C3 (AFUI-19): the RemoteFile for a dropped local archive -
+/// size from the disk stat, no published hashes (a local file verifies
+/// against nothing; the pipeline's hash step passes on None, by design).
+pub(crate) fn local_zip_file(
+    file_name: &str,
+    stem: &str,
+    path: &std::path::Path,
+    size: u64,
+) -> addons_forever_core::types::RemoteFile {
+    addons_forever_core::types::RemoteFile {
+        file_id: stem.to_string(),
+        version: stem.to_string(),
+        channel: addons_forever_core::types::Channel::Stable,
+        file_name: file_name.to_string(),
+        url: format!("file://{}", path.display()),
+        headers: Default::default(),
+        flavors: vec![],
+        flavor_meta: false,
+        date: None,
+        size: Some(size),
+        md5: None,
+        sha1: None,
+        changelog_url: None,
+    }
+}
+
 /// AF-UI2-C3 (AFUI-12): the test seam for the consent write path
 #[cfg(test)]
 pub(crate) fn apply_ui_config_test_set_consent(cfg: &mut AppConfig) -> bool {
@@ -2462,6 +2592,7 @@ async fn dispatch(
             name,
             channel,
         } => w.do_install_new(provider, external_id, name, channel).await,
+        Cmd::InstallLocalZip(path) => w.do_install_local_zip(path).await,
         Cmd::InstallUrl(url) => match parse_install_url(&w.ctx, &url).await {
             Ok((provider, external_id, name)) => {
                 w.do_install_new(provider, external_id, name, None).await
@@ -4651,5 +4782,39 @@ mod af_ui2c1_apply_stop_tests {
         let (_tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
         let (fwd_tx, _fwd_rx) = mpsc::unbounded_channel::<Cmd>();
         assert!(!drain_apply_stop(&mut rx, &fwd_tx));
+    }
+}
+
+// AF-UI2-C3 (AFUI-19): the dropped-local-zip store row lands in the
+// `local:` family (checks skip it; the source is the archive, not a feed).
+#[cfg(test)]
+mod af_ui2c3_local_zip_tests {
+    use super::*;
+
+    #[test]
+    fn the_local_zip_row_joins_the_local_family() {
+        let ext = "local:bags";
+        let key = AddonState::key(ProviderKind::Zip, ext);
+        assert_eq!(key, "zip:local:bags");
+        // the local family: unmanaged label + checks skip it (update.rs)
+        assert!(ext.starts_with("local:"));
+    }
+
+    #[test]
+    fn the_dropped_archive_file_carries_the_stem_as_version_and_no_hashes() {
+        let f = local_zip_file(
+            "bags.zip",
+            "bags",
+            std::path::Path::new("/tmp/bags.zip"),
+            1234,
+        );
+        assert_eq!(f.version, "bags");
+        assert_eq!(f.file_name, "bags.zip");
+        assert_eq!(f.url, "file:///tmp/bags.zip");
+        assert_eq!(f.size, Some(1234));
+        assert!(
+            f.md5.is_none() && f.sha1.is_none(),
+            "a local file has no published hashes"
+        );
     }
 }

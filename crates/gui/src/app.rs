@@ -330,6 +330,52 @@ pub fn show_filter_clear(filter: &str) -> bool {
     !filter.is_empty()
 }
 
+/// AF-UI2-C3 (AFUI-19 / INT-9): what a dropped file means. Folders are
+/// scanned (the AddOns folder becomes the dropped one); `.zip` files
+/// install through the offline pipeline; everything else is ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropIntent {
+    ScanFolder(std::path::PathBuf),
+    InstallZip(std::path::PathBuf),
+}
+
+/// The GUI-side view of an OS drop (egui hands paths, dir-ness is stat'ed
+/// at the event boundary - the classifier stays pure and testable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropFile {
+    pub path: Option<std::path::PathBuf>,
+    pub is_dir: bool,
+}
+
+pub fn classify_drop(path: &str, is_dir: bool) -> Option<DropIntent> {
+    let p = std::path::PathBuf::from(path);
+    if is_dir {
+        return Some(DropIntent::ScanFolder(p));
+    }
+    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    (ext == "zip").then_some(DropIntent::InstallZip(p))
+}
+
+/// AF-UI2-C3 (AFUI-19): the confirm text - what will happen, in words
+/// (the action button labels follow INT-13's vocabulary).
+pub fn drop_confirm_text(intent: &DropIntent) -> String {
+    match intent {
+        DropIntent::ScanFolder(p) => format!(
+            "Scan “{}”: this folder becomes your AddOns folder; the app will scan it.",
+            p.display()
+        ),
+        DropIntent::InstallZip(p) => {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.display().to_string());
+            format!(
+                "Install “{name}” into the AddOns folder (a local archive - updates are manual)."
+            )
+        }
+    }
+}
+
 /// AF-UI2-C3 (AFUI-20): one phrase for the ready restart on both quiet
 /// surfaces (the Settings row and the tray item).
 pub const RESTART_READY_TEXT: &str = "Restart to finish update";
@@ -1094,6 +1140,9 @@ pub struct AppGui {
     /// AF-UI2-C3 (AFUI-14): a silent (tray) auto-apply completed; the next
     /// restore reports it (the journey's invisible end, ARC-2 P2-3)
     pub silent_apply: Option<usize>,
+    /// AF-UI2-C3 (AFUI-19): the latest drop awaiting the confirm overlay
+    /// (latest-wins; ignored while a modal is open)
+    pub drop_pending: Option<DropIntent>,
     pub last_check: Option<i64>,
     /// AF-18: true when the last check reached every source online (drives the
     /// status bar's "up to date"; failures and offline runs never set it)
@@ -1230,6 +1279,7 @@ impl AppGui {
             },
             restore_banner: None,
             silent_apply: None,
+            drop_pending: None,
             last_check: None,
             check_clean: false,
             quit: false,
@@ -1350,6 +1400,7 @@ impl AppGui {
             },
             restore_banner: None,
             silent_apply: None,
+            drop_pending: None,
             window_title: "Addons Forever".into(),
             last_check: None,
             check_clean: false,
@@ -2074,6 +2125,23 @@ impl AppGui {
         });
     }
 
+    /// AF-UI2-C3 (AFUI-19): accept a drop batch: LATEST wins, the whole
+    /// event is ignored while a modal owns the screen (INT-9).
+    pub fn on_drop_files(&mut self, files: Vec<DropFile>) {
+        if self.modal_open() {
+            return;
+        }
+        // LATEST wins: walk from the end and take the first classifiable
+        let intent = files.iter().rev().find_map(|f| {
+            f.path
+                .as_ref()
+                .and_then(|p| classify_drop(&p.to_string_lossy(), f.is_dir))
+        });
+        if intent.is_some() {
+            self.drop_pending = intent;
+        }
+    }
+
     /// AF-UI2-C3 (AFUI-14): push the live state into the tray tooltip
     /// while the app is in the tray (INT-14: the hidden app has a face)
     fn refresh_tray_tooltip(&self) {
@@ -2668,6 +2736,58 @@ impl AppGui {
     }
 
     pub fn dialogs(&mut self, ctx: &egui::Context) {
+        // AF-UI2-C3 (AFUI-19 / INT-9): the drop overlay - a real Modal
+        // (AFUI-4 contract: focus lock, Escape = cancel, focus return):
+        // the drop's action is confirmed explicitly, never silently.
+        if let Some(intent) = self.drop_pending.clone() {
+            let mut run = None;
+            let resp = egui::Modal::new(egui::Id::unique("drop-confirm")).show(ctx, |ui| {
+                ui.heading("Drop to add");
+                ui.label(drop_confirm_text(&intent));
+                ui.horizontal(|ui| {
+                    let ok = match &intent {
+                        DropIntent::ScanFolder(_) => "Scan folder",
+                        DropIntent::InstallZip(_) => "Install zip",
+                    };
+                    let accept = ui.button(ok);
+                    tabs::set_a11y_label(
+                        &accept,
+                        egui::Role::Button,
+                        true,
+                        drop_confirm_text(&intent),
+                    );
+                    if accept.clicked() {
+                        run = Some(intent.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        run = None;
+                    }
+                });
+            });
+            if resp.should_close() {
+                run = None;
+                self.drop_pending = None;
+            }
+            if let Some(i) = run {
+                self.drop_pending = None;
+                match i {
+                    DropIntent::ScanFolder(path) => {
+                        // the dropped folder becomes the AddOns folder: the
+                        // full Save settings flow (persist + reload + scan)
+                        let mut c = (*self.cfg).clone();
+                        c.app.addons_dir = Some(path.display().to_string());
+                        self.scanning = true;
+                        self.push_log(format!("dropped folder: scanning {}", path.display()));
+                        self.send(Cmd::SaveConfig(Box::new(c)));
+                    }
+                    DropIntent::InstallZip(path) => {
+                        self.applying.start(1);
+                        self.push_log(format!("dropped zip: installing {}", path.display()));
+                        self.send(Cmd::InstallLocalZip(path));
+                    }
+                }
+            }
+        }
         // dependency prompt: a fresh install declared addons that are not installed
         if let Some(dlg) = self.dep_dialog.clone() {
             let mut entries = dlg.entries;
@@ -3328,7 +3448,9 @@ impl AppGui {
     /// AF-P3-b spec 1/2: a modal window is open, so it owns the keyboard
     /// (accelerators are inert, Escape/Enter belong to the dialog).
     pub fn modal_open(&self) -> bool {
-        self.remove_dialog.is_some()
+        // AF-UI2-C3 (AFUI-19): the drop confirm owns the screen too
+        self.drop_pending.is_some()
+            || self.remove_dialog.is_some()
             || self.source_editor.is_some()
             || self.dep_dialog.is_some()
             || self.addon_menu.is_some()
@@ -3656,6 +3778,25 @@ impl eframe::App for AppGui {
             }
         }
 
+        // AF-UI2-C3 (AFUI-19 / INT-9): eframe 0.37 delivers OS drops on the
+        // input stream; stat the paths at the event boundary
+        let dropped: Vec<DropFile> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| {
+                    let p = f.path().to_path_buf();
+                    DropFile {
+                        is_dir: p.is_dir(),
+                        path: Some(p),
+                    }
+                })
+                .filter(|d| d.path.as_ref().is_some_and(|p| !p.as_os_str().is_empty()))
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.on_drop_files(dropped);
+        }
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
             self.window_size = Some(rect.size());
         }
@@ -5324,5 +5465,78 @@ mod af_ui2c3_restart_paths_tests {
         // the re-arm rule: a new swap re-shows the banner
         b.on_self_update_done("Updated to 0.5.0. The new version starts on the next launch.");
         assert!(b.visible(), "the re-arm rule keeps shipping");
+    }
+}
+
+// AF-UI2-C3 (AFUI-19 / INT-9): drag & drop. Folders and zips dropped on
+// the window (eframe 0.37 delivers these natively) get an overlay
+// confirm: scan-folder / install-zip, latest drop wins, ignored while a
+// modal owns the screen. The gates below fail at C2.
+#[cfg(test)]
+mod af_ui2c3_drop_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn drops_classify_by_their_kind() {
+        assert_eq!(
+            classify_drop("/home/wow/AddOns", true).unwrap(),
+            DropIntent::ScanFolder(PathBuf::from("/home/wow/AddOns"))
+        );
+        assert_eq!(
+            classify_drop("/tmp/bags.zip", false).unwrap(),
+            DropIntent::InstallZip(PathBuf::from("/tmp/bags.zip"))
+        );
+        // the extension is case-insensitive
+        assert!(matches!(
+            classify_drop("/tmp/Bags.ZIP", false),
+            Some(DropIntent::InstallZip(_))
+        ));
+        // a directory wins over a name; anything else is ignored
+        assert_eq!(classify_drop("/tmp/notes.txt", false), None);
+        assert!(matches!(
+            classify_drop("/tmp/stash.zip", true),
+            Some(DropIntent::ScanFolder(_))
+        ));
+    }
+
+    #[test]
+    fn the_latest_drop_wins_and_modals_own_the_screen() {
+        let mut app = AppGui::test_view();
+        app.on_drop_files(vec![
+            DropFile {
+                path: Some(PathBuf::from("/a/one.zip")),
+                is_dir: false,
+            },
+            DropFile {
+                path: Some(PathBuf::from("/b/two.zip")),
+                is_dir: false,
+            },
+        ]);
+        assert_eq!(
+            app.drop_pending.clone().unwrap(),
+            DropIntent::InstallZip(PathBuf::from("/b/two.zip")),
+            "latest wins (a stale confirm naming a file the user dropped past is worse)"
+        );
+        // a modal open: the drop is ignored (the modal owns the screen)
+        let mut modal = AppGui::test_view();
+        modal.remove_dialog = Some(RemoveDialog::single("k", "N"));
+        modal.on_drop_files(vec![DropFile {
+            path: Some(PathBuf::from("/c/three.zip")),
+            is_dir: false,
+        }]);
+        assert_eq!(modal.drop_pending, None, "ignored while a modal is open");
+    }
+
+    #[test]
+    fn the_confirm_modal_names_the_action_in_words() {
+        let z = DropIntent::InstallZip(PathBuf::from("/tmp/bags.zip"));
+        let t = drop_confirm_text(&z);
+        assert!(t.contains("bags.zip"), "{t}");
+        assert!(t.contains("Install"), "{t}");
+        let d = DropIntent::ScanFolder(PathBuf::from("/home/wow/AddOns"));
+        let t = drop_confirm_text(&d);
+        assert!(t.contains("AddOns"), "{t}");
+        assert!(t.contains("scan"), "{t}");
     }
 }
