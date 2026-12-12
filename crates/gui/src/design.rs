@@ -119,6 +119,10 @@ pub mod col {
     /// AF-UI2-C3 (AFUI-18 / F-06): the 3 px progress rail in the existing
     /// enrichment cluster (no new reserved width: ENRICH_CLUSTER_W stays)
     pub const RAIL_H: f32 = 3.0;
+    /// AF-UI2-P1 (P1-2): the persistent flow-banner dismiss target - the
+    /// full 24x24 press target that must stay inside the panel at the 820
+    /// fill-contract floor (the unbounded banner label used to push it out)
+    pub const BANNER_DISMISS_W: f32 = 24.0;
     /// AF-UI2-C3 (AFUI-17): the Compact density's Actions floor - the
     /// `\u{22ef}` menu funds the chip widening (F-04: 305 -> 220)
     pub const ACTIONS_COMPACT: f32 = 220.0;

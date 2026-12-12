@@ -1979,6 +1979,46 @@ pub fn delimiter_ellipsis(s: &str, max_chars: usize) -> String {
     format!("{head_str}\u{2026}{tail_str}")
 }
 
+/// AF-UI2-P1 (P1-2): the flow-banner truncation model (R-1's measured text
+/// budget, the banner site). The label renders `! {msg}` in the STRONG body
+/// face; the headless width probe (the `CHAR_W_SMALL` pattern, calibrated to
+/// the strong-body face) derives the character budget from the pixel budget,
+/// and the cut lands on a delimiter boundary (the R-1 `delimiter_ellipsis`
+/// family, so a version-shaped tail stays a tail).
+pub const BANNER_CHAR_W: f32 = 7.6;
+
+/// The banner label's measured char advance (the strong-body face at the
+/// zoom scale - the probe the budget is defined against).
+pub fn banner_char_w(scale: f32) -> f32 {
+    (BANNER_CHAR_W * crate::design::r#type::BODY_PT / crate::design::r#type::SMALL_PT
+        * row_height_at(1.0, scale))
+    .max(1.0)
+}
+
+/// P1-2: the banner label's pixel budget: the space left in the status line
+/// after the clusters on its left and the dismiss target on its right, less
+/// the two item-spacing gaps that separate them (panel width is what egui
+/// reports as available once the left clusters are laid out).
+pub fn banner_budget_px(left_avail: f32) -> f32 {
+    (left_avail - crate::design::col::BANNER_DISMISS_W - 2.0 * crate::design::space::M).max(0.0)
+}
+
+/// P1-2: the truncated banner label. Budget in px (scale-carrying, like
+/// every R-1 budget); under budget the message is verbatim, over it the
+/// delimiter ellipsis cuts and the FULL text rides the tooltip.
+pub fn banner_label(msg: &str, budget_px: f32, scale: f32) -> String {
+    let max_chars = (budget_px / banner_char_w(scale)).floor() as usize;
+    let cut = delimiter_ellipsis(msg, max_chars);
+    // the delimiter rule walks to a real boundary - which can overshoot the
+    // budget (the version cells have column slack; the banner does not: the
+    // overshoot IS the clip). Budget first, boundary second (never worse).
+    if cut.chars().count() <= max_chars.max(3) {
+        cut
+    } else {
+        middle_ellipsis(msg, max_chars.max(3))
+    }
+}
+
 /// AF-UI2-C3 (F-10, closes ARC-6 V7): version DISPLAY normalization -
 /// a leading `v`/`V` is stripped for display only (installed + available
 /// cells; tooltips and a11y keep the RAW string). `844`-style ids render
@@ -5087,5 +5127,86 @@ mod af_ui2p1_store_guard_tests {
     fn ui_dark_button() -> ButtonSpec {
         // the spec the Clear-filter render site paints from
         primary_spec(true)
+    }
+}
+
+// AF-UI2-P1 (P1-2): the flow banner clipped at the window floor - the tail
+// (`...results are partial`) touched the panel edge cut mid-glyph at 1080 pt,
+// and at 820 pt the dismiss cross was pushed out of the panel (unreachable).
+// The label is now budgeted (panel - left clusters - dismiss - 2x space::M)
+// and cut with the R-1 delimiter ellipsis (the version-cell family: a
+// delimiter boundary, never a mid-glyph slice); the full text rides the
+// AFUI-22 tooltip.
+#[cfg(test)]
+mod af_ui2p1_banner_tests {
+    use super::*;
+
+    // the reproduced message (the ARC-63 review's banner, verbatim)
+    const MSG: &str = "Update of Details-Epic failed: connection reset - results are partial";
+
+    /// The label's headless pixel width at scale 1 (the probe model the
+    /// budget is defined against: the strong-body char advance).
+    fn label_px(s: &str) -> f32 {
+        s.chars().count() as f32 * banner_char_w(1.0)
+    }
+
+    #[test]
+    fn the_budget_funds_the_dismiss_target_and_the_two_gaps() {
+        // panel - dismiss - 2x space::M: the ✕ keeps its full 24x24 target
+        assert_eq!(banner_budget_px(1080.0 - 300.0), 780.0 - 24.0 - 12.0);
+        assert_eq!(
+            banner_budget_px(crate::design::col::BANNER_DISMISS_W + 2.0 * crate::design::space::M),
+            0.0
+        );
+        assert_eq!(banner_budget_px(36.0), 0.0, "never negative");
+    }
+
+    #[test]
+    fn the_banner_label_never_outgrows_its_budget() {
+        // the reproduced frames: 1080 (the mid-glyph tail) and the 820 pt
+        // floor (the unreachable cross) - the label + `! ` prefix + dismiss
+        // + gaps must fit inside the panel at every width down the matrix
+        for panel in [820.0, 900.0, 1000.0, 1080.0, 1360.0, 2000.0] {
+            // the left clusters (footer counts + freshness + separator)
+            // at their widest realistic share; the banner gets the rest
+            let budget = banner_budget_px(panel * 0.45) - 2.0 * BANNER_CHAR_W;
+            let shown = banner_label(MSG, budget, 1.0);
+            let used = label_px(&shown) + 2.0 * banner_char_w(1.0);
+            assert!(
+                used <= panel * 0.45,
+                "panel {panel}: label {used} px past the {budget:.0} px budget ({shown:?})"
+            );
+            // verbatim when the BUDGET holds the whole message (the
+            // delimiter cut may render shorter - budget, not rendering)
+            let fits = (budget / banner_char_w(1.0)).floor() as usize >= MSG.chars().count();
+            if fits {
+                assert_eq!(shown, MSG, "room to spare: the copy is verbatim");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cut_lands_on_the_r1_delimiter_family() {
+        // a budget that forces a cut: the ellipsis carries a real tail
+        // (the delimiter rule), never the mid-glyph slice that touched the
+        // panel edge
+        let shown = banner_label(MSG, 200.0, 1.0);
+        assert!(shown.contains('\u{2026}'), "{shown:?}");
+        assert!(label_px(&shown) <= 200.0, "{shown:?}");
+        // the tail is whole words (a boundary cut): not a mid-word slice
+        let tail = shown.split('\u{2026}').next_back().unwrap();
+        assert!(
+            MSG.ends_with(tail),
+            "the tail is the real tail of the message: {tail:?} of {MSG:?}"
+        );
+        // short messages: verbatim, no ellipsis
+        assert_eq!(banner_label("nope", 999.0, 1.0), "nope");
+        // the scale carries the budget (the R-1 rule: zoom grows the glyphs)
+        let s1 = banner_label(MSG, 200.0, 1.0);
+        let s2 = banner_label(MSG, 200.0, 2.0);
+        assert!(
+            s2.chars().count() < s1.chars().count(),
+            "zoomed glyphs fit fewer chars in the same px budget"
+        );
     }
 }

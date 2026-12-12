@@ -2600,9 +2600,20 @@ impl AppGui {
             // no live regions: focus-on-fire is the screen-reader
             // announcement, the cross is the dismissal.
             if let Some(msg) = self.flow_banner.clone() {
+                // AF-UI2-P1 (P1-2): the banner label is BUDGETED, never
+                // unbounded - the tail used to touch the panel edge cut
+                // mid-glyph at 1080 and at 820 the dismiss cross was pushed
+                // out of the panel entirely. Budget: the space left after the
+                // left clusters, less the dismiss target and the two gaps;
+                // the cut is the R-1 delimiter ellipsis; the FULL text rides
+                // the AFUI-22 tooltip. Copy unchanged.
+                let scale = self.cfg.ui.scale;
+                let budget = tabs::banner_budget_px(ui.available_width())
+                    - 2.0 * tabs::banner_char_w(scale); // the `! ` prefix
+                let shown = tabs::banner_label(&msg, budget.max(0.0), scale);
                 let resp = ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("! {msg}"))
+                        egui::RichText::new(format!("! {shown}"))
                             .color(tabs::tone(ui, tabs::Tone::Bad))
                             .strong(),
                     )
@@ -2614,11 +2625,21 @@ impl AppGui {
                     true,
                     format!("failure: {msg}"),
                 );
+                resp.clone()
+                    .on_hover_text(crate::design::tip("Failure", &msg));
                 if self.flow_banner_focus {
                     resp.request_focus();
                     self.flow_banner_focus = false;
                 }
-                let dismiss = ui.small_button("\u{2715}");
+                // P1-2: the full 24x24 press target (the small button's
+                // ~21 px floor; the target, not the glyph, is the contract)
+                let dismiss = ui.add_sized(
+                    [
+                        crate::design::col::BANNER_DISMISS_W,
+                        crate::design::col::BANNER_DISMISS_W,
+                    ],
+                    egui::Button::new("\u{2715}"),
+                );
                 tabs::set_a11y_label(
                     &dismiss,
                     egui::Role::Button,
