@@ -862,7 +862,7 @@ impl Worker {
         // point, exactly once per scan.
         self.save_state_full();
         self.log(format!(
-            "{local_count} addons listed from disk; resolving sources in the background"
+            "Listed {local_count} addons from disk; identifying sources in the background"
         ));
         Some(folders)
     }
@@ -2035,7 +2035,7 @@ fn phase_str(p: &InstallProgress) -> &'static str {
     match p {
         InstallProgress::Extracting => "extract",
         InstallProgress::BackingUp => "backup",
-        InstallProgress::Swapping => "install",
+        InstallProgress::Swapping => "swapping",
         InstallProgress::Done => "done",
         InstallProgress::Downloading { .. } => "download",
     }

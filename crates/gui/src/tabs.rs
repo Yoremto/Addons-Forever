@@ -18,6 +18,33 @@ pub const ART_EMPTY_DISCOVER: &[u8] = include_bytes!("../../../assets/empty-disc
 pub const ART_EMPTY_LOG: &[u8] = include_bytes!("../../../assets/empty-log.png");
 pub const ART_BADGE_UPDATE: &[u8] = include_bytes!("../../../assets/badge-update.png");
 
+/// AF-UI2-C2 (AFUI-13): the header select-all label (lead call D2: "Sel" ->
+/// "All" - a word that names the action, not a truncation).
+pub const SELECT_ALL_LABEL: &str = "All";
+/// AF-UI2-C2 (AFUI-13): the row changelog button ("Log" collided with the
+/// Log tab; the window keeps the "Changelog:" title).
+pub const NOTES_BUTTON_LABEL: &str = "Notes";
+pub const NOTES_BUTTON_HOVER: &str = "Release notes";
+/// AF-UI2-C2 (AFUI-13): the visible unknown-version word = the a11y word.
+pub const UNKNOWN_VERSION_LABEL: &str = "unknown";
+
+/// AF-UI2-C2 (AFUI-13): the Actions cell's busy text - the canonical phase
+/// word (INT-8) + percent, with the ellipsis when the fraction is unknown.
+pub fn busy_cell_text(phase: &str, frac: f32) -> String {
+    let label = crate::rowstate::phase_label(phase);
+    if frac > 0.0 {
+        format!("{label} {:.0}%", frac * 100.0)
+    } else {
+        format!("{label}\u{2026}")
+    }
+}
+
+/// AF-UI2-C2 (AFUI-13): the row spinner's a11y label - the canonical phase
+/// word (was the raw internal key: `working: resolving`).
+pub fn spinner_a11y_label(phase: &str) -> String {
+    format!("working: {}", crate::rowstate::phase_label(phase))
+}
+
 pub fn art(
     bytes: &'static [u8],
     uri: &'static str,
@@ -205,7 +232,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             est_text_w(
                 ui,
                 &middle_ellipsis(
-                    a.installed_version.as_deref().unwrap_or("-"),
+                    a.installed_version
+                        .as_deref()
+                        .unwrap_or(UNKNOWN_VERSION_LABEL),
                     VERSION_MAX_CHARS,
                 ),
                 true,
@@ -267,7 +296,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{} selected", sel_keys.len()));
             if ui
-                .button("Check updates for selection")
+                .button("Check selection")
                 .on_hover_text("Check for updates of the selected addons only")
                 .clicked()
             {
@@ -296,7 +325,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             }
             if ui
                 .button(format!("Remove ({})", sel_keys.len()))
-                .on_hover_text("Uninstall the selected addons (asks for confirmation)")
+                .on_hover_text("Remove the selected addons (asks first)")
                 .clicked()
             {
                 crate::app::open_remove_dialog(
@@ -337,10 +366,12 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // tri-state: checked = all visible selected, indeterminate
                 // (dash) = partial. A click on the dash selects all.
                 let mut checked = tri == Some(true);
-                let resp =
-                    ui.add(egui::Checkbox::new(&mut checked, "Sel").indeterminate(tri.is_none()));
-                // AF-P3-b spec 3: "Sel" is the visible label; the a11y name
-                // spells out the action.
+                let resp = ui.add(
+                    egui::Checkbox::new(&mut checked, SELECT_ALL_LABEL)
+                        .indeterminate(tri.is_none()),
+                );
+                // AF-UI2-C2 (AFUI-13, lead call D2): "Sel" -> "All"; the
+                // a11y name spells out the action.
                 set_a11y_label(
                     &resp,
                     egui::Role::CheckBox,
@@ -459,7 +490,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                     &sp,
                                     egui::Role::Status,
                                     true,
-                                    format!("working: {phase}"),
+                                    spinner_a11y_label(phase),
                                 );
                             }
                             Some(RowStatus::Done { text, .. }) => {
@@ -537,7 +568,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 });
 
                 row.col(|ui| {
-                    let v = a.installed_version.clone().unwrap_or_else(|| "-".into());
+                    let v = a
+                        .installed_version
+                        .clone()
+                        .unwrap_or_else(|| UNKNOWN_VERSION_LABEL.into());
                     // AF-UX3b spec 6: middle-ellipsis, never a hard wrap
                     let v = middle_ellipsis(&v, VERSION_MAX_CHARS);
                     ui.add(
@@ -605,11 +639,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     if let Some((phase, frac)) = busy.get(&a.key) {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            let txt = if *frac > 0.0 {
-                                format!("{phase} {:.0}%", frac * 100.0)
-                            } else {
-                                phase.clone()
-                            };
+                            let txt = busy_cell_text(phase, *frac);
                             // AF-UX3b spec 7: truncate, never wrap/clip: long
                             // phase text used to push the row's widgets out of
                             // the fixed Actions column during downloads.
@@ -639,7 +669,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                             app.applying.start(1);
                             cmds.push(Cmd::ApplyKey(a.key.clone()));
                         }
-                        if ui.small_button("Log").on_hover_text("Changelog").clicked() {
+                        if ui
+                            .small_button(NOTES_BUTTON_LABEL)
+                            .on_hover_text(NOTES_BUTTON_HOVER)
+                            .clicked()
+                        {
                             cmds.push(Cmd::Changelog { key: a.key.clone() });
                         }
                         // AF-UX3b spec 5: per-row trace, openable from the row
@@ -668,7 +702,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                         if ui
                             .small_button("Remove")
-                            .on_hover_text("Uninstall")
+                            .on_hover_text("Remove this addon (asks first)")
                             .clicked()
                         {
                             acts.push(Act::ConfirmUninstall(a.key.clone(), a.name.clone()));
@@ -851,7 +885,14 @@ pub fn toolbar_reserve_h_at(panel_w: f32, scale: f32) -> f32 {
 /// the Stop button next to it stays inside the panel at the minimum window size
 /// (AF-UX3b spec 7 fill contract).
 pub fn enrich_progress_text(done: usize, total: usize) -> String {
-    format!("Enriching {} / {}", done.min(total), total)
+    // AF-UI2-C2 (AFUI-13): the map word ("Enriching" was one of EIGHT
+    // surface names for this phase)
+    format!(
+        "{} {} / {}",
+        crate::rowstate::phase_label("enriching"),
+        done.min(total),
+        total
+    )
 }
 
 /// AF-PERF Phase 3: reserved width of the enrichment cluster (progress label +
@@ -1714,7 +1755,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
                                         if *frac > 0.0 {
-                                            ui.weak(format!("{phase} {:.0}%", frac * 100.0));
+                                            ui.weak(busy_cell_text(phase, *frac));
                                         } else {
                                             ui.weak(phase.clone());
                                         }
@@ -1829,7 +1870,9 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 let browse_open =
                     app.dialog_open.as_ref() == Some(&DialogPurpose::BrowseAddonsDir);
                 let can_pick = app.dialog_open.is_none();
-                let browse_lbl = if browse_open { "Browse\u{2026}" } else { "Browse..." };
+                // AF-UI2-C2 (AFUI-13): one ellipsis glyph; the open state
+                // keeps its visible cue (the idle label needs none)
+                let browse_lbl = if browse_open { "Browse\u{2026}" } else { "Browse" };
                 let browse = ui.add_enabled(can_pick, egui::Button::new(browse_lbl));
                 set_a11y_label(&browse, egui::Role::Button, can_pick, "Browse for the AddOns folder".into());
                 if browse.clicked()
@@ -2129,7 +2172,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             });
             ui.label(
                 egui::RichText::new(
-                    "Export writes a JSON manifest of your addons (source, id, name, auto-update flags). \
+                    "Export writes a JSON manifest of your addons (source, id, name). \
                      Import installs each addon from its source, so a fresh setup ends up with the same set.",
                 )
                 .small()
@@ -2200,7 +2243,7 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         let save_lbl = if save_open {
             "Save log\u{2026}"
         } else {
-            "Save log..."
+            "Save log"
         };
         let save = ui.add_enabled(!save_open, egui::Button::new(save_lbl));
         set_a11y_label(
@@ -3018,10 +3061,10 @@ mod af_ux3b_resize_matrix_tests {
             );
         }
         // the label is bounded, so the cluster reserve is a real constant
-        assert_eq!(enrich_progress_text(12, 300), "Enriching 12 / 300");
+        assert_eq!(enrich_progress_text(12, 300), "Identify sources 12 / 300");
         assert_eq!(
             enrich_progress_text(400, 300),
-            "Enriching 300 / 300",
+            "Identify sources 300 / 300",
             "done is capped to total"
         );
     }
@@ -3617,5 +3660,51 @@ mod af_ui2c1_row_layout_tests {
             ellipsized_version_w(1.0) <= 200.0,
             "the version floor exploded"
         );
+    }
+}
+
+// AF-UI2-C2 (AFUI-13): vocabulary sweep gates (row/action-cell strings).
+#[cfg(test)]
+mod af_ui2c2_vocab_tests {
+    use super::{busy_cell_text, enrich_progress_text, spinner_a11y_label};
+
+    #[test]
+    fn the_actions_cell_reads_the_canonical_phase() {
+        assert_eq!(busy_cell_text("download", 0.42), "download 42%");
+        // INT-8: the swap phase is `swapping`, never a second `install`
+        assert_eq!(busy_cell_text("swapping", 0.0), "swapping\u{2026}");
+        assert_eq!(busy_cell_text("enriching", 0.0), "Identify sources\u{2026}");
+    }
+
+    #[test]
+    fn the_spinner_a11y_names_the_phase_canonically() {
+        assert_eq!(spinner_a11y_label("enriching"), "working: Identify sources");
+        assert_eq!(spinner_a11y_label("download"), "working: download");
+    }
+
+    #[test]
+    fn the_header_cluster_uses_the_map_words() {
+        // AFUI-2 renders from the phase; AFUI-13 sets the words
+        assert_eq!(enrich_progress_text(12, 300), "Identify sources 12 / 300");
+        assert_eq!(enrich_progress_text(0, 0), "Identify sources 0 / 0");
+    }
+
+    #[test]
+    fn the_header_select_all_is_all() {
+        // lead call D2: "Sel" -> "All"
+        assert_eq!(super::SELECT_ALL_LABEL, "All");
+    }
+
+    #[test]
+    fn the_notes_button_replaces_the_row_log_collision() {
+        // UX §3: row action "Log" -> "Notes" (the tab keeps "Log")
+        assert_eq!(super::NOTES_BUTTON_LABEL, "Notes");
+        assert_eq!(super::NOTES_BUTTON_HOVER, "Release notes");
+    }
+
+    #[test]
+    fn the_unknown_version_reads_unknown() {
+        // visible `unknown` = the a11y word (row_a11y_text)
+        assert_eq!(super::UNKNOWN_VERSION_LABEL, "unknown");
     }
 }

@@ -31,7 +31,7 @@ mod imp {
             let menu = Menu::new();
             let item_show =
                 MenuItem::new(format!("Open Addons Forever ({app_version})"), true, None);
-            let item_check = MenuItem::new("Check for updates", true, None);
+            let item_check = MenuItem::new("Check updates", true, None);
             let sep = PredefinedMenuItem::separator();
             let item_quit = MenuItem::new("Quit", true, None);
             menu.append(&item_show).map_err(|e| e.to_string())?;

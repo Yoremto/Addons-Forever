@@ -138,8 +138,9 @@ pub struct Job {
 pub struct EnrichUi {
     /// a background enrichment/check job is visible (header + Stop + spinner)
     pub running: bool,
-    /// rows are in the `resolving` phase (provider scan)
-    pub resolving: bool,
+    /// rows are in the `enriching` phase (provider scan; AFUI-13 renamed
+    /// the internal key `resolving` - one key, one word)
+    pub enriching: bool,
     /// rows are in the `checking` phase (update check)
     pub checking: bool,
     /// resolved / total counters from the progress events (the `x/N`)
@@ -152,36 +153,36 @@ pub struct EnrichUi {
 }
 
 impl EnrichUi {
-    /// Provider-enrichment progress: the header shows `Enriching addons... x/N`
-    /// and the rows enter `Running{resolving}`. A Stop (settled) resets to idle.
+    /// Provider-enrichment progress: the header shows `Identify sources x/N`
+    /// and the rows enter `Running{enriching}`. A Stop (settled) resets to idle.
     pub fn on_enrich_progress(&mut self, done: usize, total: usize) {
         if !self.running {
             self.settled = false;
         }
         self.running = true;
-        self.resolving = true;
+        self.enriching = true;
         self.checking = false;
         self.done = done;
         self.total = total;
-        self.label = "Enriching addons";
+        self.label = "Identify sources";
     }
 
     /// The check pass (per addon): `Running{checking}`, the same `x/N` counters.
     pub fn on_check_progress(&mut self, done: usize, total: usize) {
         self.running = true;
-        self.resolving = false;
+        self.enriching = false;
         self.checking = true;
         self.done = done;
         self.total = total;
-        self.label = "Checking for updates";
+        self.label = "Check updates";
     }
 
-    /// The job finished cleanly. The rows settle: `resolving`/`checking`
+    /// The job finished cleanly. The rows settle: `enriching`/`checking`
     /// badges end; a row that resolved shows a self-dismissing Done (driven by
     /// the worker's state emit). Not a Stop, so `settled` stays false.
     pub fn finish(&mut self) {
         self.running = false;
-        self.resolving = false;
+        self.enriching = false;
         self.checking = false;
     }
 
@@ -198,7 +199,13 @@ impl EnrichUi {
         // ran (`label` was ignored).
         self.running.then(|| {
             if self.checking {
-                format!("Checking {} / {}", self.done.min(self.total), self.total)
+                // AFUI-13: the map word (was `Checking x / y`)
+                format!(
+                    "{} {} / {}",
+                    crate::rowstate::phase_label("checking"),
+                    self.done.min(self.total),
+                    self.total
+                )
             } else {
                 crate::tabs::enrich_progress_text(self.done, self.total)
             }
@@ -1253,7 +1260,7 @@ impl AppGui {
             Ev::EnrichProgress { phase, done, total } => {
                 // AF-PERF Phase 3: the provider pass is a visible, cancellable
                 // background job - header `Enriching addons... done/total` +
-                // spinner + Stop, rows Running{resolving}.
+                // spinner + Stop, rows Running{enriching}.
                 let frac = done as f32 / total.max(1) as f32;
                 self.enriching = true;
                 self.enrich_done = done;
@@ -1266,12 +1273,12 @@ impl AppGui {
                 (self.scanning, self.checking) =
                     enrich_progress_phase(self.scanning, self.checking);
                 self.job = Some(Job {
-                    label: "Enriching addons".into(),
+                    label: crate::rowstate::phase_label("enriching"),
                     phase,
                     addon: String::new(),
                     frac: Some(frac),
                 });
-                self.mark_rows_running("resolving", frac);
+                self.mark_rows_running("enriching", frac);
             }
             Ev::EnrichDone {
                 resolved,
@@ -1285,7 +1292,7 @@ impl AppGui {
                 self.job = None;
                 // rows settle: resolving badges end (failures persist); a row the
                 // enrichment resolved gets a self-dismissing Done badge.
-                self.rows.clear_running_with_phase_prefix("resolving");
+                self.rows.clear_running_with_phase_prefix("enriching");
                 self.push_log(format!(
                     "Sources: {resolved} resolved, {unresolved} unmanaged"
                 ));
@@ -1305,7 +1312,7 @@ impl AppGui {
                 self.enrich.on_check_progress(done, total);
                 self.mark_row_checking(&name, done as f32 / total.max(1) as f32);
                 self.job = Some(Job {
-                    label: "Checking for updates".into(),
+                    label: crate::rowstate::phase_label("checking"),
                     phase: name,
                     addon: String::new(),
                     frac: Some(done as f32 / total.max(1) as f32),
@@ -1357,13 +1364,13 @@ impl AppGui {
                         .collect::<Vec<_>>()
                         .join(", ");
                     self.push_log(format!(
-                        "Check: {} source(s) failed ({labels}); showing cached data",
-                        failed.len()
+                        "Check: {} failed ({labels}); showing cached data",
+                        crate::design::plural(failed.len(), "source")
                     ));
                 } else if scoped.is_some() {
                     self.push_log(format!(
-                        "Check (selection): {} update(s) available",
-                        updates.len()
+                        "Check (selection): {} available",
+                        crate::design::plural(updates.len(), "update")
                     ));
                 } else if updates.is_empty() {
                     self.push_log("Check: all addons are up to date");
@@ -1777,7 +1784,7 @@ impl AppGui {
             ui.add_sized(
                 [fw, ch],
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("filter addons...")
+                    .hint_text("filter addons\u{2026}")
                     .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
             );
             let clear = ui.button("✕");
@@ -1831,7 +1838,7 @@ impl AppGui {
             ui.label(format!("{} addon{}", addons_n, if addons_n == 1 { "" } else { "s" }));
             if upd_n > 0 {
                 ui.add(crate::tabs::art(crate::tabs::ART_BADGE_UPDATE, "bytes://badge-update.png", 16.0, 16.0));
-                ui.strong(format!("{upd_n} update(s)"));
+                ui.strong(crate::design::plural(upd_n, "update"));
             } else if self.check_clean && last.is_some() {
                 ui.weak("up to date");
             } else if last.is_some() {
@@ -1876,7 +1883,9 @@ impl AppGui {
                     ui.strong(j.addon);
                 }
                 ui.label(j.label);
-                ui.label(egui::RichText::new(&j.phase).weak().small());
+                ui.label(
+                    egui::RichText::new(crate::rowstate::phase_label(&j.phase)).weak().small(),
+                );
                 match j.frac {
                     Some(f) => {
                         let bar = ui.add(
@@ -1968,7 +1977,10 @@ impl AppGui {
                 if rep.failed > 0 {
                     let n = self.rows.unacknowledged_failures();
                     if n > 0 {
-                        ui.weak(format!("{n} row failure(s) - see the row icons"));
+                        ui.weak(format!(
+                        "{} - see the row icons",
+                        crate::design::plural(n, "row failure")
+                    ));
                     }
                 }
                 let dismiss = ui.small_button("✕");
@@ -2419,16 +2431,16 @@ impl AppGui {
                             egui::RichText::new(format!("Last failure: {text}")).strong(),
                         );
                         if !*acknowledged {
-                            if ui.button("Acknowledge").clicked() {
+                            if ui.button("Mark resolved").clicked() {
                                 ack = true;
                             }
                         } else {
-                            ui.weak("acknowledged");
+                            ui.weak("resolved");
                         }
                         ui.separator();
                     }
                     ui.horizontal(|ui| {
-                        ui.weak(format!("{} log line(s)", lines.len()));
+                        ui.weak(crate::design::plural(lines.len(), "log line"));
                         if ui.button("Copy trace").clicked() {
                             ui.ctx().copy_text(lines.join("\n"));
                         }
@@ -2985,7 +2997,7 @@ mod ux3b_app_tests {
         });
         assert_eq!(
             banner.as_ref().map(|b| b.summary()),
-            Some("Update all: 4 addon(s) updated".to_string())
+            Some("Update all: 4 addons updated".to_string())
         );
         banner = Some(ApplyReport {
             total: 4,
@@ -3033,7 +3045,7 @@ mod enrich_ui_tests {
 
     fn seed_rows(rows: &mut RowStates, n: usize) {
         for i in 0..n {
-            rows.running(&format!("curse:{i}"), "resolving", 0.0);
+            rows.running(&format!("curse:{i}"), "enriching", 0.0);
         }
     }
 
@@ -3048,24 +3060,24 @@ mod enrich_ui_tests {
         rows.clear(); // fresh install: rows exist in the list, no badges yet
         assert!(!ui.running);
         assert_eq!(ui.header_text(), None);
-        // running: EnrichProgress marks every row resolving + header x/N.
+        // running: EnrichProgress marks every row enriching + header x/N.
         ui.on_enrich_progress(1, 3);
-        assert!(ui.running && ui.resolving);
-        assert_eq!(ui.header_text().as_deref(), Some("Enriching 1 / 3"));
+        assert!(ui.running && ui.enriching);
+        assert_eq!(ui.header_text().as_deref(), Some("Identify sources 1 / 3"));
         seed_rows(&mut rows, 3);
         for i in 0..3 {
             assert!(matches!(rows.badge(&format!("curse:{i}"), 0.0),
-                Some(RowStatus::Running { phase, .. }) if phase == "resolving"));
+                Some(RowStatus::Running { phase, .. }) if phase == "enriching"));
         }
-        // done: EnrichDone settles the header; the resolving badges end.
+        // done: EnrichDone settles the header; the enriching badges end.
         ui.on_enrich_progress(3, 3);
         ui.finish();
-        rows.clear_running_with_phase_prefix("resolving");
+        rows.clear_running_with_phase_prefix("enriching");
         assert!(!ui.running);
         assert_eq!(ui.header_text(), None);
         assert!(
             rows.get("curse:0").is_none(),
-            "resolving badge cleared, no failure left"
+            "enriching badge cleared, no failure left"
         );
     }
 
@@ -3078,7 +3090,7 @@ mod enrich_ui_tests {
         // the provider behind curse:1 fails -> RowFailed carries the text.
         ui.on_enrich_progress(2, 2);
         ui.finish();
-        rows.clear_running_with_phase_prefix("resolving");
+        rows.clear_running_with_phase_prefix("enriching");
         rows.failed("curse:1", "curseforge: timeout", 5.0);
         assert_eq!(rows.unacknowledged_failures(), 1);
         // a persistent failure outlives the 8s Done horizon (never self-dismiss)
@@ -3098,10 +3110,10 @@ mod enrich_ui_tests {
         ui.on_enrich_progress(4, 40);
         seed_rows(&mut rows, 40);
         assert!(ui.running);
-        // Stop: the job settles (idle), rows cleared of resolving badges, no
+        // Stop: the job settles (idle), rows cleared of enriching badges, no
         // unacknowledged failure is created by the stop.
         ui.settle();
-        rows.clear_running_with_phase_prefix("resolving");
+        rows.clear_running_with_phase_prefix("enriching");
         assert!(!ui.running);
         assert!(ui.settled);
         assert_eq!(ui.header_text(), None);
@@ -3115,14 +3127,17 @@ mod enrich_ui_tests {
         ui.on_enrich_progress(12, 300);
         assert_eq!(ui.done, 12);
         assert_eq!(ui.total, 300);
-        assert_eq!(ui.header_text().as_deref(), Some("Enriching 12 / 300"));
+        assert_eq!(
+            ui.header_text().as_deref(),
+            Some("Identify sources 12 / 300")
+        );
         ui.on_check_progress(300, 300);
         assert!(ui.checking);
         // AF-UI2-C1 (AFUI-2): DELIBERATE change of a pinned assertion.
         // The header used to ignore its own `label` and print `Enriching
         // 300 / 300` while the auto-chained check ran; the check phase now
         // renders truthfully as "Checking 300 / 300".
-        assert_eq!(ui.header_text().as_deref(), Some("Checking 300 / 300"));
+        assert_eq!(ui.header_text().as_deref(), Some("Check updates 300 / 300"));
         ui.finish();
         assert!(!ui.checking);
     }
@@ -3133,11 +3148,14 @@ mod enrich_ui_tests {
     fn header_renders_from_the_phase_label() {
         let mut ui = EnrichUi::default();
         ui.on_enrich_progress(12, 300);
-        assert_eq!(ui.header_text().as_deref(), Some("Enriching 12 / 300"));
+        assert_eq!(
+            ui.header_text().as_deref(),
+            Some("Identify sources 12 / 300")
+        );
         ui.on_check_progress(4, 40);
-        assert_eq!(ui.header_text().as_deref(), Some("Checking 4 / 40"));
+        assert_eq!(ui.header_text().as_deref(), Some("Check updates 4 / 40"));
         ui.on_enrich_progress(5, 40);
-        assert_eq!(ui.header_text().as_deref(), Some("Enriching 5 / 40"));
+        assert_eq!(ui.header_text().as_deref(), Some("Identify sources 5 / 40"));
     }
 
     /// AF-UI2-C1 (AFUI-2): the phase flags are decoupled - provider

@@ -22,6 +22,24 @@
 
 use std::collections::BTreeMap;
 
+/// AF-UI2-C2 (AFUI-13): the canonical in-progress vocabulary (INT-8 phase
+/// table, UX §3 startup map). The single mapping from internal phase keys to
+/// surface words; every render site goes through it.
+pub fn phase_label(phase: &str) -> String {
+    match phase {
+        "scanning" => "List addons",
+        "enriching" => "Identify sources",
+        "checking" => "Check updates",
+        "download" => "download",
+        "extract" => "extract",
+        "backup" => "backup",
+        "swapping" => "swapping",
+        "done" => "done",
+        other => other,
+    }
+    .to_string()
+}
+
 /// A Done badge fades out this many seconds after the success (spec 5:
 /// the 8s self-dismissing behavior is the right one for successes; it is
 /// explicitly NOT applied to failures).
@@ -210,11 +228,15 @@ impl ApplyReport {
                 self.total
             )
         } else if self.failed == 0 {
-            format!("Update all: {} addon(s) updated", self.updated)
+            format!(
+                "Update all: {} updated",
+                crate::design::plural(self.updated, "addon")
+            )
         } else {
             format!(
                 "Update all: {} updated, {} failed",
-                self.updated, self.failed
+                crate::design::plural(self.updated, "addon"),
+                self.failed
             )
         }
     }
@@ -359,7 +381,7 @@ mod tests {
             stopped: false,
         };
         assert!(clean.is_clean());
-        assert_eq!(clean.summary(), "Update all: 5 addon(s) updated");
+        assert_eq!(clean.summary(), "Update all: 5 addons updated");
         let partial = ApplyReport {
             total: 5,
             updated: 4,
@@ -367,14 +389,17 @@ mod tests {
             stopped: false,
         };
         assert!(!partial.is_clean());
-        assert_eq!(partial.summary(), "Update all: 4 updated, 1 failed");
+        assert_eq!(partial.summary(), "Update all: 4 addons updated, 1 failed");
         let hard_fail = ApplyReport {
             total: 3,
             updated: 0,
             failed: 3,
             stopped: false,
         };
-        assert_eq!(hard_fail.summary(), "Update all: 0 updated, 3 failed");
+        assert_eq!(
+            hard_fail.summary(),
+            "Update all: 0 addons updated, 3 failed"
+        );
     }
 
     #[test]
@@ -415,7 +440,7 @@ mod af_ui2c1_apply_report_tests {
             failed: 0,
             stopped: false,
         };
-        assert_eq!(clean.summary(), "Update all: 4 addon(s) updated");
+        assert_eq!(clean.summary(), "Update all: 4 addons updated");
         assert!(clean.is_clean());
         let partial = ApplyReport {
             total: 4,
@@ -423,6 +448,50 @@ mod af_ui2c1_apply_report_tests {
             failed: 1,
             stopped: false,
         };
-        assert_eq!(partial.summary(), "Update all: 3 updated, 1 failed");
+        assert_eq!(partial.summary(), "Update all: 3 addons updated, 1 failed");
+    }
+}
+
+// AF-UI2-C2 (AFUI-13): the canonical phase vocabulary (INT-8 table + the
+// UX §3 startup map: List addons -> Identify sources -> Check updates).
+// One concept, one word: the internal keys map at the render boundary, the
+// surface words are the app's ONLY phase vocabulary (row a11y, Actions cell,
+// status bar, header cluster).
+#[cfg(test)]
+mod af_ui2c2_vocab_tests {
+    use super::{phase_label, ApplyReport};
+
+    #[test]
+    fn the_canonical_phase_table() {
+        // startup (surface words per the UX §3 map)
+        assert_eq!(phase_label("scanning"), "List addons");
+        assert_eq!(phase_label("enriching"), "Identify sources");
+        assert_eq!(phase_label("checking"), "Check updates");
+        // the install pipeline keeps its short lowercase verbs (INT-8)
+        assert_eq!(phase_label("download"), "download");
+        assert_eq!(phase_label("extract"), "extract");
+        assert_eq!(phase_label("backup"), "backup");
+        // the swap phase is named for what it is (INT-8: was `install`)
+        assert_eq!(phase_label("swapping"), "swapping");
+        // unknown keys pass through (never render empty)
+        assert_eq!(phase_label("zzz"), "zzz");
+    }
+
+    #[test]
+    fn apply_report_uses_real_plurals() {
+        let one = ApplyReport {
+            total: 3,
+            updated: 1,
+            failed: 2,
+            stopped: false,
+        };
+        assert_eq!(one.summary(), "Update all: 1 addon updated, 2 failed");
+        let many = ApplyReport {
+            total: 3,
+            updated: 2,
+            failed: 0,
+            stopped: false,
+        };
+        assert_eq!(many.summary(), "Update all: 2 addons updated");
     }
 }

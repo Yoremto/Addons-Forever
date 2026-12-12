@@ -115,6 +115,16 @@ pub mod r#type {
     pub const HEADING_PT: f32 = 19.0;
 }
 
+/// AF-UI2-C2 (AFUI-13): the real-plural grammar of the UX §3 map — the
+/// app ships "1 update" / "2 updates", never "(s)".
+pub fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
 /// Window chrome: the scale-aware (POINTS) min window and the standard
 /// window sizes. Points, so the OS DPI factor (R-2) never shrinks the app
 /// below the size the resize-matrix measures.
