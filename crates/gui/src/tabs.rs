@@ -28,6 +28,14 @@ pub const NOTES_BUTTON_HOVER: &str = "Release notes";
 /// AF-UI2-C2 (AFUI-13): the visible unknown-version word = the a11y word.
 pub const UNKNOWN_VERSION_LABEL: &str = "unknown";
 
+/// AF-UI2-C2 (AFUI-11): the selected-row tint. Selection's only visible
+/// mark used to be the 16 px checkbox - for a bulk-DESTRUCTIVE list the
+/// row itself carries the state: a cheap paint, theme-derived (the theme's
+/// own selection wash, so it follows both themes and the zoom).
+pub fn selected_row_tint(visuals: &egui::Visuals) -> egui::Color32 {
+    visuals.selection.bg_fill
+}
+
 /// AF-UI2-C2 (AFUI-13): the Actions cell's busy text - the canonical phase
 /// word (INT-8) + percent, with the ellipsis when the fraction is unknown.
 pub fn busy_cell_text(phase: &str, frac: f32) -> String {
@@ -439,6 +447,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // take owned keys, built from the borrow below).
                 let a = rows[row.index()];
                 let has_update = updates.contains(&a.key);
+                // AF-UI2-C2 (AFUI-11): tint the SELECTED row - the native
+                // table selection highlight (theme-derived wash, cells paint
+                // over it). `selected_row_tint` is the paint contract.
+                let selected = app.selection.contains(&a.key);
+                row.set_selected(selected);
                 // AF-P3-b spec 3: the row's accessible name, computed from the
                 // same data the cells render (one source of truth, pure fn).
                 let badge = app.rows.badge(&a.key, now).cloned();
@@ -3700,6 +3713,18 @@ mod af_ui2c2_vocab_tests {
         // UX §3: row action "Log" -> "Notes" (the tab keeps "Log")
         assert_eq!(super::NOTES_BUTTON_LABEL, "Notes");
         assert_eq!(super::NOTES_BUTTON_HOVER, "Release notes");
+    }
+
+    #[test]
+    fn selected_rows_get_a_theme_derived_tint() {
+        // AFUI-11: the row tint is a visible, theme-derived wash (both
+        // themes ship a non-zero selection alpha on weak_bg_fill)
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let tint = super::selected_row_tint(&v);
+            // a real paint: the theme's selection fill, not the panel
+            assert_ne!(tint, v.panel_fill, "the tint must be visible");
+            assert!(tint.a() > 0, "the selection tint must paint");
+        }
     }
 
     #[test]
