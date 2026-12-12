@@ -10,8 +10,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ProviderKind, RemoteMeta};
 use crate::types::Channel;
+use crate::types::{ProviderKind, RemoteMeta};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -21,7 +21,8 @@ pub struct StateStore {
     /// Key: `provider:external_id` (stable across scans).
     pub addons: BTreeMap<String, AddonState>,
     pub last_scan: Option<i64>,
-    /// Free-form: "installed manually" addons from zip URLs the user added.
+    /// Unix seconds of the last completed update check (the periodic scheduler
+    /// computes its next run from this).
     pub last_check: Option<i64>,
 }
 
@@ -81,7 +82,8 @@ impl StateStore {
         let mut map = BTreeMap::new();
         for st in self.addons.values() {
             for f in &st.folders {
-                map.entry(f.to_lowercase()).or_insert_with(|| st.key.clone());
+                map.entry(f.to_lowercase())
+                    .or_insert_with(|| st.key.clone());
             }
         }
         map
@@ -94,14 +96,16 @@ impl StateStore {
         use crate::config::AddonOverride;
         let mut changed = false;
         for a in self.addons.values() {
-            let e = cfg.addons.entry(a.key.clone()).or_insert_with(AddonOverride::default);
+            let e = cfg.addons.entry(a.key.clone()).or_default();
             let next = AddonOverride {
                 provider: Some(a.provider),
                 external_id: Some(a.external_id.clone()),
                 name: Some(a.name.clone()),
                 folders: a.folders.clone(),
                 channel: Some(a.channel),
-                auto_update: Some(a.auto_update),
+                // AF-UX3a: auto-update is a global setting; never persist a
+                // per-addon flag (the loader collapses legacy ones on read).
+                auto_update: None,
                 ignored: Some(a.ignored),
                 pinned: a.manual,
                 installed_file_id: a.installed_file_id.clone(),
@@ -115,7 +119,12 @@ impl StateStore {
         // drop sections for addons no longer in the store (uninstalled,
         // re-keyed sources); they can only reappear via a scan
         let live: std::collections::HashSet<&String> = self.addons.keys().collect();
-        let stale: Vec<String> = cfg.addons.keys().filter(|k| !live.contains(k)).cloned().collect();
+        let stale: Vec<String> = cfg
+            .addons
+            .keys()
+            .filter(|k| !live.contains(k))
+            .cloned()
+            .collect();
         for k in stale {
             cfg.addons.remove(&k);
             changed = true;
@@ -132,8 +141,12 @@ impl StateStore {
     pub fn seed_from_cfg(cfg: &crate::config::AppConfig) -> StateStore {
         let mut store = StateStore::default();
         for ov in cfg.addons.values() {
-            let Some(provider) = ov.provider else { continue };
-            let Some(external_id) = ov.external_id.as_deref() else { continue };
+            let Some(provider) = ov.provider else {
+                continue;
+            };
+            let Some(external_id) = ov.external_id.as_deref() else {
+                continue;
+            };
             let external_id = external_id.trim().to_string();
             if external_id.is_empty() {
                 continue;
@@ -155,7 +168,8 @@ impl StateStore {
                     size_bytes: 0,
                     installed_file_id: ov.installed_file_id.clone(),
                     channel: ov.channel.unwrap_or(cfg.updates.channel),
-                    auto_update: ov.auto_update.unwrap_or(cfg.updates.auto_update),
+                    // AF-UX3a: auto-update follows the single global switch
+                    auto_update: cfg.updates.auto_update,
                     ignored: ov.ignored.unwrap_or(false),
                     manual: ov.pinned,
                     cached_remote: None,
@@ -184,14 +198,17 @@ impl StateStore {
             let folded = std::fs::read_to_string(&legacy)
                 .map_err(|e| tracing::warn!("legacy state unreadable: {e}; keeping state.json"))
                 .and_then(|text| {
-                    serde_json::from_str::<StateStore>(&text)
-                        .map_err(|e| tracing::warn!("legacy state corrupt: {e}; keeping state.json"))
+                    serde_json::from_str::<StateStore>(&text).map_err(|e| {
+                        tracing::warn!("legacy state corrupt: {e}; keeping state.json")
+                    })
                 });
             if let Ok(store) = folded {
                 changed |= store.write_overrides(cfg);
                 let kept = data_dir.join("state.json.migrated");
                 match std::fs::rename(&legacy, &kept) {
-                    Ok(()) => tracing::info!("legacy state folded into the ini; original kept as state.json.migrated"),
+                    Ok(()) => tracing::info!(
+                        "legacy state folded into the ini; original kept as state.json.migrated"
+                    ),
                     Err(e) => tracing::warn!("could not retire state.json: {e}"),
                 }
             }
@@ -205,7 +222,11 @@ impl StateStore {
         self.addons.get(&AddonState::key(provider, external_id))
     }
 
-    pub fn get_mut(&mut self, provider: ProviderKind, external_id: &str) -> Option<&mut AddonState> {
+    pub fn get_mut(
+        &mut self,
+        provider: ProviderKind,
+        external_id: &str,
+    ) -> Option<&mut AddonState> {
         self.addons.get_mut(&AddonState::key(provider, external_id))
     }
 
@@ -221,7 +242,10 @@ impl StateStore {
     }
 
     pub fn managed_folders(&self) -> Vec<String> {
-        self.addons.values().flat_map(|a| a.folders.clone()).collect()
+        self.addons
+            .values()
+            .flat_map(|a| a.folders.clone())
+            .collect()
     }
 }
 
@@ -231,7 +255,10 @@ mod tests {
     use crate::config::AppConfig;
 
     fn sample() -> StateStore {
-        let mut store = StateStore { schema_version: SCHEMA_VERSION, ..Default::default() };
+        let mut store = StateStore {
+            schema_version: SCHEMA_VERSION,
+            ..Default::default()
+        };
         store.upsert(AddonState {
             key: AddonState::key(ProviderKind::Curse, "2382"),
             provider: ProviderKind::Curse,
@@ -263,7 +290,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(sample().write_overrides(&mut cfg));
         let ov = &cfg.addons["curse:2382"];
-        assert_eq!(ov.auto_update, Some(true));
+        // AF-UX3a: auto-update is global; the section never carries a flag
+        assert_eq!(ov.auto_update, None);
         assert_eq!(ov.channel, Some(Channel::Beta));
         assert_eq!(ov.folders, vec!["BigWigs", "BigWigs_Core"]);
         // idempotent second pass reports no change
@@ -271,19 +299,29 @@ mod tests {
         // and the ini round-trips the sections
         let text = cfg.to_ini_text();
         assert!(text.contains("[addon curse:2382]"));
+        assert!(!text.contains("auto_update = true\n\n[addon"));
     }
 
     #[test]
     fn migrate_folds_legacy_state_into_cfg_and_cleans_up() {
         let dir = std::env::temp_dir().join(format!("fa-mig-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("logs")).unwrap();
-        std::fs::write(dir.join("state.json"), serde_json::to_string(&sample()).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_string(&sample()).unwrap(),
+        )
+        .unwrap();
         std::fs::write(dir.join("egui-ui.toml"), "x").unwrap();
         let mut cfg = AppConfig::default();
         assert!(StateStore::migrate_into_cfg(&dir, &mut cfg));
-        assert_eq!(cfg.addons["curse:2382"].auto_update, Some(true));
+        // AF-UX3a: folded sections carry every intent except the retired
+        // per-addon auto flag (global setting owns auto-update now)
+        assert_eq!(cfg.addons["curse:2382"].auto_update, None);
         assert!(!dir.join("state.json").exists());
-        assert!(dir.join("state.json.migrated").exists(), "original retained, not deleted");
+        assert!(
+            dir.join("state.json.migrated").exists(),
+            "original retained, not deleted"
+        );
         assert!(!dir.join("egui-ui.toml").exists());
         assert!(!dir.join("logs").exists());
         // second run is a no-op
@@ -300,13 +338,19 @@ mod tests {
         std::fs::write(dir.join("state.json"), b"{ not json").unwrap();
         let mut cfg = AppConfig::default();
         assert!(!StateStore::migrate_into_cfg(&dir, &mut cfg));
-        assert!(dir.join("state.json").exists(), "corrupt input is not deleted");
+        assert!(
+            dir.join("state.json").exists(),
+            "corrupt input is not deleted"
+        );
         assert!(cfg.addons.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn find_by_folder_is_case_insensitive() {
-        assert_eq!(sample().find_by_folder("bigwigs_Core").unwrap().name, "BigWigs");
+        assert_eq!(
+            sample().find_by_folder("bigwigs_Core").unwrap().name,
+            "BigWigs"
+        );
     }
 }
