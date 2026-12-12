@@ -9,9 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A), built and verified locally; the
-offline suite is 447 tests (184 core + 263 GUI) with 12 ignored live/profiling
-tests.
+AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A, AF-PR3A), built and verified
+locally; the offline suite is 459 tests (184 core + 275 GUI) with 12
+ignored live/profiling tests.
 
 ### Added
 
