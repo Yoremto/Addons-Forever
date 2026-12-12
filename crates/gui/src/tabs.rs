@@ -2748,6 +2748,46 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     }
 }
 
+/// AF-UI2-P1 (P1-4): the Settings dirty-state count for the pinned bar. The
+/// bar shows `3 unsaved changes` / `saved` (weak); the count is the number of
+/// leaf settings the form draft moved from the saved config (the sections
+/// the Settings form edits: app / updates / network / ui).
+pub fn settings_dirty_count(form: &AppConfig, saved: &AppConfig) -> usize {
+    let mut n = 0usize;
+    n += (form.app.addons_dir != saved.app.addons_dir) as usize
+        + (form.app.auto_detect != saved.app.auto_detect) as usize
+        + (form.app.flavor != saved.app.flavor) as usize
+        + (form.app.game_version != saved.app.game_version) as usize
+        + (form.app.update_repo != saved.app.update_repo) as usize
+        + (form.app.self_update != saved.app.self_update) as usize;
+    n += (form.updates.auto_update != saved.updates.auto_update) as usize
+        + (form.updates.check_on_startup != saved.updates.check_on_startup) as usize
+        + (form.updates.interval_minutes != saved.updates.interval_minutes) as usize
+        + (form.updates.channel != saved.updates.channel) as usize
+        + (form.updates.keep_backups != saved.updates.keep_backups) as usize
+        + (form.updates.check_ttl_minutes != saved.updates.check_ttl_minutes) as usize;
+    n += (form.network.curse_api_key != saved.network.curse_api_key) as usize
+        + (form.network.github_token != saved.network.github_token) as usize
+        + (form.network.wago_api_key != saved.network.wago_api_key) as usize
+        + (form.network.offline != saved.network.offline) as usize;
+    n += (form.ui.theme != saved.ui.theme) as usize
+        + (form.ui.scale != saved.ui.scale) as usize
+        + (form.ui.minimize_to_tray != saved.ui.minimize_to_tray) as usize
+        + (form.ui.scan_on_start != saved.ui.scan_on_start) as usize
+        + (form.ui.density != saved.ui.density) as usize;
+    n
+}
+
+/// AF-UI2-P1 (P1-4): the pinned bar's left-side dirty text (weak):
+/// `3 unsaved changes` / `1 unsaved change` / `saved`.
+pub fn dirty_state_text(n: usize) -> String {
+    if n == 0 {
+        "saved".to_string()
+    } else {
+        crate::design::plural(n, "unsaved change")
+    }
+}
+
 pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     if app.settings_form.is_none() {
         app.settings_form = Some(Box::new((*app.cfg).clone()));
@@ -2765,6 +2805,56 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut save_msg: Option<String> = None;
     let mut save_form: Option<AppConfig> = None;
     let cfg_snapshot = app.cfg.clone();
+
+    // AF-UI2-P1 (P1-4): the pinned action bar (Panel::bottom, inside the
+    // tab, above the global status bar): the Save row used to live at the
+    // bottom of the scroll content - off-screen at 1080x760 AND at 820/200 %
+    // while the yellow warning said `press Save settings below`. The bar
+    // carries `[ Save settings ]` (the AFUI-8 primary) + `[ Revert ]`
+    // (outline), right-aligned; the left side the dirty state (weak). The
+    // scroll area below fills panel-minus-bar. The yellow `NOT SAVED`
+    // warning stays in the content.
+    //
+    // The bar renders FIRST (panels reserve their edge before the central
+    // area); its dirty state reads the form at the top of the frame - the
+    // per-field writes land as the scroll area renders, one frame of lag
+    // (the pattern every live form in the tab layer uses); the click
+    // actions run on the FINAL form, below.
+    let dirty_n = settings_dirty_count(&form, &cfg_snapshot);
+    let dark = ui.visuals().dark_mode;
+    let mut save_now = false;
+    let mut revert_now = false;
+    egui::Panel::bottom("settings-actions").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.weak(dirty_state_text(dirty_n));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save = ui.add(primary_button("Save settings", DIALOG_ACTION_MIN_H, dark));
+                set_a11y_label(
+                    &save,
+                    egui::Role::Button,
+                    true,
+                    "Save settings - writes addons-forever.ini".into(),
+                );
+                save.clone().on_hover_text(crate::design::tip(
+                    "Save settings",
+                    "the whole config applies on Save",
+                ));
+                if save.clicked() {
+                    save_now = true;
+                }
+                let revert = ui.add(
+                    egui::Button::new("Revert").min_size(egui::vec2(0.0, DIALOG_ACTION_MIN_H)),
+                );
+                set_a11y_label(&revert, egui::Role::Button, true, "Revert".into());
+                revert
+                    .clone()
+                    .on_hover_text(crate::design::tip("Revert", "back to the last saved"));
+                if revert.clicked() {
+                    revert_now = true;
+                }
+            });
+        });
+    });
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -3121,27 +3211,20 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 .weak(),
             );
         });
-
-
-        ui.horizontal(|ui| {
-            // make unsaved state unmistakable: the field previews above are
-            // drafts, not applied settings (the whole config applies on Save)
-            let dirty = form != *cfg_snapshot;
-            let save_label = if dirty { "Save settings - unsaved changes" } else { "Save settings" };
-            let save_text = egui::RichText::new(save_label)
-                .strong()
-                .color(if dirty { tone(ui, Tone::Warn) } else { ui.visuals().strong_text_color() });
-            if ui.add(egui::Button::new(save_text)).clicked() {
-                cmds.push(Cmd::SaveConfig(Box::new(form.clone())));
-                save_msg = Some("Saved to addons-forever.ini.".to_string());
-                save_form = Some(form.clone());
-            }
-            if ui.button("Revert").clicked() {
-                form = (*cfg_snapshot).clone();
-                save_msg = Some("Reverted to last saved settings.".to_string());
-            }
-        });
     });
+
+    // P1-4: the deferred actions of the pinned bar (the bar renders before
+    // the scroll area - layout - the form edits land during it, so the
+    // clicks apply to the frame's FINAL form, the tab's deferred pattern)
+    if save_now {
+        cmds.push(Cmd::SaveConfig(Box::new(form.clone())));
+        save_msg = Some("Saved to addons-forever.ini.".to_string());
+        save_form = Some(form.clone());
+    }
+    if revert_now {
+        form = (*cfg_snapshot).clone();
+        save_msg = Some("Reverted to last saved settings.".to_string());
+    }
 
     if let Some(f) = save_form {
         app.cfg = std::sync::Arc::new(f); // reflect immediately (scale etc.)
@@ -5369,5 +5452,100 @@ mod af_ui2p1_modal_tests {
         }
         // the destructive verb: one word, the count is the title's
         assert!(src.contains("tabs::danger_button"), "the Bad-tone verb");
+    }
+}
+
+// AF-UI2-P1 (P1-4): the pinned Settings home. The Save row lived at the
+// bottom of the scroll content: at 1080x760 AND at 820 pt/200 % the panel
+// scrolled to the TOP and the row was below the fold - while the yellow
+// warning pointed at it ("press Save settings below", ARC-63 P1-4). The bar
+// is now a Panel::bottom INSIDE the tab (above the global status bar),
+// rendered before the scroll area; the scroll fills panel-minus-bar.
+#[cfg(test)]
+mod af_ui2p1_settings_bar_tests {
+    use super::*;
+
+    #[test]
+    fn the_dirty_count_counts_what_the_form_moves() {
+        let saved = AppConfig::default();
+        // clean: the bar says `saved`
+        assert_eq!(settings_dirty_count(&saved.clone(), &saved), 0);
+        // one field: 1 (the grammar of ONE change)
+        let mut one = saved.clone();
+        one.network.offline = true;
+        assert_eq!(settings_dirty_count(&one, &saved), 1);
+        // three fields across the sections: 3
+        let mut three = one.clone();
+        three.app.auto_detect = !saved.app.auto_detect;
+        three.updates.keep_backups = !saved.updates.keep_backups;
+        assert_eq!(settings_dirty_count(&three, &saved), 3);
+        // reverting one of three is two again (the count, not a flag)
+        let mut two = three.clone();
+        two.updates.keep_backups = saved.updates.keep_backups;
+        assert_eq!(settings_dirty_count(&two, &saved), 2);
+    }
+
+    #[test]
+    fn the_dirty_text_is_the_lanes_copy() {
+        assert_eq!(dirty_state_text(0), "saved");
+        assert_eq!(dirty_state_text(1), "1 unsaved change");
+        assert_eq!(dirty_state_text(3), "3 unsaved changes");
+    }
+
+    #[test]
+    fn the_save_row_is_pinned_above_the_status_bar() {
+        // the bar is a Panel::bottom inside the tab, rendered BEFORE the
+        // scroll area (the reserve-before-content order egui requires);
+        // the Save verb is the AFUI-8 primary at the 28 pt floor
+        let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let bar = src
+            .find("Panel::bottom(\"settings-actions\")")
+            .expect("the pinned bar (P1-4)");
+        let scroll = src
+            .find(".auto_shrink([false, false])")
+            .expect("the settings scroll area");
+        assert!(
+            bar < scroll,
+            "the bar reserves its edge before the scroll area"
+        );
+        assert!(
+            src.contains("primary_button(\"Save settings\""),
+            "the primary verb"
+        );
+        // the scroll content no longer ends with the Save row (the fold
+        // cannot hide the home); needle built at runtime (the scanner must
+        // not match its own literals - the AF-UI2-C2 pattern)
+        let retired = format!("{} {} {}", "Save", "settings", "- unsaved changes");
+        assert!(
+            !src.contains(&retired),
+            "the below-the-fold save row is gone from the scroll content"
+        );
+        // the yellow NOT SAVED warning stays (it points at the bar)
+        assert!(
+            src.contains("NOT SAVED"),
+            "the warning copy is the keep-list"
+        );
+        // the frame: Save primary + Revert outline, right-aligned, the
+        // dirty state weak on the left
+        assert!(
+            src.contains("right_to_left"),
+            "the verbs ride the right edge"
+        );
+        assert!(src.contains("\"Revert\""), "Revert (the outline verb)");
+    }
+
+    #[test]
+    fn the_bar_actions_run_on_the_final_form() {
+        // Save submits the WHOLE draft (the app's config model), Revert
+        // restores the snapshot: the deferred pattern, pinned at the site
+        let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let bar = src.find("Panel::bottom(\"settings-actions\")").unwrap();
+        let tail = &src[bar..];
+        assert!(tail.contains("Cmd::SaveConfig(Box::new(form.clone()))"));
+        assert!(tail.contains("form = (*cfg_snapshot).clone()"), "Revert");
+        // the a11y names: the primary names the write, the outline the target
+        assert!(src.contains("Save settings - writes addons-forever.ini"));
     }
 }
