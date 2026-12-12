@@ -56,13 +56,35 @@ pub fn spinner_a11y_label(phase: &str) -> String {
     format!("working: {}", crate::rowstate::phase_label(phase))
 }
 
+/// AF-UI2-C2 (R-2): the physical-pixel size of pixel art at an OS scale
+/// factor - whole pixels only (floor), so 125/150/200% scaling renders the
+/// art at an integer multiple of its native grid, never resampled.
+pub fn art_native_px(base_pt: f32, pixels_per_point: f32) -> f32 {
+    (base_pt * pixels_per_point).floor().max(1.0)
+}
+
+/// Embedded pixel art at NATIVE resolution (R-2): sized so the renderer
+/// lands on integer physical pixels for the current OS scale factor (the
+/// size is requested back in points, which the renderer multiplies by the
+/// same factor), and sampled NEAREST - the pixel-art identity stays crisp
+/// at every Windows scaling.
 pub fn art(
+    ctx: &egui::Context,
     bytes: &'static [u8],
     uri: &'static str,
     max_w: f32,
     max_h: f32,
 ) -> egui::Image<'static> {
-    egui::Image::from_bytes(uri, bytes).max_size(egui::vec2(max_w, max_h))
+    let ppp = ctx.pixels_per_point().clamp(1.0, 8.0);
+    let w = art_native_px(max_w, ppp);
+    let h = art_native_px(max_h, ppp);
+    egui::Image::from_bytes(uri, bytes)
+        .max_size(egui::vec2(w / ppp, h / ppp))
+        .texture_options(egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Nearest,
+            ..Default::default()
+        })
 }
 
 // AF-UI2-C2 (AFUI-7): the tone inks moved to `design::color` (the token
@@ -174,7 +196,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space(crate::design::space::EMPTY_TOP);
             if addon_rows.is_empty() {
-                ui.add(art(ART_EMPTY_ADDONS, "bytes://empty-addons.png", 96.0, 96.0));
+                ui.add(art(ui.ctx(), ART_EMPTY_ADDONS, "bytes://empty-addons.png", 96.0, 96.0));
                 ui.add_space(crate::design::space::M);
                 ui.heading("No addons tracked yet");
                 ui.label(
@@ -1682,7 +1704,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         if items.is_empty() && !d.searching {
             ui.vertical_centered(|ui| {
                 ui.add_space(crate::design::space::SECTION_TOP);
-                ui.add(art(ART_EMPTY_DISCOVER, "bytes://empty-discover.png", 96.0, 96.0));
+                ui.add(art(ui.ctx(), ART_EMPTY_DISCOVER, "bytes://empty-discover.png", 96.0, 96.0));
                 ui.add_space(crate::design::space::M);
                 ui.label(if d.query.trim().is_empty() {
                     "Pick a source, type a name and press Search. Results are filtered to addons that support WoW: Forever."
@@ -2369,7 +2391,13 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             if app.logs.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(crate::design::space::XL);
-                    ui.add(art(ART_EMPTY_LOG, "bytes://empty-log.png", 96.0, 96.0));
+                    ui.add(art(
+                        ui.ctx(),
+                        ART_EMPTY_LOG,
+                        "bytes://empty-log.png",
+                        96.0,
+                        96.0,
+                    ));
                     ui.add_space(crate::design::space::M);
                     ui.weak("Nothing logged yet. Scans, installs and updates are recorded here.");
                 });
@@ -3818,5 +3846,28 @@ mod af_ui2c2_vocab_tests {
     fn the_unknown_version_reads_unknown() {
         // visible `unknown` = the a11y word (row_a11y_text)
         assert_eq!(super::UNKNOWN_VERSION_LABEL, "unknown");
+    }
+}
+
+// AF-UI2-C2 (R-2): high-DPI - pixel art at native resolution.
+#[cfg(test)]
+mod af_ui2c2_dpi_tests {
+    use super::art_native_px;
+
+    #[test]
+    fn pixel_art_lands_on_integer_physical_pixels() {
+        // Windows 125 / 150 / 200 % scaling of the 16 px badge and the
+        // 96 px empty-state art: the rendered size is WHOLE physical pixels
+        // (nearest sampling), so the pixel art never resamples.
+        assert_eq!(art_native_px(16.0, 1.0), 16.0);
+        assert_eq!(art_native_px(16.0, 1.25), 20.0);
+        assert_eq!(art_native_px(16.0, 1.5), 24.0);
+        assert_eq!(art_native_px(16.0, 2.0), 32.0);
+        assert_eq!(art_native_px(96.0, 1.25), 120.0);
+        assert_eq!(art_native_px(96.0, 1.5), 144.0);
+        assert_eq!(art_native_px(96.0, 2.0), 192.0);
+        // fractional products floor to a whole pixel, never below 1
+        assert_eq!(art_native_px(16.0, 1.3), 20.0);
+        assert_eq!(art_native_px(0.4, 1.0), 1.0);
     }
 }

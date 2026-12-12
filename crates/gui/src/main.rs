@@ -161,17 +161,7 @@ fn main() -> eframe::Result<()> {
         auto_update_migration,
     );
 
-    let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Addons Forever")
-            .with_inner_size([cfg.ui.window_w, cfg.ui.window_h])
-            .with_min_inner_size(design::window::MIN)
-            .with_icon(icon::window_icon()),
-        // no persistence file: window size lives in the ini, zoom too
-        persistence_path: None,
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
-    };
+    let opts = startup_options(&cfg);
 
     eframe::run_native(
         "addons-forever",
@@ -182,6 +172,27 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(AppGui::new(cc, cfg, data_dir, handle, version)))
         }),
     )
+}
+
+/// AF-UI2-C2 (R-2): the window contract, in POINTS (scale-aware). The
+/// sizes are logical points; egui/eframe read the OS scale factor
+/// (`pixels_per_point` - Windows 125/150/200%) and convert - the app never
+/// hardcodes a scale, so text renders crisp at
+/// every factor and the min window keeps the 820x540 layout floor (the
+/// resize-matrix contract) at 1.0 and 2.0 alike. The [ui] scale slider rides
+/// ON TOP of the OS factor via `ctx.set_zoom_factor` (see `AppGui::apply_scale`).
+pub fn startup_options(cfg: &addons_forever_core::config::AppConfig) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Addons Forever")
+            .with_inner_size([cfg.ui.window_w, cfg.ui.window_h])
+            .with_min_inner_size(design::window::MIN)
+            .with_icon(icon::window_icon()),
+        // no persistence file: window size lives in the ini, zoom too
+        persistence_path: None,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    }
 }
 
 /// Load the OS UI font (Segoe UI / SF / system sans) so text looks native and
@@ -603,5 +614,60 @@ mod af_ui2c2_tokens_tests {
         // the GUI-side Tone is the same type (re-exported by tabs)
         let t = crate::design::color::tone_color(false, crate::tabs::Tone::Warn);
         assert_eq!(d, t);
+    }
+}
+
+// AF-UI2-C2 (R-2): high-DPI startup contract.
+#[cfg(test)]
+mod af_ui2c2_dpi_tests {
+    use super::startup_options;
+
+    fn cfg() -> addons_forever_core::config::AppConfig {
+        addons_forever_core::config::AppConfig::default()
+    }
+
+    #[test]
+    fn the_window_floor_is_expressed_in_points() {
+        // 820x540 POINTS (the fill-contract floor at scale 1): the OS DPI
+        // factor converts, so 125/150/200% scaling can never shrink the app
+        // below the size the resize-matrix measures.
+        let opts = startup_options(&cfg());
+        assert_eq!(
+            opts.viewport.min_inner_size,
+            Some(egui::vec2(820.0, 540.0)),
+            "min window in points"
+        );
+        assert_eq!(
+            opts.viewport.inner_size,
+            Some(egui::vec2(cfg().ui.window_w, cfg().ui.window_h))
+        );
+    }
+
+    #[test]
+    fn pixels_per_point_comes_from_the_os_never_hardcoded() {
+        // the app never overrides the OS scale factor (Windows 125/150/200
+        // %): eframe/egui_winit read it, the [ui] scale slider rides on top
+        // via ctx.set_zoom_factor. Pinned: no pixels_per_point forcing in
+        // the GUI sources.
+        for f in ["main.rs", "app.rs", "tabs.rs"] {
+            let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR")))
+                .expect("source");
+            // built at runtime: the scanner must not match its own literal
+            let pattern = ["set_pixels_per", "_point"].concat();
+            assert!(
+                !src.contains(&pattern),
+                "{f} must not force the OS scale factor"
+            );
+        }
+    }
+
+    #[test]
+    fn the_readme_documents_the_dpi_behavior() {
+        let md = std::fs::read_to_string(format!("{}/../../README.md", env!("CARGO_MANIFEST_DIR")))
+            .expect("README.md");
+        assert!(
+            md.to_lowercase().contains("high-dpi") || md.contains("Display scaling"),
+            "README documents the DPI behavior"
+        );
     }
 }

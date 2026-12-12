@@ -96,6 +96,17 @@ Hand-editing rules:
   documented default rather than failing the load; a corrupt file is an error,
   so you notice.
 
+## Display scaling (high-DPI)
+
+addons-forever uses the OS scale factor (Windows 125% / 150% / 200%):
+eframe/egui read `pixels_per_point` from the OS and the app never hardcodes
+one, so text is crisp at every factor. The Settings UI scale slider zooms
+*on top of* the OS factor. Pixel art (the empty states, the update badge)
+renders at native resolution - whole physical pixels, nearest-neighbor
+sampling, no resampling blur at any scaling. The minimum window size is
+expressed in logical points (820x540 at 100%): the OS converts it, so the
+tested layout floor holds at 125/150/200% too.
+
 ## Keyboard
 
 The GUI is operable from the keyboard: `Alt+1..4` switch tabs, `Ctrl+Tab`

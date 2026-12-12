@@ -2019,7 +2019,7 @@ impl AppGui {
             // that used to paint identically: NOTHING).
             match footer_freshness(upd_n, self.check_clean, last) {
                 FooterFreshness::Updates(n) => {
-                    ui.add(crate::tabs::art(crate::tabs::ART_BADGE_UPDATE, "bytes://badge-update.png", 16.0, 16.0));
+                    ui.add(crate::tabs::art(ui.ctx(), crate::tabs::ART_BADGE_UPDATE, "bytes://badge-update.png", 16.0, 16.0));
                     ui.strong(crate::design::plural(n, "update"));
                 }
                 FooterFreshness::NotChecked => {
