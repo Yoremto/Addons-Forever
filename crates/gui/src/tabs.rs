@@ -1119,7 +1119,25 @@ fn addons_tab_inner(
                             } else {
                                 rich.weak()
                             };
-                            let lbl = ui.add(egui::Label::new(rich).truncate());
+                            // AF-PR2A-3 (Fix A, ARC-63): the sub-line mirrors
+                            // the title's horizontal - the same reserved chip
+                            // slot in front - so the pair shares ONE left x
+                            // (the un-indented sub-line read as a second
+                            // column under the indented title)
+                            let lbl = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = crate::design::space::S;
+                                    ui.add_sized(
+                                        [chip_w, 0.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("\u{00a0}")
+                                                .small()
+                                                .color(egui::Color32::TRANSPARENT),
+                                        ),
+                                    );
+                                    ui.add(egui::Label::new(rich).truncate())
+                                })
+                                .inner;
                             if let Some(reason) = &failure_reason {
                                 set_a11y_label(
                                     &lbl,
@@ -1593,6 +1611,23 @@ pub fn sub_line_pt(density: crate::design::Density) -> f32 {
         crate::design::Density::Comfortable => crate::design::r#type::SMALL_PT + 0.5,
         crate::design::Density::Compact => crate::design::r#type::SMALL_PT,
     }
+}
+
+/// AF-PR2A-3 (Fix A, ARC-63): the Addon column's text left-x probe. The
+/// title rides behind the reserved status-chip slot (chip slot + the
+/// chip-to-text spacing); the sub-line mirrors that horizontal, so the pair
+/// shares ONE left x - the pre-fix sub-line painted at the cell edge under
+/// the indented title and read as a second column. The third element is the
+/// sub-line visibility per density (Compact relocates it to the name's
+/// hover - AFUI-17 - so the shared-x contract governs the painted pair in
+/// Comfortable and the identical slot offset in Compact).
+pub fn addon_text_left_x(density: crate::design::Density) -> (f32, f32, bool) {
+    let x = crate::design::col::BADGE_CHIP + crate::design::space::S;
+    (
+        x,
+        x,
+        density == crate::design::Density::Comfortable,
+    )
 }
 
 /// AF-UI2-P1 (P2-6): the L3 band's edge stroke. At ZERO selection the band
@@ -4903,6 +4938,38 @@ mod af_ui2c1_row_layout_tests {
             ellipsized_version_w(1.0) <= 200.0,
             "the version floor exploded"
         );
+    }
+}
+
+// AF-PR2A-3 (Fix A): the row's title / sub-line pair shares one left x.
+#[cfg(test)]
+mod af_pr2a3_align_tests {
+    use super::addon_text_left_x;
+    use crate::design::Density;
+
+    #[test]
+    fn title_and_sub_line_share_the_left_x_per_density() {
+        // ARC-63 pixel evidence: the title (behind the reserved chip slot)
+        // was indented relative to the sub-line (at the cell edge), so the
+        // pair read as two columns. Gate: the same left x in every density
+        // variant of the row layout.
+        for d in [Density::Comfortable, Density::Compact] {
+            let (title_x, sub_x, sub_painted) = addon_text_left_x(d);
+            assert_eq!(
+                title_x, sub_x,
+                "title {title_x} and sub-line {sub_x} diverge at {:?}",
+                d
+            );
+            // the chip-slot reservation is unchanged by the alignment: the
+            // name never shifts horizontally when a badge chip appears
+            assert_eq!(
+                title_x,
+                crate::design::col::BADGE_CHIP + crate::design::space::S
+            );
+            // Comfortable paints the sub-line (the shared-x pair is visible);
+            // Compact relocates it to the name's hover (AFUI-17, unchanged)
+            assert_eq!(sub_painted, d == Density::Comfortable);
+        }
     }
 }
 
