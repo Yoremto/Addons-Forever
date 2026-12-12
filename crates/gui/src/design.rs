@@ -100,6 +100,10 @@ pub mod col {
     pub const FILTER_MIN: f32 = 120.0;
     pub const FILTER_MAX: f32 = 240.0;
     pub const FILTER_HARD_MIN: f32 = 80.0;
+    /// AF-UI2-C3 (AFUI-15): the status bar switches from the bounded job
+    /// slot (no free-text addon name, `last check` drops) to the full line
+    /// above this window width (points, scale 1)
+    pub const STATUS_WIDE_W: f32 = 940.0;
     /// the middle-ellipsis budget of a version cell
     pub const VERSION_MAX_CHARS: usize = 22;
     /// headless text-width model (the layout probe): mean char advance of

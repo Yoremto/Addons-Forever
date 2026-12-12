@@ -330,6 +330,70 @@ pub fn show_filter_clear(filter: &str) -> bool {
     !filter.is_empty()
 }
 
+/// AF-UI2-C3 (AFUI-15 / INT-11): the persistent-banner identity of the
+/// status strip. All three banners share ONE slot by priority - the strip
+/// used to pack worker + update-ready + apply + toast + job and egui
+/// clipped the tail: the MOST persistent message got cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistentSlot {
+    Worker,
+    UpdateReady,
+    Apply,
+}
+
+/// AF-UI2-C3 (AFUI-15): which streams want the strip this frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotInputs {
+    pub worker_dead: bool,
+    pub update_ready: bool,
+    pub apply_banner: bool,
+    pub toast: bool,
+    pub job: bool,
+    pub last_check: bool,
+}
+
+/// AF-UI2-C3 (AFUI-15): the resolved status-bar slots (pure; the render
+/// chain below is this function).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusSlots {
+    /// the ONE persistent banner the strip paints (worker > update-ready >
+    /// apply)
+    pub persistent: Option<PersistentSlot>,
+    /// the 8 s transient slot
+    pub show_toast: bool,
+    /// the calm freshness text yields to a bounded job at narrow widths
+    pub show_last_check: bool,
+    /// the job slot drops the free-text addon name for `Updating x/N`
+    pub job_bounded: bool,
+}
+
+pub fn status_slots(w: f32, i: SlotInputs) -> StatusSlots {
+    let persistent = if i.worker_dead {
+        Some(PersistentSlot::Worker)
+    } else if i.update_ready {
+        Some(PersistentSlot::UpdateReady)
+    } else if i.apply_banner {
+        Some(PersistentSlot::Apply)
+    } else {
+        None
+    };
+    // the 820 px floor of the fill contract gets the bounded job slot
+    let bounded = w < crate::design::col::STATUS_WIDE_W;
+    StatusSlots {
+        persistent,
+        show_toast: i.toast,
+        show_last_check: i.last_check && !(i.job && bounded),
+        job_bounded: bounded && i.job,
+    }
+}
+
+/// AF-UI2-C3 (AFUI-15 / INT-1): the bounded job-slot text - during an
+/// apply batch the slot borrows the top bar's `Updating x/N` (the same
+/// numbers, INT-8's canonical phrase) instead of the unbounded addon name.
+pub fn job_slot_text(label: &str, applying_header: Option<&str>) -> String {
+    applying_header.unwrap_or(label).to_string()
+}
+
 /// AF-UI2-C3 (AFUI-22 / INT-10): the hover texts of the four bare buttons,
 /// in the one `"{what} — {detail}"` format. The truth they carry: Stop is
 /// cooperative (the atomic swap finishes), Esc reaches the same state as the
@@ -1777,7 +1841,10 @@ impl AppGui {
     /// already on disk): Restart now / Later, in the top area like the
     /// worker-dead banner.
     pub fn update_ready_banner(&mut self, ui: &mut egui::Ui) {
-        if !self.update_ready.visible() {
+        // AF-UI2-C3 (AFUI-15): the persistent banners share ONE slot with
+        // priority worker > update-ready > apply - a dead worker outranks
+        // the restart reminder (the state persists; this is presentation)
+        if !self.update_ready.visible() || self.worker_dead.is_some() {
             return;
         }
         let text = self.update_ready.banner_text().expect("visible");
@@ -2074,6 +2141,20 @@ impl AppGui {
             filter_addons(&self.addons, &self.filter, self.sort_col, self.sort_dir).len();
         let upd_n = self.updates.len();
         let last = self.last_check;
+        // AF-UI2-C3 (AFUI-15 / INT-11): the slot contract for this frame -
+        // one persistent banner (priority), the 8 s toast slot, and a
+        // BOUNDED job slot at the 820 px floor (the tail used to clip)
+        let slots = status_slots(
+            ui.available_width(),
+            SlotInputs {
+                worker_dead: self.worker_dead.is_some(),
+                update_ready: self.update_ready.visible(),
+                apply_banner: self.apply_banner.is_some(),
+                toast: self.toast.is_some(),
+                job: job.is_some(),
+                last_check: last.is_some(),
+            },
+        );
         ui.horizontal(|ui| {
             ui.label(footer_counts_text(addons_n, visible_n));
             // AF-UI2-C2 (AFUI-9): the render chain IS `footer_freshness` -
@@ -2129,10 +2210,18 @@ impl AppGui {
             }
             ui.separator();
             if let Some(j) = job {
-                if !j.addon.is_empty() {
+                // AF-UI2-C3 (AFUI-15): bounded job slot - at the narrow
+                // floor the unbounded addon name drops and the apply batch
+                // shows the cluster's own `Updating x/N` (INT-1)
+                if !slots.job_bounded && !j.addon.is_empty() {
                     ui.strong(j.addon);
                 }
-                ui.label(j.label);
+                let label = if slots.job_bounded {
+                    job_slot_text(&j.label, self.applying.header_text().as_deref())
+                } else {
+                    j.label.clone()
+                };
+                ui.label(label);
                 ui.label(
                     egui::RichText::new(crate::rowstate::phase_label(&j.phase)).weak().small(),
                 );
@@ -2214,6 +2303,11 @@ impl AppGui {
             }
             // AF-UX3b spec 5: "Update all" completion banner. Persistent
             // until dismissed (✕) - the log line alone was the old behavior.
+            // AF-UI2-C3 (AFUI-15): it shows ONLY when it owns the persistent
+            // slot - a worker outage or a pending restart outranks it (the
+            // report lives on in the banner queue: dismissal stays manual,
+            // the slot is shared, the message is not lost - the log has it)
+            if slots.persistent == Some(PersistentSlot::Apply) {
             if let Some(rep) = self.apply_banner.clone() {
                 let color = if rep.is_clean() {
                     tabs::tone(ui, tabs::Tone::Good)
@@ -2246,6 +2340,7 @@ impl AppGui {
                 if dismiss.clicked() {
                     self.apply_banner = None;
                 }
+            }
             }
         });
         // AF-UX3b spec 5: Done badges age out on this clock; failures never
@@ -4507,5 +4602,103 @@ mod af_ui2c3_tooltip_tests {
         let t = scan_tip(crate::app::MOD_KEY);
         assert!(t.contains(" \u{2014} "), "{t}");
         assert!(t.contains("F5"), "{t}");
+    }
+}
+
+// AF-UI2-C3 (AFUI-15 / INT-11): the status-bar slot contract. One strip
+// packed counts + job + toast + persistent banner at 820 px: the most
+// persistent message (the apply banner) was the one egui clipped. Slots:
+// (1) persistent banner, priority worker > update-ready > apply - only one
+// shows; (2) the 8 s toast; (3) a BOUNDED job slot: the free-text addon
+// name (unbounded) is replaced by `Updating x/N` below the threshold, and
+// `last check` drops. The gates below fail at the C2 tip.
+#[cfg(test)]
+mod af_ui2c3_status_slot_tests {
+    use super::*;
+
+    fn narrow_job_max_w() -> f32 {
+        crate::design::col::STATUS_WIDE_W
+    }
+
+    #[test]
+    fn the_persistent_slot_shows_exactly_one_banner_by_priority() {
+        // worker > update-ready > apply (INT-11)
+        let s = status_slots(
+            820.0,
+            SlotInputs {
+                worker_dead: true,
+                update_ready: true,
+                apply_banner: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.persistent, Some(PersistentSlot::Worker));
+        let s = status_slots(
+            820.0,
+            SlotInputs {
+                worker_dead: false,
+                update_ready: true,
+                apply_banner: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.persistent, Some(PersistentSlot::UpdateReady));
+        let s = status_slots(
+            820.0,
+            SlotInputs {
+                worker_dead: false,
+                update_ready: false,
+                apply_banner: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.persistent, Some(PersistentSlot::Apply));
+        let s = status_slots(820.0, SlotInputs::default());
+        assert_eq!(s.persistent, None);
+    }
+
+    #[test]
+    fn the_narrow_window_gets_the_bounded_job_and_drops_the_calm_text() {
+        // 820 px is the floor of the fill contract - nothing clips there:
+        // the job slot is bounded, `last check` drops
+        let narrow = status_slots(
+            820.0,
+            SlotInputs {
+                job: true,
+                toast: true,
+                apply_banner: true,
+                last_check: true,
+                ..Default::default()
+            },
+        );
+        assert!(narrow.job_bounded, "820 px: no free-text addon name");
+        assert!(
+            !narrow.show_last_check,
+            "820 px: calm text yields to the job"
+        );
+        assert!(narrow.show_toast, "the toast keeps its slot");
+        // the wide window keeps the full job line and the last-check text
+        let wide = status_slots(
+            narrow_job_max_w() + 200.0,
+            SlotInputs {
+                job: true,
+                last_check: true,
+                ..Default::default()
+            },
+        );
+        assert!(!wide.job_bounded);
+        assert!(wide.show_last_check);
+    }
+
+    #[test]
+    fn the_bounded_job_text_is_updating_x_over_n() {
+        // INT-1 (the cluster) owns the numbers; the status slot borrows the
+        // same bounded form for the apply job
+        assert_eq!(
+            job_slot_text("Installing", Some("Updating 3 / 9")),
+            "Updating 3 / 9"
+        );
+        // a scan/check/enrich job (no apply batch): the label IS bounded
+        assert_eq!(job_slot_text("Check updates", None), "Check updates");
     }
 }
