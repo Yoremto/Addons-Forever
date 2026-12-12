@@ -519,14 +519,19 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     egui::Checkbox::new(&mut checked, SELECT_ALL_LABEL)
                         .indeterminate(tri.is_none()),
                 );
-                // AF-UI2-C2 (AFUI-13, lead call D2): "Sel" -> "All"; the
-                // a11y name spells out the action.
-                set_a11y_label(
-                    &resp,
-                    egui::Role::CheckBox,
-                    true,
-                    "Select all visible rows".into(),
-                );
+                // AF-UI2-C2 (AFUI-13, lead call D2): "Sel" -> "All".
+                // AF-UI2-C3 (AFUI-21 / A-4): ONE named info, the TRI-state
+                // baked into the name (egui 0.37 emits no mixed-state node;
+                // the plain set_a11y_label announced nothing about "some").
+                let a11y_name = header_a11y_name(tri);
+                resp.widget_info(move || {
+                    egui::WidgetInfo::selected(
+                        egui::Role::CheckBox,
+                        true,
+                        checked,
+                        a11y_name.clone(),
+                    )
+                });
                 if resp
                     .on_hover_text("Select / deselect all visible rows")
                     .changed()
@@ -605,7 +610,26 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     matches!(badge, Some(crate::rowstate::RowStatus::Failed { .. })),
                     matches!(badge, Some(crate::rowstate::RowStatus::Running { .. })),
                 );
-                let a11y_text = row_a11y_text(a, a11y_status);
+                // AF-UI2-C3 (A-5): the Available version rides the name
+                let avail_for_a11y = a
+                    .pending_update
+                    .as_ref()
+                    .map(|p| p.version.clone())
+                    .or_else(|| {
+                        a.cached_remote
+                            .as_ref()
+                            .and_then(|m| m.files.first())
+                            .map(|f| f.version.clone())
+                    });
+                let a11y_text = row_a11y_text(
+                    a,
+                    if has_update {
+                        avail_for_a11y.as_deref()
+                    } else {
+                        None
+                    },
+                    a11y_status,
+                );
 
                 row.col(|ui| {
                     // AF-UX3a spec 2: the row checkbox is a plain multi-select
@@ -632,8 +656,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         app.focused_row = Some(a.key.clone());
                     }
                     // spec 3: the row's first focus stop reads the WHOLE row
+                    // AF-UI2-C3 (A-4): the name states the selection
                     let chk_on = on;
-                    let row_name = a11y_text.clone();
+                    let row_name = row_a11y_name(&a11y_text, chk_on);
                     chk.widget_info(move || {
                         egui::WidgetInfo::selected(
                             egui::Role::CheckBox,
@@ -1562,14 +1587,49 @@ pub fn discover_results_text(shown: usize, total: u32, cap: usize) -> String {
 /// table is exposed as labeled rows, not as a structured grid with
 /// row/column headers (egui 0.37 emits per-widget names to AccessKit; grid
 /// semantics are an egui limitation, not a shortcut we skipped).
-pub fn row_a11y_text(a: &addons_forever_core::store::AddonState, status: &str) -> String {
+pub fn row_a11y_text(
+    a: &addons_forever_core::store::AddonState,
+    available: Option<&str>,
+    status: &str,
+) -> String {
+    // AF-UI2-C3 (A-5): the Available version rides the name - the core
+    // job is "which addon has an update, to what", and the state word
+    // alone never told a screen-reader user the target version.
+    let avail = available
+        .map(|v| format!(", available {v}"))
+        .unwrap_or_default();
     format!(
-        "{}, {}, installed {}, {}",
+        "{}, {}, installed {}{}, {}",
         a.name,
         source_label(a.provider, &a.external_id),
         a.installed_version.as_deref().unwrap_or("unknown"),
+        avail,
         status
     )
+}
+
+/// AF-UI2-C3 (A-4): the row's full accessible name - the row text with
+/// the selection state baked in ("names state the state"; egui 0.37's
+/// `WidgetInfo::selected` carries the boolean, and the name repeats it in
+/// the words the screen reader speaks).
+pub fn row_a11y_name(row_text: &str, selected: bool) -> String {
+    format!(
+        "{row_text} \u{2014} {}",
+        if selected { "selected" } else { "not selected" }
+    )
+}
+
+/// AF-UI2-C3 (A-4): the header checkbox name encodes the TRI-state -
+/// AccessKit has `Checked::Mixed`, egui 0.37's `WidgetInfo` has no field
+/// for it, so none/some/all lives in the name (the only channel that
+/// reaches the screen reader).
+pub fn header_a11y_name(tri: Option<bool>) -> String {
+    let word = match tri {
+        Some(true) => "all",
+        Some(false) => "none",
+        None => "some",
+    };
+    format!("Select all visible rows: {word} selected")
 }
 
 /// AF-P3-b spec 3: the state word of a row, for [`row_a11y_text`]. The
@@ -3005,23 +3065,27 @@ mod af_ux3b_text_tests {
         // managed, up to date
         let a = a11y_addon("curse:2382", Some("1.60.28"));
         assert_eq!(
-            row_a11y_text(&a, row_status_word(false, false, false, false, false)),
+            row_a11y_text(&a, None, row_status_word(false, false, false, false, false)),
             "BigWigs, CurseForge, installed 1.60.28, up to date"
         );
         // managed, update available
         assert_eq!(
-            row_a11y_text(&a, row_status_word(false, true, false, false, false)),
-            "BigWigs, CurseForge, installed 1.60.28, update available"
+            row_a11y_text(
+                &a,
+                Some("1.60.29"),
+                row_status_word(false, true, false, false, false)
+            ),
+            "BigWigs, CurseForge, installed 1.60.28, available 1.60.29, update available"
         );
         // unmanaged local folder (spec 5 label inside the a11y string)
         let u = a11y_addon("zip:local:My Tweaks", None);
         assert_eq!(
-            row_a11y_text(&u, row_status_word(true, false, false, false, false)),
+            row_a11y_text(&u, None, row_status_word(true, false, false, false, false)),
             "BigWigs, Unmanaged (local folder), installed unknown, unmanaged local folder"
         );
         // failed
         assert_eq!(
-            row_a11y_text(&a, row_status_word(false, false, false, true, false)),
+            row_a11y_text(&a, None, row_status_word(false, false, false, true, false)),
             "BigWigs, CurseForge, installed 1.60.28, failed"
         );
         // the state word picks the first by visual priority: running > failed
@@ -3929,5 +3993,93 @@ mod af_ui2c2_dpi_tests {
         // fractional products floor to a whole pixel, never below 1
         assert_eq!(art_native_px(16.0, 1.3), 20.0);
         assert_eq!(art_native_px(0.4, 1.0), 1.0);
+    }
+}
+
+// AF-UI2-C3 (AFUI-21 / A-4 + A-5): the checkbox a11y contract. The header
+// tri-state announced NOTHING (AccessKit `Checked::Mixed` has no egui 0.37
+// field - name encoding is the API-level fix); the row checkbox carried a
+// name with no selection state and no Available version. The gates below
+// fail at the C2 tip.
+#[cfg(test)]
+mod af_ui2c3_a11y_tests {
+    use super::*;
+    use addons_forever_core::types::ProviderKind;
+
+    fn addon() -> addons_forever_core::store::AddonState {
+        addons_forever_core::store::AddonState {
+            key: "curse:2382".into(),
+            name: "BigWigs".into(),
+            provider: ProviderKind::Curse,
+            external_id: "2382".into(),
+            folders: vec!["BigWigs".into()],
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            fingerprints: vec![],
+            installed_version: None,
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: addons_forever_core::types::Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    #[test]
+    fn the_available_version_rides_the_row_name() {
+        // A-5: the core job is "which addon has an update, to what" - a
+        // screen reader heard the state word, not the target version
+        let a = addon();
+        assert_eq!(
+            row_a11y_text(&a, Some("1.60.29"), "update available"),
+            "BigWigs, CurseForge, installed unknown, available 1.60.29, update available"
+        );
+        // no available version: the old string, untouched (golden parity)
+        assert_eq!(
+            row_a11y_text(&a, None, "up to date"),
+            "BigWigs, CurseForge, installed unknown, up to date"
+        );
+    }
+
+    #[test]
+    fn the_header_name_encodes_the_tri_state() {
+        // A-4: none / some / all, encoded in the name (egui 0.37 emits no
+        // mixed-state node - the name is the accessible fact)
+        assert_eq!(
+            header_a11y_name(header_check_state(0, 0)),
+            "Select all visible rows: none selected"
+        );
+        assert_eq!(
+            header_a11y_name(header_check_state(5, 0)),
+            "Select all visible rows: none selected"
+        );
+        assert_eq!(
+            header_a11y_name(header_check_state(5, 2)),
+            "Select all visible rows: some selected"
+        );
+        assert_eq!(
+            header_a11y_name(header_check_state(5, 5)),
+            "Select all visible rows: all selected"
+        );
+    }
+
+    #[test]
+    fn the_row_name_states_the_selection() {
+        // A-4: "names state the state" - selection is part of the row name
+        assert_eq!(
+            row_a11y_name("BigWigs, up to date", true),
+            "BigWigs, up to date \u{2014} selected"
+        );
+        assert_eq!(
+            row_a11y_name("BigWigs, up to date", false),
+            "BigWigs, up to date \u{2014} not selected"
+        );
     }
 }
