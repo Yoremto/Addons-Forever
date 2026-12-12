@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
 AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A-1), built and verified locally; the
-offline suite is 326 tests (180 core + 146 GUI) with 12 ignored live/profiling
+offline suite is 361 tests (180 core + 181 GUI) with 12 ignored live/profiling
 tests.
 
 ### Added
@@ -88,6 +88,33 @@ tests.
   38 px row clipped the two-line addon row at every zoom); the toolbar,
   header, top bar and Discover budgets carry the font scale; the ellipsized
   version is a content floor and no column drops below the ellipsis budget.
+- AF-UI2-C2 foundations (AFUI-6/7/13/9/11): the contrast & chrome block -
+  one function, two themes: light-theme overrides (weak text 4.8:1 class,
+  hyperlink rgb(0,102,180) 5.6:1), 1 px visible checkbox/field/dialog frames
+  (was 1.0-1.6:1), a progress fill that clears track and panel in both themes,
+  the progress meter gains a named widget, all blessed by WCAG-ratio tests;
+  design tokens (`design.rs`: spacing, control/row/column constants, type
+  scale - the Button 15 pt vs Body 15.5 pt drift closed, color tones and the
+  theme block; zero layout-math changes, the fill contract keeps its numbers);
+  the vocabulary sweep - `phase_label()` is the ONLY phase vocabulary
+  (List addons / Identify sources / Check updates; the swap phase is
+  `swapping`), `Notes` replaces the row `Log`, Remove/Uninstall/Delete is one
+  word, "Sel" -> "All", "-" -> "unknown", "(s)" -> real plurals, `...` -> `…`;
+  the footer gained the never-checked state, counts describe the filtered
+  view ("24 of 300 addons"); selected rows are tinted (the native selection
+  wash, not only the 16 px checkbox).
+- AF-UI2-C2 keyboard & focus (AFUI-4/5) and high-DPI (R-2): Remove,
+  Set-source and Dependencies are real modals (Tab cannot walk out; Escape
+  via the topmost rule; the destructive confirm never dismisses on a click
+  outside; focus returns to the trigger; Skip is focused when Dependencies
+  opens; Options/Changelog/Trace close on Escape); the addons table gained
+  the arrow-navigated row layer - one focus target per row, visible ring,
+  PageUp/PageDown/Home/End, Space selects, Enter opens Options, scroll
+  follows, Ctrl+F focuses the filter and Escape clears it (docs/KEYBOARD.md
+  and About teach it); the OS DPI scale factor is read (never hardcoded -
+  Windows 125/150/200%), pixel art renders at native resolution with
+  nearest sampling, and the min window is expressed in points (README
+  documents the behavior).
 
 ### Changed
 
