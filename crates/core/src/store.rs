@@ -72,6 +72,13 @@ impl AddonState {
     pub fn key(provider: ProviderKind, external_id: &str) -> String {
         format!("{}:{}", provider.as_str(), external_id)
     }
+
+    /// AF-PR2A-1: the `zip:local:<folder>` pseudo-addon row of an unclaimed
+    /// folder. Its `manual` flag is the "never auto-update" marker, not an
+    /// AF-12 source pin.
+    pub fn is_local_pseudo(&self) -> bool {
+        self.provider == ProviderKind::Zip && self.external_id.starts_with("local:")
+    }
 }
 
 impl StateStore {
@@ -107,7 +114,13 @@ impl StateStore {
                 // per-addon flag (the loader collapses legacy ones on read).
                 auto_update: None,
                 ignored: Some(a.ignored),
-                pinned: a.manual,
+                // AF-PR2A-1: a local pseudo-addon's `manual` is the
+                // never-auto-update marker, not an AF-12 source pin. Persisting
+                // it as `pinned = true` makes the AF-PERF local stage's rows
+                // (every folder starts as `zip:local`) outrank the provider
+                // claims of the enrichment stage, so a fresh install is never
+                // adopted.
+                pinned: a.manual && !a.is_local_pseudo(),
                 installed_file_id: a.installed_file_id.clone(),
                 installed_version: a.installed_version.clone(),
             };
@@ -300,6 +313,74 @@ mod tests {
         let text = cfg.to_ini_text();
         assert!(text.contains("[addon curse:2382]"));
         assert!(!text.contains("auto_update = true\n\n[addon"));
+    }
+
+    /// AF-PR2A-1: a local pseudo-addon is persisted as NOT pinned (its
+    /// `manual` flag is the never-auto-update marker), while a real user pin
+    /// (a managed row with `manual = true`) keeps `pinned = true`.
+    #[test]
+    fn write_overrides_keeps_pseudo_rows_unpinned_and_user_pins_pinned() {
+        let mut cfg = AppConfig::default();
+        let mut store = sample();
+        store.upsert(AddonState {
+            key: AddonState::key(ProviderKind::Zip, "local:Junk"),
+            provider: ProviderKind::Zip,
+            external_id: "local:Junk".into(),
+            name: "Junk".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["Junk".into()],
+            fingerprints: vec![],
+            installed_version: None,
+            size_bytes: 0,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: true, // the local pseudo marker, not a user pin
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        });
+        store.upsert(AddonState {
+            key: AddonState::key(ProviderKind::GitHub, "BigWigsMods/BigWigs"),
+            provider: ProviderKind::GitHub,
+            external_id: "BigWigsMods/BigWigs".into(),
+            name: "BigWigs".into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec!["BigWigs".into()],
+            fingerprints: vec![],
+            installed_version: Some("427.8".into()),
+            size_bytes: 0,
+            installed_file_id: Some("rel-9".into()),
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: true, // a real AF-12 pin (source set by hand)
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        });
+        store.write_overrides(&mut cfg);
+        assert!(
+            !cfg.addons["zip:local:Junk"].pinned,
+            "a local pseudo row is not a pin"
+        );
+        assert!(
+            cfg.addons["github:BigWigsMods/BigWigs"].pinned,
+            "a user-pinned managed row stays pinned"
+        );
+        assert!(
+            !cfg.addons["curse:2382"].pinned,
+            "an ordinary managed row is not pinned"
+        );
     }
 
     #[test]

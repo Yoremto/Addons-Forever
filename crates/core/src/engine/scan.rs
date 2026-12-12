@@ -443,8 +443,17 @@ pub fn apply_scan_report(store: &mut StateStore, report: &ScanReport, cfg: &AppC
     // AF-12: user-pinned sources are indexed by their installed folders, so
     // a pin survives provider re-detection and restarts (the pin wins over
     // whatever provider id the scan derived).
+    // AF-PR2A-1: a persisted `zip:local:<folder>` section is NOT a pin - it is
+    // the ini form of a local pseudo-addon (its `manual` flag is the
+    // never-auto-update marker). The AF-PERF local stage writes one per folder
+    // before enrichment, so honouring it as a pin rebinds every provider claim
+    // back onto the source-less row (the fresh-scan adoption regression).
     let mut pins: std::collections::HashMap<String, &AddonOverride> = Default::default();
-    for ov in cfg.addons.values().filter(|o| o.pinned) {
+    for ov in cfg
+        .addons
+        .values()
+        .filter(|o| o.pinned && !o.is_local_pseudo())
+    {
         for f in &ov.folders {
             pins.insert(f.to_lowercase(), ov);
         }
@@ -799,7 +808,7 @@ pub fn spawn_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{RemoteMeta, SearchPage};
+    use crate::types::{RemoteFile, RemoteMeta, SearchPage};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -1921,6 +1930,87 @@ mod tests {
         assert!(
             !asked.contains(&"Alpha".to_string()),
             "hinted folder is not searched: {asked:?}"
+        );
+    }
+
+    /// AF-PR2A-1 (the adoption regression at the merge layer): a persisted
+    /// `zip:local:<folder>` `[addon]` section is NOT an AF-12 pin. The split
+    /// scan commits every folder as a local pseudo-addon BEFORE enrichment, so
+    /// honouring its `manual` flag as a pin rebinds the provider claim back
+    /// onto the source-less row and the install is never adopted.
+    #[test]
+    fn local_pseudo_section_does_not_pin_the_folder_against_providers() {
+        let mut cfg = AppConfig::default();
+        cfg.addons.insert(
+            "zip:local:Alpha".into(),
+            AddonOverride {
+                provider: Some(ProviderKind::Zip),
+                external_id: Some("local:Alpha".into()),
+                name: Some("Alpha".into()),
+                folders: vec!["Alpha".into()],
+                pinned: true, // what the regressed write_overrides persisted
+                ..Default::default()
+            },
+        );
+        let report = ScanReport {
+            matched: vec![ScanMatch {
+                provider: ProviderKind::Curse,
+                external_id: "2382".into(),
+                folders: vec!["Alpha".into()],
+                meta: RemoteMeta {
+                    provider: ProviderKind::Curse,
+                    external_id: "2382".into(),
+                    name: "Alpha".into(),
+                    author: None,
+                    site_url: None,
+                    repo_url: None,
+                    description: None,
+                    icon_url: None,
+                    downloads: None,
+                    updated_at: None,
+                    files: vec![RemoteFile {
+                        file_id: "f9".into(),
+                        version: "9.9.9".into(),
+                        channel: crate::types::Channel::Stable,
+                        file_name: "alpha.zip".into(),
+                        url: "https://example.invalid/alpha.zip".into(),
+                        headers: Default::default(),
+                        flavors: vec![Flavor::Forever],
+                        flavor_meta: true,
+                        date: None,
+                        size: None,
+                        md5: None,
+                        sha1: None,
+                        changelog_url: None,
+                    }],
+                },
+                installed_version: Some("1.0.0".into()),
+            }],
+            unmatched: Vec::new(),
+            scanned_at: 1,
+            folder_sizes: [("Alpha".to_string(), 10u64)].into_iter().collect(),
+        };
+        let mut store = StateStore::default();
+        let alpha = FolderInfo {
+            size_bytes: 10,
+            name: "Alpha".into(),
+            path: PathBuf::from("/nonexistent/AddOns/Alpha"),
+            toc: ParsedToc::default(),
+            curse_fingerprint: None,
+        };
+        apply_scan_report(&mut store, &local_report(vec![alpha]), &cfg);
+        apply_scan_report(&mut store, &report, &cfg);
+        let row = store
+            .addons
+            .values()
+            .find(|a| a.folders.contains(&"Alpha".into()));
+        let row = row.expect("Alpha has exactly one owner row");
+        assert_eq!(
+            (row.provider, row.external_id.as_str()),
+            (ProviderKind::Curse, "2382"),
+            "the provider claim binds; the persisted local pseudo-source does \
+             not pin the folder back (store: {:?})",
+            store.addons.keys().collect::<Vec<_>>()
         );
     }
 

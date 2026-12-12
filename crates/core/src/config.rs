@@ -275,6 +275,22 @@ pub struct AddonOverride {
     pub installed_version: Option<String>,
 }
 
+impl AddonOverride {
+    /// AF-PR2A-1: a `zip:local:<folder>` section is the persisted form of a
+    /// local pseudo-addon (a folder no provider has claimed), NOT a user pin.
+    /// The AF-PERF local stage commits every folder as a pseudo-addon before
+    /// enrichment, so these sections exist transiently on every fresh startup;
+    /// treating one as a pin rebinds the provider claim back onto the
+    /// source-less row and the install is never adopted.
+    pub fn is_local_pseudo(&self) -> bool {
+        self.provider == Some(ProviderKind::Zip)
+            && self
+                .external_id
+                .as_deref()
+                .is_some_and(|e| e.starts_with("local:"))
+    }
+}
+
 impl AppConfig {
     pub fn config_path(dir: &Path) -> PathBuf {
         dir.join("addons-forever.ini")

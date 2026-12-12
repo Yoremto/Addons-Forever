@@ -9,8 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4), built and verified locally; the offline
-suite is 305 tests (179 core + 126 GUI) with 12 ignored live/profiling tests.
+AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A-1), built and verified locally; the
+offline suite is 312 tests (181 core + 131 GUI) with 12 ignored live/profiling
+tests.
 
 ### Added
 
@@ -198,6 +199,20 @@ suite is 305 tests (179 core + 126 GUI) with 12 ignored live/profiling tests.
   GitHub binding of the same release. Interface numbers are now parsed into
   `HubGameVersion::interface` for capability use and never surface as the
   version when a tag-style one exists; `file_id` stays `tag_name`-based.
+- AF-PR2A-1: a fresh (no-config) startup ADOPTS the existing addon set - every
+  detected folder binds to a provider (fingerprint/TOC-id first, the per-folder
+  name search as the fallback, default CurseForge), as it did before the AF-PERF
+  scan split. The split commits every folder as a `zip:local` pseudo-addon
+  before enrichment, and `write_overrides` persisted that row's `manual` flag
+  as `pinned = true` in the `[addon zip:local:<folder>]` section; the AF-12 pin
+  rule (a pin outranks provider detection) then rebound every enrichment claim
+  back onto the source-less row, so a first run listed the addons and bound
+  none of them - and the persisted pseudo-pin kept rebounding them on every
+  later scan. A local pseudo section is not a pin: it is no longer written as
+  one, and one already in the ini is ignored when rebinding. The `[hint]` cache
+  and its zero-request warm start are unchanged - the adoption binding IS the
+  hint the first scan persists, the warm walk receives no folders, and a folder
+  matching nothing stays a source-less `zip:local` row.
 
 ## [0.3.11] - 2026-11-26
 

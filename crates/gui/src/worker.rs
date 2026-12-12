@@ -1745,9 +1745,12 @@ async fn run_enrich(
         }
     };
     let fut = async {
+        // AF-PR2A-1: the test seam drives the PRODUCTION enrichment path
+        // (`enrich_with_hints` -> the concurrent provider walk), so a startup
+        // test exercises the same sequence the shipped binary runs.
         if let Some(provs) = providers_in.as_ref() {
             let refs: Vec<&dyn Provider> = provs.iter().map(|p| p.as_ref()).collect();
-            scan::enrich_with_providers(&ctx, &refs, folders, &sel, &mut progress, &cancel).await
+            scan::enrich_with_hints(&ctx, &refs, folders, &sel, &mut progress, &cancel).await
         } else {
             let reg = Registry::new(&ctx);
             let refs: Vec<&dyn Provider> =
@@ -3134,7 +3137,10 @@ mod startup_profile {
         ev_rx: mpsc::UnboundedReceiver<Ev>,
         /// The worker's data dir: where the ini lives (`AppConfig::config_path`).
         data_dir: PathBuf,
-        _tmp: tempfile::TempDir,
+        /// AF-PR2A-1: guards the fixture dirs; a multi-session test keeps the
+        /// dirs alive by booting session 1 with `None` and passing the dir's
+        /// own tempdir to the last session.
+        _tmp: Option<tempfile::TempDir>,
     }
 
     /// Boot the real worker against a synthetic installation.
@@ -3252,7 +3258,7 @@ mod startup_profile {
             cmd_tx,
             ev_rx,
             data_dir,
-            _tmp: tmp,
+            _tmp: Some(tmp),
         }
     }
 
@@ -3494,6 +3500,269 @@ mod startup_profile {
                 "the saved binding is exactly what the scan produced (stub binds folder ids)"
             );
         }
+    }
+
+    /// AF-PR2A-1: boot the real worker against an EXISTING data dir (the ini
+    /// on disk is the config: fresh, or warm from a previous run) and an
+    /// EXISTING AddOns fixture, with the given provider set and online gate.
+    /// `tmp` guards the fixture dirs (a multi-session test releases it).
+    async fn boot_at(
+        tmp: Option<tempfile::TempDir>,
+        data_dir: std::path::PathBuf,
+        addons_dir: std::path::PathBuf,
+        offline: bool,
+        providers: Vec<Arc<dyn addons_forever_core::types::Provider>>,
+    ) -> Harness {
+        // the ini on disk IS the session's config: a warm start loads the
+        // `[hint]` cache and `[addon]` sections the previous session saved
+        let mut cfg = AppConfig::load(&AppConfig::config_path(&data_dir)).expect("load ini");
+        cfg.app.addons_dir = Some(addons_dir.display().to_string());
+        cfg.app.auto_detect = false;
+        cfg.app.flavor = Flavor::Forever;
+        cfg.network.offline = offline;
+        cfg.ui.scan_on_start = true;
+        cfg.updates.check_on_startup = false;
+        cfg.updates.auto_update = false;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Ev>();
+        let worker_tx = cmd_tx.clone();
+        let worker_data_dir = data_dir.clone();
+        std::thread::Builder::new()
+            .name("adoption-worker".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("adoption runtime");
+                rt.block_on(run_inner(
+                    worker_tx,
+                    &mut cmd_rx,
+                    &ev_tx,
+                    Arc::new(cfg),
+                    worker_data_dir,
+                    "adoption",
+                    None,
+                    providers,
+                    None,
+                    None,
+                ));
+            })
+            .expect("spawn adoption worker");
+        Harness {
+            cmd_tx,
+            ev_rx,
+            data_dir,
+            _tmp: tmp,
+        }
+    }
+
+    /// AF-PR2A-1: the adoption boot - a FRESH config (no `[hint]` cache), an
+    /// online gate, and a stub provider set whose claims model the real
+    /// fallback (`perf::stubs`: TOC/fingerprint ids bind Curse/Tukui/WoWInterface/
+    /// GitHub; name-only folders bind through the Hub per-folder search). The
+    /// fixture is materialised once, so the harness sees exactly the folders
+    /// the stubs claim.
+    async fn boot_adoption(
+        addons: usize,
+        latency: Duration,
+        offline: bool,
+    ) -> (Harness, [Arc<std::sync::atomic::AtomicUsize>; 5]) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let addons_dir = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let specs = fixture::write_addons_dir_opts(&addons_dir, addons, 11, 3, 4096);
+        let (stubs, counts) = addons_forever_core::engine::perf::stubs(&specs, latency);
+        let providers: Vec<Arc<dyn addons_forever_core::types::Provider>> = stubs
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn addons_forever_core::types::Provider>)
+            .collect();
+        (
+            boot_at(Some(tmp), data_dir, addons_dir, offline, providers).await,
+            counts,
+        )
+    }
+
+    /// Drive a booted worker to the settled enrichment and return
+    /// (resolved, unresolved, the final rows).
+    async fn settle_adoption(
+        h: &mut Harness,
+    ) -> (usize, usize, Vec<addons_forever_core::store::AddonState>) {
+        let t0 = Instant::now();
+        let mut resolved = 0usize;
+        let mut unresolved = usize::MAX;
+        let mut rows: Vec<addons_forever_core::store::AddonState> = Vec::new();
+        let mut done = false;
+        while t0.elapsed() < Duration::from_secs(60) && !done {
+            tokio::select! {
+                ev = h.ev_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    match ev {
+                        Ev::StateFull { addons } => rows = addons,
+                        Ev::StatePatch { .. } => {}
+                        Ev::EnrichDone { resolved: r, unresolved: u } => {
+                            resolved = r;
+                            unresolved = u;
+                            done = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(done, "startup enrichment settles");
+        // let the settle's ini save land
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (resolved, unresolved, rows)
+    }
+
+    /// AF-PR2A-1 (owner regression, red on base): a FRESH startup must ADOPT
+    /// the existing addon set - every detected folder ends up with a source
+    /// (fingerprint/TOC-id match, or the name-search fallback), exactly as
+    /// before the AF-PERF scan split. A startup that lists rows and resolves
+    /// none is the bug the owner reported.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_startup_adopts_the_existing_addon_set() {
+        let (mut h, _counts) = boot_adoption(25, Duration::from_millis(1), false).await;
+        let (resolved, unresolved, rows) = settle_adoption(&mut h).await;
+        let state = AppConfig::load(&AppConfig::config_path(&h.data_dir)).expect("reload ini");
+        let managed = rows.iter().filter(|a| !a.is_local_pseudo()).count();
+        assert_eq!(
+            resolved,
+            25,
+            "fresh startup binds every folder (resolved {resolved}, unresolved \
+             {unresolved}, rows {}, hints {:?})",
+            rows.len(),
+            state.hints.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(managed, 25, "every row carries a source after adoption");
+        assert_eq!(
+            rows.len(),
+            25,
+            "one row per folder (the local pseudo row is superseded, not kept \
+             beside the managed row)"
+        );
+        assert_eq!(
+            state.hints.len(),
+            25,
+            "the adoption result is the hint cache (warm start reuses it)"
+        );
+    }
+
+    /// AF-PR2A-1: the offline gate is unchanged - an offline fresh startup
+    /// makes ZERO provider requests and every folder stays a source-less
+    /// `zip:local` row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_startup_refuses_to_bind() {
+        use std::sync::atomic::Ordering;
+        let (mut h, counts) = boot_adoption(25, Duration::from_millis(1), true).await;
+        let (resolved, _unresolved, rows) = settle_adoption(&mut h).await;
+        let state = AppConfig::load(&AppConfig::config_path(&h.data_dir)).expect("reload ini");
+        assert_eq!(resolved, 0, "offline binds nothing");
+        assert_eq!(rows.len(), 25, "the local list is final");
+        assert!(
+            rows.iter().all(|a| a.is_local_pseudo()),
+            "offline: every row stays a source-less local pseudo-addon"
+        );
+        assert!(state.hints.is_empty(), "offline writes no hint bindings");
+        let total: usize = counts.iter().map(|c| c.load(Ordering::SeqCst)).sum();
+        assert_eq!(total, 0, "offline makes zero provider requests");
+    }
+
+    /// AF-PR2A-1: the perf property of the `[hint]` cache - a warm startup
+    /// (the adoption of the first run persisted the bindings) resolves every
+    /// folder locally: the provider walk receives NO folders, so the per-folder
+    /// name searches stay at ZERO (the Hub search pattern is `1 request per
+    /// folder`; the shipped AF-PERF-c patterns charge each provider's fixed
+    /// scan call, 8 requests total at an empty walk, none of them a search).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warm_startup_reuses_the_hint_cache_with_zero_requests() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let addons_dir = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let specs = fixture::write_addons_dir_opts(&addons_dir, 25, 11, 3, 4096);
+        // session 1: the fresh adoption (the binding result persists as hints)
+        let (stubs, _counts1) = addons_forever_core::engine::perf::stubs_pattern(
+            &specs,
+            Duration::from_millis(1),
+            false,
+        );
+        let providers: Vec<Arc<dyn addons_forever_core::types::Provider>> = stubs
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn addons_forever_core::types::Provider>)
+            .collect();
+        let mut h = boot_at(None, data_dir.clone(), addons_dir.clone(), false, providers).await;
+        let (resolved1, _, _) = settle_adoption(&mut h).await;
+        assert_eq!(resolved1, 25, "session 1 adopts the set");
+        // session 2: the same ini (hints + rows loaded), a fresh stub set
+        let (stubs, counts2) = addons_forever_core::engine::perf::stubs_pattern(
+            &specs,
+            Duration::from_millis(1),
+            false,
+        );
+        let providers: Vec<Arc<dyn addons_forever_core::types::Provider>> = stubs
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn addons_forever_core::types::Provider>)
+            .collect();
+        let mut h2 = boot_at(Some(tmp), data_dir, addons_dir, false, providers).await;
+        let (resolved2, _, rows2) = settle_adoption(&mut h2).await;
+        let per: Vec<usize> = counts2.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+        let total: usize = per.iter().sum();
+        assert_eq!(resolved2, 25, "warm startup binds every folder from hints");
+        assert!(
+            rows2.iter().all(|a| !a.is_local_pseudo()),
+            "warm rows keep their sources"
+        );
+        // the walk receives no folders (every binding is a local hint): the
+        // per-folder Hub search is exactly zero, and each provider pays only
+        // its fixed empty-walk pattern (curse 2+1, tukui 1, mmoui 1, github 3).
+        assert_eq!(per[4], 0, "warm startup: zero Hub name searches");
+        assert_eq!(
+            total, 8,
+            "warm walk = the fixed provider-call pattern: {per:?}"
+        );
+    }
+
+    /// AF-PR2A-1: no false bindings - a folder no provider claims (and no
+    /// `[hint]` remembers) stays a source-less `zip:local` row; the folders the
+    /// providers do claim are bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unmatched_folder_stays_unmanaged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let addons_dir = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let specs = fixture::write_addons_dir_opts(&addons_dir, 25, 11, 3, 4096);
+        // the stub set claims only the first 20 fixture folders
+        let (stubs, _counts) =
+            addons_forever_core::engine::perf::stubs(&specs[..20], Duration::from_millis(1));
+        let providers: Vec<Arc<dyn addons_forever_core::types::Provider>> = stubs
+            .into_iter()
+            .map(|s| Arc::new(s) as Arc<dyn addons_forever_core::types::Provider>)
+            .collect();
+        let mut h = boot_at(Some(tmp), data_dir, addons_dir, false, providers).await;
+        let (resolved, _unresolved, rows) = settle_adoption(&mut h).await;
+        let state = AppConfig::load(&AppConfig::config_path(&h.data_dir)).expect("reload ini");
+        assert_eq!(resolved, 20, "the claimed folders bind");
+        let local: Vec<&String> = rows
+            .iter()
+            .filter(|a| a.is_local_pseudo())
+            .map(|a| &a.external_id)
+            .collect();
+        assert_eq!(local.len(), 5, "the 5 unclaimed folders stay local");
+        let names: Vec<&str> = specs[20..].iter().map(|s| s.folder.as_str()).collect();
+        for name in names {
+            assert!(
+                local
+                    .iter()
+                    .any(|id| id.as_str() == format!("local:{name}")),
+                "{name} stays a source-less zip:local row"
+            );
+        }
+        assert_eq!(state.hints.len(), 20, "no hint is written for a local row");
     }
 
     /// The startup timeline table (offline). Baseline for AF-PERF.
