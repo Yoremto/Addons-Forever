@@ -1475,6 +1475,10 @@ mod tests {
     #[tokio::test]
     async fn fresh_window_skips_refetch_background_refetches_explicit() {
         let mut store = StateStore::default();
+        // ONE clock read for the whole test: the store stamp and the
+        // "untouched" assertion must name the same instant (two now_unix()
+        // calls straddling a second boundary made this flake on CI)
+        let t0 = now_unix();
         // one curse addon, freshly checked, cache holds a newer file
         let mut st = state(ProviderKind::Curse, "2382", &["BigWigs"]);
         st.installed_file_id = Some("old-file".into());
@@ -1483,8 +1487,8 @@ mod tests {
             "2382",
             vec![file("new", "1.2.0", 100), file("old-file", "1.0.0", 50)],
         ));
-        st.cached_at = Some(now_unix());
-        st.last_checked = Some(now_unix());
+        st.cached_at = Some(t0);
+        st.last_checked = Some(t0);
         store.upsert(st);
 
         // background (window = 600 s): the addon is fresh → zero meta() calls
@@ -1523,7 +1527,7 @@ mod tests {
         // and last_checked is untouched (it is not "just checked" by a skip)
         assert_eq!(
             store.get(ProviderKind::Curse, "2382").unwrap().cached_at,
-            Some(now_unix())
+            Some(t0)
         );
 
         // explicit user check (None window): refetch, one meta() call
