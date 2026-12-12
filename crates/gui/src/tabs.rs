@@ -332,17 +332,18 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     cmds.push(Cmd::ApplyKey(k));
                 }
             }
-            if ui
+            let bulk_remove = ui
                 .button(format!("Remove ({})", sel_keys.len()))
-                .on_hover_text("Remove the selected addons (asks first)")
-                .clicked()
-            {
+                .on_hover_text("Remove the selected addons (asks first)");
+            if bulk_remove.clicked() {
                 crate::app::open_remove_dialog(
                     &mut app.remove_dialog,
                     crate::app::RemoveDialog::bulk(&app.selection, &rows),
                 );
                 // AF-P3-b spec 2: Cancel gets focus (Enter = cancel)
                 app.dialog_focus_request = true;
+                // AF-UI2-C2 (AFUI-4): focus returns to the toolbar on close
+                app.modal_return_focus = Some(bulk_remove.id);
             }
             if ui.button("Clear selection").clicked() {
                 app.selection.clear();
@@ -707,18 +708,20 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                 let _ = open::that(&url);
                             }
                         }
-                        if ui
+                        let options = ui
                             .small_button("Options")
-                            .on_hover_text("Options: channel / ignore / source")
-                            .clicked()
-                        {
+                            .on_hover_text("Options: channel / ignore / source");
+                        if options.clicked() {
+                            // AF-UI2-C2 (AFUI-4): focus returns here on close
+                            app.modal_return_focus = Some(options.id);
                             acts.push(Act::OpenMenu(a.key.clone()));
                         }
-                        if ui
+                        let remove = ui
                             .small_button("Remove")
-                            .on_hover_text("Remove this addon (asks first)")
-                            .clicked()
-                        {
+                            .on_hover_text("Remove this addon (asks first)");
+                        if remove.clicked() {
+                            // AF-UI2-C2 (AFUI-4): focus returns here on close
+                            app.modal_return_focus = Some(remove.id);
                             acts.push(Act::ConfirmUninstall(a.key.clone(), a.name.clone()));
                         }
                     });

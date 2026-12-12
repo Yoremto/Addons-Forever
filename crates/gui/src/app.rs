@@ -224,6 +224,34 @@ pub fn enrich_progress_phase(scanning: bool, checking: bool) -> (bool, bool) {
     (scanning, false)
 }
 
+/// AF-UI2-C2 (AFUI-4): Escape closes the topmost modal, and only when no
+/// popup (combo/popup menu) rides above it - the same rule egui's
+/// `ModalResponse::should_close` enforces, as a testable pure function.
+pub fn modal_escape_close(top_modal: bool, popup_open: bool, escape_pressed: bool) -> bool {
+    top_modal && !popup_open && escape_pressed
+}
+
+/// AF-UI2-C2 (AFUI-4): the Remove confirm's close rule. Click-outside is
+/// DISABLED for the destructive confirm (the mouse-only rule, lead call D6,
+/// is protective - dismissal is the keyboard path: Escape, or focus + Enter
+/// on Cancel).
+pub fn remove_modal_close(
+    top_modal: bool,
+    popup_open: bool,
+    escape_pressed: bool,
+    backdrop_clicked: bool,
+    cancel_clicked: bool,
+) -> bool {
+    let _ = backdrop_clicked; // NEVER a dismissal for this dialog
+    cancel_clicked || modal_escape_close(top_modal, popup_open, escape_pressed)
+}
+
+/// AF-UI2-C2 (AFUI-4): the Dependencies dialog focuses Skip on open
+/// (today: nothing is focused - the plan's named gap).
+pub fn deps_focus_on_open() -> &'static str {
+    "skip"
+}
+
 /// AF-UI2-C2 (AFUI-9): the footer's count text. Unfiltered: the plain
 /// count; filtered: "24 of 300 addons" - the footer describes the view.
 pub fn footer_counts_text(total: usize, visible: usize) -> String {
@@ -530,6 +558,10 @@ pub fn cancel_remove_dialog(state: &mut Option<RemoveDialog>) {
 pub enum ModalDialog {
     Remove,
     Source,
+    // AF-UI2-C2 (AFUI-4): the deps Escape now rides the Modal's own
+    // topmost Escape rule (same semantics: Escape = Skip); the table row
+    // stays the documented model (pinned by the keyboard-model tests).
+    #[allow(dead_code)]
     Deps,
 }
 
@@ -561,6 +593,9 @@ pub fn dialog_key_outcome(dlg: ModalDialog, focused: &str, key: DialogKey) -> &'
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogKey {
     Enter,
+    // AFUI-4: Escape rides the Modal's topmost rule at the render sites;
+    // the table row documents the model (pinned by the keyboard tests).
+    #[allow(dead_code)]
     Escape,
 }
 
@@ -786,6 +821,9 @@ pub struct AppGui {
     pub check_clean: bool,
     pub quit: bool,
     pub addon_menu: Option<String>,
+    /// AF-UI2-C2 (AFUI-4): the widget focus is RESTORED to when a modal
+    /// closes (the trigger button; focus-return pattern).
+    pub modal_return_focus: Option<egui::Id>,
     /// key -> (phase, fraction 0..1) for addons currently downloading/installing.
     pub busy: std::collections::BTreeMap<String, (String, f32)>,
     /// value of [ui] scale currently applied via egui zoom_factor
@@ -899,6 +937,7 @@ impl AppGui {
             check_clean: false,
             quit: false,
             addon_menu: None,
+            modal_return_focus: None,
             busy: Default::default(),
             applied_scale: -1.0,
             applied_theme: None,
@@ -1006,6 +1045,7 @@ impl AppGui {
             check_clean: false,
             quit: false,
             addon_menu: None,
+            modal_return_focus: None,
             busy: Default::default(),
             applied_scale: -1.0,
             applied_theme: None,
@@ -2091,82 +2131,101 @@ impl AppGui {
         }
     }
 
+    /// AF-UI2-C2 (AFUI-4): focus returns to the trigger when a modal closes
+    /// (the pattern AFUI-5 reuses): the stored widget id gets the focus.
+    fn restore_modal_focus(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.modal_return_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
     pub fn dialogs(&mut self, ctx: &egui::Context) {
         // dependency prompt: a fresh install declared addons that are not installed
         if let Some(dlg) = self.dep_dialog.clone() {
             let mut entries = dlg.entries;
             let mut cmds: Vec<Cmd> = Vec::new();
             let mut close = false;
-            egui::Window::new("Dependencies")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(format!(
-                        "“{}” declares addons it depends on that are not installed:",
-                        dlg.addon
-                    ));
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(crate::design::window::DEPS_LIST_MAX_H)
-                        .show(ui, |ui| {
-                            for e in entries.iter_mut() {
-                                let mut label = e.name.clone();
-                                label.push_str(if e.required {
-                                    "  (required)"
-                                } else {
-                                    "  (optional)"
-                                });
-                                match &e.source {
-                                    None => label.push_str("  -  not found in providers"),
-                                    // name the resolved project: provider ids are
-                                    // recycled (a search hit is not a guarantee)
-                                    Some((provider, id)) => {
-                                        label.push_str(&format!("  -  {} #{id}", provider.label()))
-                                    }
-                                }
-                                ui.add_enabled_ui(e.source.is_some(), |ui| {
-                                    ui.checkbox(&mut e.checked, label);
-                                });
-                            }
-                        });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let any = entries.iter().any(|e| e.checked && e.source.is_some());
-                        if ui
-                            .add_enabled(any, egui::Button::new("Install selected"))
-                            .clicked()
-                        {
-                            // AF-UI2-C1 (AFUI-1a): dep installs arm the apply
-                            // phase (count of installable checked entries).
-                            self.applying.start(
-                                entries
-                                    .iter()
-                                    .filter(|e| e.checked && e.source.is_some())
-                                    .count(),
-                            );
-                            for e in entries.iter().filter(|e| e.checked) {
-                                if let Some((provider, id)) = &e.source {
-                                    cmds.push(Cmd::InstallNew {
-                                        provider: *provider,
-                                        external_id: id.clone(),
-                                        name: e.name.clone(),
-                                        channel: None,
-                                    });
+            // AF-UI2-C2 (AFUI-4): a real Modal - focus LOCK (Tab cannot walk
+            // into the table behind it), Escape = Skip (ships, AF-P3-b
+            // spec 2), a click outside = Skip (installs nothing). Skip gets
+            // the keyboard focus on open (the safe default; deps_focus_on_open).
+            let focus_open = std::mem::take(&mut self.dialog_focus_request);
+            let resp = egui::Modal::new(egui::Id::unique("deps-modal")).show(ctx, |ui| {
+                ui.heading("Dependencies");
+                ui.label(format!(
+                    "“{}” declares addons it depends on that are not installed:",
+                    dlg.addon
+                ));
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(crate::design::window::DEPS_LIST_MAX_H)
+                    .show(ui, |ui| {
+                        for e in entries.iter_mut() {
+                            let mut label = e.name.clone();
+                            label.push_str(if e.required {
+                                "  (required)"
+                            } else {
+                                "  (optional)"
+                            });
+                            match &e.source {
+                                None => label.push_str("  -  not found in providers"),
+                                // name the resolved project: provider ids are
+                                // recycled (a search hit is not a guarantee)
+                                Some((provider, id)) => {
+                                    label.push_str(&format!("  -  {} #{id}", provider.label()))
                                 }
                             }
-                            close = true;
-                        }
-                        if ui.button("Skip").clicked() {
-                            close = true;
+                            ui.add_enabled_ui(e.source.is_some(), |ui| {
+                                ui.checkbox(&mut e.checked, label);
+                            });
                         }
                     });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let any = entries.iter().any(|e| e.checked && e.source.is_some());
+                    if ui
+                        .add_enabled(any, egui::Button::new("Install selected"))
+                        .clicked()
+                    {
+                        // AF-UI2-C1 (AFUI-1a): dep installs arm the apply
+                        // phase (count of installable checked entries).
+                        self.applying.start(
+                            entries
+                                .iter()
+                                .filter(|e| e.checked && e.source.is_some())
+                                .count(),
+                        );
+                        for e in entries.iter().filter(|e| e.checked) {
+                            if let Some((provider, id)) = &e.source {
+                                cmds.push(Cmd::InstallNew {
+                                    provider: *provider,
+                                    external_id: id.clone(),
+                                    name: e.name.clone(),
+                                    channel: None,
+                                });
+                            }
+                        }
+                        close = true;
+                    }
+                    let skip = ui.button("Skip");
+                    if focus_open && deps_focus_on_open() == "skip" {
+                        skip.request_focus();
+                    }
+                    if skip.clicked() {
+                        close = true;
+                    }
                 });
+            });
+            if resp.should_close() {
+                // Escape (topmost) / backdrop = Skip: installs nothing
+                close = true;
+            }
             for c in cmds {
                 self.send(c);
             }
             if close {
                 self.dep_dialog = None;
+                self.restore_modal_focus(ctx);
             } else if let Some(cur) = &mut self.dep_dialog {
                 cur.entries = entries;
             }
@@ -2274,18 +2333,6 @@ impl AppGui {
         // Set-source and Dependencies dialogs; Dependencies Escape = Skip, it
         // installs nothing, exactly the Skip button's semantics). The pure
         // rule table is [`dialog_key_outcome`].
-        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc_pressed && dialog_key_outcome(ModalDialog::Remove, "", DialogKey::Escape) == "cancel"
-        {
-            cancel_remove_dialog(&mut self.remove_dialog);
-        }
-        if esc_pressed && dialog_key_outcome(ModalDialog::Source, "", DialogKey::Escape) == "cancel"
-        {
-            self.source_editor = None;
-        }
-        if esc_pressed && dialog_key_outcome(ModalDialog::Deps, "", DialogKey::Escape) == "cancel" {
-            self.dep_dialog = None;
-        }
         if let Some(dlg) = self.remove_dialog.clone() {
             let title = if dlg.targets.len() == 1 {
                 "Remove addon?".to_string()
@@ -2293,73 +2340,83 @@ impl AppGui {
                 format!("Remove {} addons?", dlg.targets.len())
             };
             let mut cmds: Vec<Cmd> = Vec::new();
-            let mut open = true;
             let mut dismissed = false;
             // AF-P3-b spec 2: the safe default gets keyboard focus on open
             // (Cancel, [`remove_dialog_focus_on_open`]) - Enter on a freshly
             // opened dialog cancels; Tab/arrow traversal is egui's.
             let focus_open = std::mem::take(&mut self.dialog_focus_request);
-            egui::Window::new(title)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    if dlg.targets.len() == 1 {
-                        ui.label(format!(
-                            "Delete the folders of “{}” from the AddOns directory?",
-                            dlg.targets[0].1
-                        ));
-                    } else {
-                        ui.label("Delete the folders of these addons from the AddOns directory?");
-                        egui::ScrollArea::vertical()
-                            .max_height(crate::design::window::REMOVE_LIST_MAX_H)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for (_, name) in &dlg.targets {
-                                    ui.label(egui::RichText::new(name).strong());
-                                }
-                            });
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        // MOUSE-ONLY BY DESIGN (spec 2): the destructive
-                        // confirm is never bound to a key - Enter/Space on a
-                        // focused confirm are suppressed here. The keyboard
-                        // path to dismissal is Cancel (focused on open) or
-                        // Escape.
-                        let confirm = ui.button(if dlg.targets.len() == 1 {
-                            "Remove"
-                        } else {
-                            "Remove all"
-                        });
-                        // mouse click fires; keyboard activation fires only if
-                        // the table binds the key (it returns "ignore" for
-                        // the confirm: MOUSE-ONLY BY DESIGN)
-                        let confirm_enter =
-                            dialog_key_outcome(ModalDialog::Remove, "confirm", DialogKey::Enter);
-                        if confirm.clicked_by(egui::PointerButton::Primary)
-                            || key_activation_fires(&confirm, confirm_enter)
-                        {
-                            for key in confirm_remove_dialog(&mut self.remove_dialog) {
-                                cmds.push(Cmd::Uninstall(key));
+            // AF-UI2-C2 (AFUI-4): a real Modal (focus lock). The close rule
+            // is the test-pinned [`remove_modal_close`]: Cancel, Escape
+            // (topmost, no popup) - NEVER a click outside: the destructive
+            // confirm does not dismiss on an stray click (lead call D6 keeps
+            // the mouse-only confirm; AFUI-4 closes the keyboard REACH).
+            let resp = egui::Modal::new(egui::Id::unique("remove-confirm")).show(ctx, |ui| {
+                ui.heading(title);
+                if dlg.targets.len() == 1 {
+                    ui.label(format!(
+                        "Delete the folders of “{}” from the AddOns directory?",
+                        dlg.targets[0].1
+                    ));
+                } else {
+                    ui.label("Delete the folders of these addons from the AddOns directory?");
+                    egui::ScrollArea::vertical()
+                        .max_height(crate::design::window::REMOVE_LIST_MAX_H)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (_, name) in &dlg.targets {
+                                ui.label(egui::RichText::new(name).strong());
                             }
-                            dismissed = true;
-                        }
-                        let cancel = ui.button("Cancel");
-                        // the focus target comes from the model: Cancel
-                        if focus_open && remove_dialog_focus_on_open() == "cancel" {
-                            cancel.request_focus();
-                        }
-                        if cancel.clicked() {
-                            dismissed = true;
-                        }
+                        });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    // MOUSE-ONLY BY DESIGN (spec 2): the destructive
+                    // confirm is never bound to a key - Enter/Space on a
+                    // focused confirm are suppressed here. The keyboard
+                    // path to dismissal is Cancel (focused on open) or
+                    // Escape.
+                    let confirm = ui.button(if dlg.targets.len() == 1 {
+                        "Remove"
+                    } else {
+                        "Remove all"
                     });
+                    // mouse click fires; keyboard activation fires only if
+                    // the table binds the key (it returns "ignore" for
+                    // the confirm: MOUSE-ONLY BY DESIGN)
+                    let confirm_enter =
+                        dialog_key_outcome(ModalDialog::Remove, "confirm", DialogKey::Enter);
+                    if confirm.clicked_by(egui::PointerButton::Primary)
+                        || key_activation_fires(&confirm, confirm_enter)
+                    {
+                        for key in confirm_remove_dialog(&mut self.remove_dialog) {
+                            cmds.push(Cmd::Uninstall(key));
+                        }
+                        dismissed = true;
+                    }
+                    let cancel = ui.button("Cancel");
+                    // the focus target comes from the model: Cancel
+                    if focus_open && remove_dialog_focus_on_open() == "cancel" {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        dismissed = true;
+                    }
                 });
-            // confirm, Cancel, Escape and the close button all dismiss; the
-            // confirm has already queued exactly the named addons above
-            if dismissed || !open {
+            });
+            // the close rule the tests pin: Cancel, confirm, Escape
+            // (topmost, no popup); a backdrop click NEVER dismisses
+            // the destructive confirm
+            let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let rule_close = remove_modal_close(
+                resp.is_top_modal,
+                resp.any_popup_open,
+                esc,
+                resp.backdrop_response.clicked(),
+                false, // Cancel/confirm are `dismissed` above
+            );
+            if dismissed || rule_close {
                 cancel_remove_dialog(&mut self.remove_dialog);
+                self.restore_modal_focus(ctx);
             }
             for c in cmds {
                 self.send(c);
@@ -2370,11 +2427,12 @@ impl AppGui {
             // AF-P3-b spec 2: the text field (the point of this dialog) takes
             // focus on open; Enter submits it (Apply). Escape = Cancel.
             let focus_open = std::mem::take(&mut self.dialog_focus_request);
-            egui::Window::new("Set addon source")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            // AF-UI2-C2 (AFUI-4): Modal (focus lock). Escape = Cancel, a
+            // click outside = Cancel: both are no-side-effect dismissals,
+            // the dialog's rule from the start (AF-P3-b spec 2).
+            let resp = egui::Modal::new(egui::Id::unique("set-source-modal"))
                 .show(ctx, |ui| {
+                    ui.heading("Set addon source");
                     ui.label("Manually bind this addon to a provider id:\nCurseForge: numeric mod id  |  GitHub: owner/repo  |  Tukui: slug\nMMOUI: file id  |  WowUp Hub: numeric id  |  Zip: download URL");
                     let mut provider = ed.provider;
                     egui::ComboBox::from_id_salt("src-provider")
@@ -2423,6 +2481,7 @@ impl AppGui {
                         }
                         if ui.button("Cancel").clicked() {
                             self.source_editor = None;
+                            self.restore_modal_focus(ctx);
                         }
                     });
                     // store edited id back
@@ -2431,8 +2490,28 @@ impl AppGui {
                         e.provider = provider;
                     }
                 });
+            if resp.should_close() && self.source_editor.is_some() {
+                self.source_editor = None;
+                self.restore_modal_focus(ctx);
+            }
         }
 
+        // AF-UI2-C2 (AFUI-4): the three destructive-ish dialogs are Modals
+        // now and consume Escape themselves (is_top_modal rules). The
+        // remaining windows - Options / Changelog / Trace - get the SAME
+        // Escape contract: it closes the topmost open one, one press each.
+        // (The modal Escape rules stay pinned by [`dialog_key_outcome`].)
+        let esc_left = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc_left {
+            if self.addon_menu.is_some() {
+                self.addon_menu = None;
+                self.restore_modal_focus(ctx);
+            } else if self.changelog.is_some() {
+                self.changelog = None;
+            } else if self.trace_view.is_some() {
+                self.trace_view = None;
+            }
+        }
         if let Some(cl) = &mut self.changelog {
             let mut open = cl.open;
             egui::Window::new(format!("Changelog: {}", cl.title))
@@ -3991,5 +4070,42 @@ mod af_ui2c2_footer_tests {
             footer_freshness(2, true, Some(1)),
             FooterFreshness::Updates(2)
         );
+    }
+}
+
+// AF-UI2-C2 (AFUI-4): the modal focus contract - close rules + focus.
+#[cfg(test)]
+mod af_ui2c2_modal_tests {
+    use super::{deps_focus_on_open, modal_escape_close, remove_modal_close};
+
+    #[test]
+    fn escape_closes_only_the_topmost_modal_with_no_popup() {
+        assert!(modal_escape_close(true, false, true));
+        assert!(
+            !modal_escape_close(true, true, true),
+            "an open popup owns Esc"
+        );
+        assert!(
+            !modal_escape_close(false, false, true),
+            "not topmost: inert"
+        );
+    }
+
+    #[test]
+    fn the_destructive_confirm_never_dismisses_on_click_outside() {
+        // the mouse-only confirm rule (D6) + no accidental Escape-free exit
+        assert!(
+            !remove_modal_close(true, false, false, true, false),
+            "backdrop click must not dismiss the Remove confirm"
+        );
+        // Escape (topmost) and Cancel dismiss: the keyboard path to safety
+        assert!(remove_modal_close(true, false, true, false, false));
+        assert!(remove_modal_close(true, false, false, false, true));
+    }
+
+    #[test]
+    fn the_deps_dialog_opens_focused_on_skip() {
+        // AFUI-4: today: none. Escape = Skip = install nothing (ships).
+        assert_eq!(deps_focus_on_open(), "skip");
     }
 }
