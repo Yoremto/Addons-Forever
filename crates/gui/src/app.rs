@@ -1651,7 +1651,9 @@ impl AppGui {
         // AF-UI2-C1 (R-1): the bar's control budget carries the font scale
         // (egui zoom grows the glyphs, not the point sizes: at 2.5x a 30 pt
         // button clipped its own label).
-        let ch = tabs::row_height_at(30.0, self.cfg.ui.scale);
+        let ch = tabs::row_height_at(crate::design::control::HEIGHT, self.cfg.ui.scale);
+        // the filter field's text margin (points, integer in egui's Margin)
+        const FIELD_PAD_I8: i8 = crate::design::space::FIELD_PAD as i8;
         ui.style_mut().spacing.interact_size.y = ch;
 
         ui.horizontal(|ui| {
@@ -1710,7 +1712,10 @@ impl AppGui {
                 // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
                 // the Stop button beside it never leaves the panel.
                 ui.add_sized(
-                    [tabs::ENRICH_CLUSTER_W - 60.0, ch],
+                    [
+                        tabs::ENRICH_CLUSTER_W - crate::design::col::CLUSTER_STOP_W,
+                        ch,
+                    ],
                     egui::Label::new(egui::RichText::new(txt).strong()),
                 );
             }
@@ -1726,7 +1731,10 @@ impl AppGui {
                     format!("Installing {}", self.applying.current)
                 };
                 ui.add_sized(
-                    [tabs::ENRICH_CLUSTER_W - 60.0, ch],
+                    [
+                        tabs::ENRICH_CLUSTER_W - crate::design::col::CLUSTER_STOP_W,
+                        ch,
+                    ],
                     egui::Label::new(egui::RichText::new(txt).strong()),
                 )
                 .on_hover_text(hover);
@@ -1758,17 +1766,19 @@ impl AppGui {
                 cmds.push(Cmd::ApplyAll);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(crate::design::space::M);
             // AF-UX3b spec 7: adaptive filter width (fixed 240 clipped at
             // narrow window sizes). The top bar reserves a cluster slot per
             // visible progress cluster (AF-UX3b spec 7 fill contract).
             let clusters = (enriching as i32 + applying as i32) as f32 * tabs::ENRICH_CLUSTER_W;
-            let fw = tabs::filter_field_w(ui.available_width() - 100.0 - clusters);
+            let fw = tabs::filter_field_w(
+                ui.available_width() - crate::design::col::TOP_BAR_RIGHT_RESERVE - clusters,
+            );
             ui.add_sized(
                 [fw, ch],
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("filter addons...")
-                    .margin(egui::Margin::symmetric(8, 8)),
+                    .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
             );
             let clear = ui.button("✕");
             // AF-P3-b spec 3: glyph-only button -> explicit a11y name
@@ -1869,7 +1879,9 @@ impl AppGui {
                 ui.label(egui::RichText::new(&j.phase).weak().small());
                 match j.frac {
                     Some(f) => {
-                        let bar = ui.add(egui::ProgressBar::new(f).desired_width(140.0));
+                        let bar = ui.add(
+                            egui::ProgressBar::new(f).desired_width(crate::design::control::PROGRESS_W),
+                        );
                         // AF-UI2-C2 (AFUI-6): the meter is a named widget -
                         // egui emits no accessible text for a bare bar.
                         tabs::set_a11y_label(
@@ -2033,7 +2045,7 @@ impl AppGui {
                     ));
                     ui.separator();
                     egui::ScrollArea::vertical()
-                        .max_height(240.0)
+                        .max_height(crate::design::window::DEPS_LIST_MAX_H)
                         .show(ui, |ui| {
                             for e in entries.iter_mut() {
                                 let mut label = e.name.clone();
@@ -2238,7 +2250,7 @@ impl AppGui {
                     } else {
                         ui.label("Delete the folders of these addons from the AddOns directory?");
                         egui::ScrollArea::vertical()
-                            .max_height(160.0)
+                            .max_height(crate::design::window::REMOVE_LIST_MAX_H)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 for (_, name) in &dlg.targets {
@@ -2319,7 +2331,7 @@ impl AppGui {
                     let mut id = ed.external_id.clone();
                     let id_resp = ui.add(
                         egui::TextEdit::singleline(&mut id)
-                            .desired_width(320.0)
+                            .desired_width(crate::design::window::SOURCE_FIELD_W)
                             .hint_text("e.g. 2382 / BigWigsMods/BigWigs / elvui"),
                     );
                     if focus_open {
@@ -2362,7 +2374,7 @@ impl AppGui {
             let mut open = cl.open;
             egui::Window::new(format!("Changelog: {}", cl.title))
                 .open(&mut open)
-                .default_size([640.0, 420.0])
+                .default_size(crate::design::window::CHANGELOG_DEFAULT)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2398,7 +2410,7 @@ impl AppGui {
             egui::Window::new(format!("Trace: {name}"))
                 .collapsible(false)
                 .resizable(true)
-                .default_size([560.0, 320.0])
+                .default_size(crate::design::window::TRACE_DEFAULT)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     if let Some((text, acknowledged)) = &failure {

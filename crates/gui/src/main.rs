@@ -516,7 +516,7 @@ mod af_ui2c2_contrast_tests {
                 crate::tabs::Tone::Warn,
                 crate::tabs::Tone::Bad,
             ] {
-                let ink = crate::tabs::tone_color(dark, tone);
+                let ink = crate::design::color::tone_color(dark, tone);
                 assert!(
                     contrast_ratio(ink, panel) >= 4.5,
                     "tone {tone:?} {ink:?} on {panel:?} (dark={dark}): {}",
@@ -600,7 +600,8 @@ mod af_ui2c2_tokens_tests {
     fn tabs_tone_is_the_design_token() {
         // one source of truth: the GUI-side name and the token are the same fn
         let d = crate::design::color::tone_color(false, crate::design::color::Tone::Warn);
-        let t = crate::tabs::tone_color(false, crate::tabs::Tone::Warn);
+        // the GUI-side Tone is the same type (re-exported by tabs)
+        let t = crate::design::color::tone_color(false, crate::tabs::Tone::Warn);
         assert_eq!(d, t);
     }
 }

@@ -29,8 +29,8 @@ pub fn art(
 
 // AF-UI2-C2 (AFUI-7): the tone inks moved to `design::color` (the token
 // module); these paths stay the GUI-side names (AFUI-6's bless tests use
-// `tone_color`). Text tones that pass in both themes stay (spec: keep).
-pub use crate::design::color::{tone, tone_color, Tone};
+// `design::color::tone_color`). Text tones that pass in both themes stay.
+pub use crate::design::color::{tone, Tone};
 
 enum Act {
     OpenMenu(String),
@@ -134,16 +134,16 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
-            ui.add_space(40.0);
+            ui.add_space(crate::design::space::EMPTY_TOP);
             if addon_rows.is_empty() {
                 ui.add(art(ART_EMPTY_ADDONS, "bytes://empty-addons.png", 96.0, 96.0));
-                ui.add_space(6.0);
+                ui.add_space(crate::design::space::M);
                 ui.heading("No addons tracked yet");
                 ui.label(
                     "Point addons-forever at your WoW AddOns folder (Settings, then press Save settings), then press Scan. \
                      Manually installed addons are fingerprint-matched to CurseForge, Tukui, GitHub, MMOUI and WowUp Hub.",
                 );
-                ui.add_space(8.0);
+                ui.add_space(crate::design::space::L);
                 if ui.button("Open Settings").clicked() {
                     app.tab = Tab::Settings;
                 }
@@ -175,7 +175,6 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // The Auto column is a fixed-width control column.
     use crate::design::col::*;
     const AUTO_W: f32 = AUTO;
-    const ACTIONS_W: f32 = ACTIONS;
     // AF-UX3b spec 5: width reserved in the Addon column for the row status
     // badge (spinner / check / warning), measured on the small-bold glyph
     const BADGE_W: f32 = BADGE;
@@ -312,7 +311,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             }
         });
     });
-    ui.add_space(2.0);
+    ui.add_space(crate::design::space::XS);
 
     TableBuilder::new(ui)
         .striped(true)
@@ -451,7 +450,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     // trace window is where it is acknowledged).
                     use crate::rowstate::RowStatus;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = crate::design::space::S;
                         match &badge {
                             Some(RowStatus::Running { phase, .. }) => {
                                 let sp = ui.spinner();
@@ -623,8 +622,12 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         return;
                     }
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
-                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                        ui.spacing_mut().button_padding = egui::vec2(
+                            crate::design::space::BTN_PAD_X,
+                            crate::design::space::BTN_PAD_Y,
+                        );
+                        ui.spacing_mut().item_spacing =
+                            egui::vec2(crate::design::space::CELL_X, crate::design::space::CELL_Y);
                         if has_update
                             && ui
                                 .small_button("Update")
@@ -743,8 +746,12 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 /// budget (14). The magic `38.0` the table used sat BELOW the content height
 /// (the sub-line and the 16 px badge clipped the text - the owner-reported
 /// "text cut off") and ignored font scaling, so zoom made it worse.
+// the row-budget parts (used by the R-1 measurement tests)
+#[allow(dead_code)] // read by the cfg(test) layout probes
 pub const ROW_LINE_H: f32 = crate::design::row::LINE_H;
+#[allow(dead_code)] // read by the cfg(test) layout probes
 pub const ROW_SUB_LINE_H: f32 = crate::design::row::SUB_LINE_H;
+#[allow(dead_code)] // read by the cfg(test) layout probes
 pub const ROW_VPAD: f32 = crate::design::row::VPAD;
 pub const ADDON_ROW_BASE_H: f32 = crate::design::row::ADDON_BASE_H;
 pub const TABLE_HEADER_BASE_H: f32 = crate::design::row::HEADER_BASE_H;
@@ -1396,7 +1403,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         let d = &mut app.discover;
 
         ui.horizontal(|ui| {
-            ui.style_mut().spacing.interact_size.y = 30.0;
+            ui.style_mut().spacing.interact_size.y = crate::design::control::HEIGHT;
             egui::ComboBox::from_id_salt("disc-provider")
                 .width(160.0)
                 .selected_text(d.provider.label())
@@ -1435,7 +1442,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         });
 
         ui.horizontal(|ui| {
-            ui.style_mut().spacing.interact_size.y = 30.0;
+            ui.style_mut().spacing.interact_size.y = crate::design::control::HEIGHT;
             ui.weak("Install from URL:");
             let bw = 74.0;
             let w = (ui.available_width() - bw - ui.spacing().item_spacing.x * 2.0).max(160.0);
@@ -1523,15 +1530,15 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
         if items.is_empty() && !d.searching {
             ui.vertical_centered(|ui| {
-                ui.add_space(28.0);
+                ui.add_space(crate::design::space::SECTION_TOP);
                 ui.add(art(ART_EMPTY_DISCOVER, "bytes://empty-discover.png", 96.0, 96.0));
-                ui.add_space(6.0);
+                ui.add_space(crate::design::space::M);
                 ui.label(if d.query.trim().is_empty() {
                     "Pick a source, type a name and press Search. Results are filtered to addons that support WoW: Forever."
                 } else {
                     "No results. Try different keywords, a spellcheck pass, or another source."
                 });
-                ui.add_space(28.0);
+                ui.add_space(crate::design::space::SECTION_TOP);
             });
         }
         if !items.is_empty() || d.searching {
@@ -2218,9 +2225,9 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             if app.logs.is_empty() {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
+                    ui.add_space(crate::design::space::XL);
                     ui.add(art(ART_EMPTY_LOG, "bytes://empty-log.png", 96.0, 96.0));
-                    ui.add_space(6.0);
+                    ui.add_space(crate::design::space::M);
                     ui.weak("Nothing logged yet. Scans, installs and updates are recorded here.");
                 });
             }
@@ -2864,9 +2871,9 @@ mod af_ux3b_resize_matrix_tests {
     const SP: f32 = 8.0;
     const PANEL_MARGIN: f32 = 8.0; // CentralPanel default margin per side
     const AUTO_W: f32 = 58.0;
-    const ACTIONS_W: f32 = 305.0;
-    const MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
-    const BASE: [f32; 6] = [260.0, 78.0, 84.0, 64.0, 70.0, ACTIONS_W];
+    const ACTIONS_W: f32 = crate::design::col::ACTIONS;
+    const MIN: [f32; 6] = crate::design::col::MIN;
+    const BASE: [f32; 6] = crate::design::col::BASE;
     const HEADER_H: f32 = 22.0;
     // AF-UI2-C1 (R-1): the matrix reads the row height from the single
     // source of truth (was a duplicated magic 38.0)
@@ -3488,9 +3495,9 @@ mod af_ui2c1_row_layout_tests {
     const SP: f32 = 8.0;
     const PANEL_MARGIN: f32 = 8.0;
     const AUTO_W: f32 = 58.0;
-    const ACTIONS_W: f32 = 305.0;
-    const MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
-    const BASE: [f32; 6] = [260.0, 78.0, 84.0, 64.0, 70.0, ACTIONS_W];
+    const ACTIONS_W: f32 = crate::design::col::ACTIONS;
+    const MIN: [f32; 6] = crate::design::col::MIN;
+    const BASE: [f32; 6] = crate::design::col::BASE;
     const STATUS_H: f32 = 24.0;
 
     /// the layout probe: three window sizes x the long-version fixture
