@@ -224,6 +224,43 @@ pub fn enrich_progress_phase(scanning: bool, checking: bool) -> (bool, bool) {
     (scanning, false)
 }
 
+/// AF-UI2-C2 (AFUI-9): the footer's count text. Unfiltered: the plain
+/// count; filtered: "24 of 300 addons" - the footer describes the view.
+pub fn footer_counts_text(total: usize, visible: usize) -> String {
+    if visible >= total {
+        crate::design::plural(total, "addon")
+    } else {
+        format!("{visible} of {}", crate::design::plural(total, "addon"))
+    }
+}
+
+/// AF-UI2-C2 (AFUI-9): the freshness state of the footer, as a pure rule
+/// (the render chain in `status_bar` follows it 1:1).
+#[derive(Debug, PartialEq, Eq)]
+pub enum FooterFreshness {
+    Updates(usize),
+    UpToDate,
+    CheckIncomplete,
+    /// the state that used to be painted like "no updates": NOTHING
+    NotChecked,
+}
+
+pub fn footer_freshness(
+    updates: usize,
+    check_clean: bool,
+    last_check: Option<i64>,
+) -> FooterFreshness {
+    if updates > 0 {
+        FooterFreshness::Updates(updates)
+    } else if last_check.is_none() {
+        FooterFreshness::NotChecked
+    } else if check_clean {
+        FooterFreshness::UpToDate
+    } else {
+        FooterFreshness::CheckIncomplete
+    }
+}
+
 /// AF-UI2-C2 (AFUI-6): the accessible name of the status-bar progress meter
 /// (the WCAG 1.1.1 text alternative for a bar that ships as glyph-only).
 pub fn job_progress_a11y_label(frac: f32) -> String {
@@ -1832,16 +1869,29 @@ impl AppGui {
     pub fn status_bar(&mut self, ui: &mut egui::Ui) {
         let job = self.job.clone();
         let addons_n = self.addons.len();
+        // AF-UI2-C2 (AFUI-9): the footer counts describe the FILTERED view
+        // (what the table shows), not the whole store behind the filter.
+        let visible_n =
+            filter_addons(&self.addons, &self.filter, self.sort_col, self.sort_dir).len();
         let upd_n = self.updates.len();
         let last = self.last_check;
         ui.horizontal(|ui| {
-            ui.label(format!("{} addon{}", addons_n, if addons_n == 1 { "" } else { "s" }));
-            if upd_n > 0 {
-                ui.add(crate::tabs::art(crate::tabs::ART_BADGE_UPDATE, "bytes://badge-update.png", 16.0, 16.0));
-                ui.strong(crate::design::plural(upd_n, "update"));
-            } else if self.check_clean && last.is_some() {
-                ui.weak("up to date");
-            } else if last.is_some() {
+            ui.label(footer_counts_text(addons_n, visible_n));
+            // AF-UI2-C2 (AFUI-9): the render chain IS `footer_freshness` -
+            // the never-checked state gets its own branch (the two states
+            // that used to paint identically: NOTHING).
+            match footer_freshness(upd_n, self.check_clean, last) {
+                FooterFreshness::Updates(n) => {
+                    ui.add(crate::tabs::art(crate::tabs::ART_BADGE_UPDATE, "bytes://badge-update.png", 16.0, 16.0));
+                    ui.strong(crate::design::plural(n, "update"));
+                }
+                FooterFreshness::NotChecked => {
+                    ui.weak("not checked yet");
+                }
+                FooterFreshness::UpToDate => {
+                    ui.weak("up to date");
+                }
+                FooterFreshness::CheckIncomplete => {
                 // AF-UI2-C1 (AFUI-3, WCAG 2.2.1): an incomplete check is an
                 // essential state - the failed-source count rides the TEXT
                 // (Tone::Warn), the per-source detail opens from the label
@@ -1875,6 +1925,7 @@ impl AppGui {
                     ui.weak("check incomplete").on_hover_text(
                         "the last update check did not reach every source (or ran offline); see the Log tab",
                     );
+                }
                 }
             }
             ui.separator();
@@ -3906,5 +3957,39 @@ mod af_ui2c1_failure_ui_tests {
         // info (zoom, tray) the neutral "i" - 8 s is the floor for INFO only
         assert_eq!(ToastTone::Error.glyph(), "!");
         assert_eq!(ToastTone::Info.glyph(), "\u{2139}");
+    }
+}
+
+// AF-UI2-C2 (AFUI-9): footer freshness + filtered counts.
+#[cfg(test)]
+mod af_ui2c2_footer_tests {
+    use super::{footer_counts_text, footer_freshness, FooterFreshness};
+
+    #[test]
+    fn the_footer_describes_the_filtered_view() {
+        assert_eq!(footer_counts_text(300, 300), "300 addons");
+        assert_eq!(footer_counts_text(300, 24), "24 of 300 addons");
+        assert_eq!(footer_counts_text(1, 1), "1 addon");
+        assert_eq!(footer_counts_text(2, 1), "1 of 2 addons");
+        assert_eq!(footer_counts_text(0, 0), "0 addons");
+    }
+
+    #[test]
+    fn never_checked_is_not_no_updates() {
+        // the two states that used to paint identically (NOTHING):
+        assert_eq!(footer_freshness(0, true, None), FooterFreshness::NotChecked);
+        assert_eq!(
+            footer_freshness(0, true, Some(1_700_000_000)),
+            FooterFreshness::UpToDate
+        );
+        // check-incomplete and the update count keep the rule
+        assert_eq!(
+            footer_freshness(0, false, Some(1_700_000_000)),
+            FooterFreshness::CheckIncomplete
+        );
+        assert_eq!(
+            footer_freshness(2, true, Some(1)),
+            FooterFreshness::Updates(2)
+        );
     }
 }
