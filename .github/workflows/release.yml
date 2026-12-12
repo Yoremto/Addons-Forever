@@ -28,6 +28,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      # rust-toolchain.toml pins 1.100.1 with no targets, so rustup's pinned
+      # override (auto-installed, target-less) compiles the build and the
+      # target std installed above is not the one used (E0463). Run in-repo
+      # so the target lands in the pinned toolchain the build actually uses.
+      - name: Install target into pinned toolchain
+        run: rustup target add ${{ matrix.target }}
+      - name: Toolchain + target audit
+        run: rustup show
       - uses: Swatinem/rust-cache@v2
       - name: mingw toolchain (windows gnu build)
         if: matrix.os == 'windows-latest'
