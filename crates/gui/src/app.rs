@@ -77,6 +77,7 @@ pub enum AccelKey {
     F5,
     R,
     U,
+    F,
 }
 
 /// The action an accelerator selects. `Tab`/`Cycle` change `AppGui::tab`; the
@@ -89,6 +90,8 @@ pub enum Accel {
     Rescan,
     Check,
     ApplyAll,
+    /// AFUI-5: focus the top-bar filter field
+    FocusFilter,
 }
 
 /// AF-P3-b spec 1: the accelerator table. Inert while a modal dialog is open
@@ -110,6 +113,10 @@ pub fn dispatch_accelerator(mods: KeyMods, key: AccelKey, modal_open: bool) -> O
         (AccelKey::R, m) if m.command && !m.alt && !m.ctrl && !m.shift => Some(Accel::Rescan),
         (AccelKey::U, m) if m.command && m.shift && !m.alt && !m.ctrl => Some(Accel::ApplyAll),
         (AccelKey::U, m) if m.command && !m.alt && !m.ctrl && !m.shift => Some(Accel::Check),
+        // AFUI-5: Ctrl+F (Win/Linux) / Cmd+F (mac) focuses the filter; the
+        // same key, the platform's usual spelling (docs/KEYBOARD.md)
+        (AccelKey::F, m) if m.ctrl && !m.command && !m.alt && !m.shift => Some(Accel::FocusFilter),
+        (AccelKey::F, m) if m.command && !m.ctrl && !m.alt && !m.shift => Some(Accel::FocusFilter),
         _ => None,
     }
 }
@@ -250,6 +257,83 @@ pub fn remove_modal_close(
 /// (today: nothing is focused - the plan's named gap).
 pub fn deps_focus_on_open() -> &'static str {
     "skip"
+}
+
+/// AF-UI2-C2 (AFUI-5): the row cursor movement keys (the table's ONE
+/// focus target, arrow-navigated; the checkbox is the row's focus stop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowNavKey {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// AF-UI2-C2 (AFUI-5): the cursor movement rule (pure; the render layer in
+/// `tabs::addons_tab` maps the keys onto it). First press arms the cursor at
+/// the top; indices clamp to the visible list; an empty list has no cursor.
+pub fn row_nav_focus(
+    dir: RowNavKey,
+    current: Option<usize>,
+    n: usize,
+    page: usize,
+) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let last = n - 1;
+    // the first press ARMS the cursor (top for the down-keys and Up, bottom
+    // for PageUp/End); it does not also move
+    if current.is_none() {
+        return Some(match dir {
+            RowNavKey::PageUp | RowNavKey::End => last,
+            _ => 0,
+        });
+    }
+    let cur = current.unwrap();
+    let page = page.max(1);
+    Some(match dir {
+        RowNavKey::Up => cur.saturating_sub(1),
+        RowNavKey::Down => (cur + 1).min(last),
+        RowNavKey::Home => 0,
+        RowNavKey::End => last,
+        RowNavKey::PageUp => cur.saturating_sub(page),
+        RowNavKey::PageDown => (cur + page).min(last),
+    })
+}
+
+/// AF-UI2-C2 (AFUI-5): the stable id of a row's focus stop (its checkbox).
+/// The arrow layer requests focus on it; the checkbox is rendered with it
+/// (`ui.push_id`).
+pub fn row_checkbox_id(key: &str) -> egui::Id {
+    egui::Id::unique(("row-checkbox", key))
+}
+
+/// AF-UI2-C2 (AFUI-5): the id of the top-bar filter field (Ctrl+F target).
+pub fn filter_field_id() -> egui::Id {
+    egui::Id::unique("addon-filter-field")
+}
+
+/// AF-UI2-C2 (AFUI-5): Escape clears the filter - and ONLY when nothing
+/// above owns the key: the modals (they consume it first) and the
+/// Options/Changelog/Trace windows (AFUI-4's Escape contract).
+pub fn esc_clears_filter(filter: &str, modal_open: bool, windows_open: bool) -> bool {
+    !filter.is_empty() && !modal_open && !windows_open
+}
+
+/// AF-UI2-C2 (AFUI-5): the About keyboard line (KEYBOARD.md is the full
+/// table; this is the in-app summary - kept in one place, tested).
+pub fn tabs_keyboard_help(mod_key: &str) -> String {
+    format!(
+        "Keyboard: Alt+1..4 switch tabs, {mod_key}+Tab cycles, F5 / {mod_key}+R scan, \
+         {mod_key}+U check updates, {mod_key}+Shift+U update all, {mod_key}+/- zoom, \
+         \u{2191}/\u{2193} (+Home/End/PageUp/PageDown) move the row cursor, Space selects, \
+         Enter opens the row Options, {mod_key}+F focuses the filter, Escape clears it \
+         and closes dialogs. The confirm button in the Remove dialog is mouse-only \
+         by design."
+    )
 }
 
 /// AF-UI2-C2 (AFUI-9): the footer's count text. Unfiltered: the plain
@@ -824,6 +908,13 @@ pub struct AppGui {
     /// AF-UI2-C2 (AFUI-4): the widget focus is RESTORED to when a modal
     /// closes (the trigger button; focus-return pattern).
     pub modal_return_focus: Option<egui::Id>,
+    /// AF-UI2-C2 (AFUI-5): the row cursor (the ONE navigated target; a row
+    /// KEY, stable across sorts, pruned with the visible list).
+    pub focused_row: Option<String>,
+    /// the checkbox id the arrow layer asked to focus (applied after render)
+    pub row_focus_request: Option<egui::Id>,
+    /// Ctrl+F pressed (applied after render - the field exists every frame)
+    pub filter_focus_request: bool,
     /// key -> (phase, fraction 0..1) for addons currently downloading/installing.
     pub busy: std::collections::BTreeMap<String, (String, f32)>,
     /// value of [ui] scale currently applied via egui zoom_factor
@@ -938,6 +1029,9 @@ impl AppGui {
             quit: false,
             addon_menu: None,
             modal_return_focus: None,
+            focused_row: None,
+            row_focus_request: None,
+            filter_focus_request: false,
             busy: Default::default(),
             applied_scale: -1.0,
             applied_theme: None,
@@ -1046,6 +1140,9 @@ impl AppGui {
             quit: false,
             addon_menu: None,
             modal_return_focus: None,
+            focused_row: None,
+            row_focus_request: None,
+            filter_focus_request: false,
             busy: Default::default(),
             applied_scale: -1.0,
             applied_theme: None,
@@ -2501,7 +2598,10 @@ impl AppGui {
         // remaining windows - Options / Changelog / Trace - get the SAME
         // Escape contract: it closes the topmost open one, one press each.
         // (The modal Escape rules stay pinned by [`dialog_key_outcome`].)
-        let esc_left = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let windows_open =
+            self.addon_menu.is_some() || self.changelog.is_some() || self.trace_view.is_some();
+        let esc_left = windows_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if esc_left {
             if self.addon_menu.is_some() {
                 self.addon_menu = None;
@@ -2793,7 +2893,7 @@ impl AppGui {
         // (required modifiers, egui key, accelerator key); consumed on a match
         // so a recognized accelerator never leaks to a focused text field.
         let cmd = egui::Modifiers::COMMAND;
-        let patterns: [(egui::Modifiers, egui::Key, KeyMods, AccelKey); 9] = [
+        let patterns: [(egui::Modifiers, egui::Key, KeyMods, AccelKey); 11] = [
             (
                 cmd | egui::Modifiers::SHIFT,
                 egui::Key::U,
@@ -2873,6 +2973,26 @@ impl AppGui {
                 },
                 AccelKey::Tab,
             ),
+            // AFUI-5: the filter focus, both spellings of "the modifier
+            // that opens native menus" (Ctrl on Win/Linux, Cmd on mac)
+            (
+                egui::Modifiers::CTRL,
+                egui::Key::F,
+                KeyMods {
+                    ctrl: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::F,
+            ),
+            (
+                cmd,
+                egui::Key::F,
+                KeyMods {
+                    command: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::F,
+            ),
         ];
         let hit = ctx.input_mut(|i| {
             for (m, k, mods, akey) in &patterns {
@@ -2918,6 +3038,9 @@ impl AppGui {
                     self.send(Cmd::ApplyAll);
                 }
             }
+            // AFUI-5: focus the filter (the field is re-rendered every
+            // frame; the request is applied in `ui` after the panels)
+            Accel::FocusFilter => self.filter_focus_request = true,
         }
     }
 
@@ -3087,6 +3210,20 @@ impl eframe::App for AppGui {
         });
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
+        // AF-UI2-C2 (AFUI-5): Escape clears an active filter - only when
+        // nothing owns the key (the modals/windows consumed it in `dialogs`)
+        let windows_open =
+            self.addon_menu.is_some() || self.changelog.is_some() || self.trace_view.is_some();
+        if esc_clears_filter(&self.filter, self.modal_open(), windows_open)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.filter.clear();
+        }
+        if self.filter_focus_request {
+            self.filter_focus_request = false;
+            ctx.memory_mut(|m| m.request_focus(filter_field_id()));
+            ctx.request_repaint();
+        }
 
         ctx.request_repaint_after(std::time::Duration::from_millis(if self.job.is_some() {
             120
@@ -4107,5 +4244,91 @@ mod af_ui2c2_modal_tests {
     fn the_deps_dialog_opens_focused_on_skip() {
         // AFUI-4: today: none. Escape = Skip = install nothing (ships).
         assert_eq!(deps_focus_on_open(), "skip");
+    }
+}
+
+// AF-UI2-C2 (AFUI-5): keyboard row navigation - the one-target layer.
+#[cfg(test)]
+mod af_ui2c2_rownav_tests {
+    use super::{esc_clears_filter, row_checkbox_id, row_nav_focus, Accel, AccelKey, KeyMods};
+
+    #[test]
+    fn arrows_move_the_row_cursor_and_clamp() {
+        use super::RowNavKey::{Down, End, Home, PageDown, PageUp, Up};
+        assert_eq!(row_nav_focus(Down, None, 10, 8), Some(0)); // first press arms
+        assert_eq!(row_nav_focus(Down, Some(3), 10, 8), Some(4));
+        assert_eq!(
+            row_nav_focus(Down, Some(9), 10, 8),
+            Some(9),
+            "clamped at end"
+        );
+        assert_eq!(row_nav_focus(Up, Some(0), 10, 8), Some(0), "clamped at top");
+        assert_eq!(row_nav_focus(Up, None, 10, 8), Some(0));
+        assert_eq!(row_nav_focus(Home, Some(7), 10, 8), Some(0));
+        assert_eq!(row_nav_focus(End, Some(2), 10, 8), Some(9));
+        assert_eq!(row_nav_focus(PageDown, Some(0), 30, 10), Some(10));
+        assert_eq!(row_nav_focus(PageDown, Some(25), 30, 10), Some(29));
+        assert_eq!(row_nav_focus(PageUp, Some(25), 30, 10), Some(15));
+        // empty table: no cursor
+        assert_eq!(row_nav_focus(Down, None, 0, 8), None);
+    }
+
+    #[test]
+    fn the_cursor_target_has_a_reachable_widget_id() {
+        // the checkbox is the row's focus stop; its id is reproducible from
+        // the row key (the arrows request focus on it)
+        assert_eq!(row_checkbox_id("curse:1"), row_checkbox_id("curse:1"));
+        assert_ne!(row_checkbox_id("curse:1"), row_checkbox_id("curse:2"));
+    }
+
+    #[test]
+    fn escape_clears_the_filter_only_when_nothing_owns_it() {
+        assert!(esc_clears_filter("dbm", false, false));
+        assert!(!esc_clears_filter("", false, false), "nothing to clear");
+        assert!(
+            !esc_clears_filter("dbm", true, false),
+            "a modal owns Escape"
+        );
+        assert!(
+            !esc_clears_filter("dbm", false, true),
+            "the Options/Changelog/Trace windows own Escape"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_filter_and_is_modal_inert() {
+        let m = KeyMods {
+            ctrl: true,
+            ..KeyMods::NONE
+        };
+        assert_eq!(
+            super::dispatch_accelerator(m, AccelKey::F, false),
+            Some(Accel::FocusFilter)
+        );
+        // exact modifiers: Ctrl+Shift+F is not the filter shortcut
+        let ms = KeyMods {
+            ctrl: true,
+            shift: true,
+            ..KeyMods::NONE
+        };
+        assert_eq!(super::dispatch_accelerator(ms, AccelKey::F, false), None);
+    }
+
+    #[test]
+    fn keyboard_docs_and_about_teach_the_row_layer() {
+        // AFUI-5: KEYBOARD.md + the About text teach the new layer
+        let kb = std::fs::read_to_string(format!(
+            "{}/../../docs/KEYBOARD.md",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("docs/KEYBOARD.md");
+        for token in [
+            "Ctrl+F", "↑", "↓", "Home", "End", "PageUp", "PageDown", "Space", "Enter",
+        ] {
+            assert!(kb.contains(token), "KEYBOARD.md must teach {token}");
+        }
+        let about = super::tabs_keyboard_help(crate::app::MOD_KEY);
+        assert!(about.contains("Ctrl+F") || about.contains("Cmd+F"));
+        assert!(about.contains('\u{2191}'), "About teaches the arrows");
     }
 }

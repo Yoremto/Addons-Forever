@@ -8,6 +8,8 @@ use addons_forever_core::flavor::Flavor;
 use addons_forever_core::types::{Channel, ProviderKind};
 use egui_extras::{Column, TableBuilder};
 
+use crate::app::row_nav_focus;
+
 use crate::app::{AppGui, Tab};
 use crate::worker::{ClipboardTarget, Cmd, DialogPurpose};
 
@@ -352,6 +354,64 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     });
     ui.add_space(crate::design::space::XS);
 
+    // AF-UI2-C2 (AFUI-5): the row cursor layer (one target, arrow-
+    // navigated). The cursor is a row KEY (stable across sort/filter); the
+    // checkbox is the row's focus stop, so the arrows ride ONE tab stop.
+    // Active only while the cursor has a row and no text field owns the keys.
+    let row_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+    let cursor = app
+        .focused_row
+        .as_deref()
+        .and_then(|k| row_keys.iter().position(|x| x == k));
+    let cursor_id = cursor.map(|i| crate::app::row_checkbox_id(row_keys[i].as_str()));
+    let focused_id = ui.ctx().memory(|m| m.focused());
+    let layer_active = cursor.is_some() && (focused_id.is_none() || focused_id == cursor_id);
+    if layer_active {
+        use crate::app::RowNavKey;
+        let dir = ui.ctx().input_mut(|i| {
+            let none = egui::Modifiers::NONE;
+            if i.consume_key(none, egui::Key::ArrowDown) {
+                Some(RowNavKey::Down)
+            } else if i.consume_key(none, egui::Key::ArrowUp) {
+                Some(RowNavKey::Up)
+            } else if i.consume_key(none, egui::Key::Home) {
+                Some(RowNavKey::Home)
+            } else if i.consume_key(none, egui::Key::End) {
+                Some(RowNavKey::End)
+            } else if i.consume_key(none, egui::Key::PageDown) {
+                Some(RowNavKey::PageDown)
+            } else if i.consume_key(none, egui::Key::PageUp) {
+                Some(RowNavKey::PageUp)
+            } else {
+                None
+            }
+        });
+        if let Some(dir) = dir {
+            let page = ((ui.available_height() / addon_row_height(app.cfg.ui.scale)).floor()
+                as usize)
+                .max(1);
+            if let Some(i) = row_nav_focus(dir, cursor, row_keys.len(), page) {
+                let k = row_keys[i].clone();
+                app.focused_row = Some(k.clone());
+                app.row_focus_request = Some(crate::app::row_checkbox_id(k.as_str()));
+                ui.ctx().request_repaint();
+            }
+        }
+        // Enter opens the focused row's Options (Space = native checkbox)
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            if let Some(k) = app.focused_row.clone() {
+                app.modal_return_focus = Some(crate::app::row_checkbox_id(k.as_str()));
+                app.addon_menu = Some(k);
+            }
+        }
+    }
+
+    // the row ring paints via a cloned painter (the table borrows `ui`)
+    let ring_stroke = egui::Stroke::new(2.0, ui.visuals().widgets.inactive.bg_stroke.color);
+    let ring_painter = ui.painter().clone();
     TableBuilder::new(ui)
         .striped(true)
         .id_salt("addons-table")
@@ -449,6 +509,8 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // take owned keys, built from the borrow below).
                 let a = rows[row.index()];
                 let has_update = updates.contains(&a.key);
+                // AFUI-5: is the row cursor here?
+                let focused = cursor.map(|i| &row_keys[i]) == Some(&a.key);
                 // AF-UI2-C2 (AFUI-11): tint the SELECTED row - the native
                 // table selection highlight (theme-derived wash, cells paint
                 // over it). `selected_row_tint` is the paint contract.
@@ -470,9 +532,26 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     // AF-UX3a spec 2: the row checkbox is a plain multi-select
                     // checkbox (it used to be the per-addon Auto toggle).
                     let mut on = app.selection.contains(&a.key);
+                    // AFUI-5: the row's ONE focus stop, under a stable id
                     let chk = ui
-                        .checkbox(&mut on, "")
+                        .push_id(crate::app::row_checkbox_id(a.key.as_str()), |ui| {
+                            ui.checkbox(&mut on, "")
+                        })
+                        .inner
                         .on_hover_text("Select this addon for bulk actions");
+                    if focused
+                        && app
+                            .row_focus_request
+                            .as_ref()
+                            .is_some_and(|id| *id == chk.id)
+                    {
+                        // scroll-follow: the cursor target comes into view
+                        chk.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if chk.clicked() {
+                        // a click on the row's stop arms the cursor there
+                        app.focused_row = Some(a.key.clone());
+                    }
                     // spec 3: the row's first focus stop reads the WHOLE row
                     let chk_on = on;
                     let row_name = a11y_text.clone();
@@ -726,8 +805,22 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                // AFUI-5: the visible row ring on the cursor row
+                // (KEYBOARD.md used to admit there was none); the frame
+                // ink is AFUI-6's contrast-measured chrome color
+                if focused {
+                    let r = row.response();
+                    ring_painter.rect_stroke(r.rect, 0.0, ring_stroke, egui::StrokeKind::Inside);
+                }
             });
         });
+
+    // AF-UI2-C2 (AFUI-5): the arrow layer's focus request (the target row
+    // was built this frame under the stable checkbox id)
+    if let Some(id) = app.row_focus_request.take() {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+        ui.ctx().request_repaint();
+    }
 
     for (i, &dx) in drag.iter().enumerate() {
         if dx == 0.0 || wscale <= 0.0 {
@@ -2090,19 +2183,9 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             // AF-P3-b spec 1: the accelerators in the About text (full list:
             // docs/KEYBOARD.md).
             ui.label(
-                egui::RichText::new(format!(
-                    "Keyboard: Alt+1..4 switch tabs, {}+Tab cycles, F5 / {}+R scan, \
-                     {}+U check updates, {}+Shift+U update all, {}+/- zoom, \
-                     Escape closes dialogs. The confirm button in the Remove dialog \
-                     is mouse-only by design.",
-                    crate::app::MOD_KEY,
-                    crate::app::MOD_KEY,
-                    crate::app::MOD_KEY,
-                    crate::app::MOD_KEY,
-                    crate::app::MOD_KEY,
-                ))
-                .small()
-                .weak(),
+                egui::RichText::new(crate::app::tabs_keyboard_help(crate::app::MOD_KEY))
+                    .small()
+                    .weak(),
             );
             let mut cmds2: Vec<Cmd> = Vec::new();
             ui.horizontal(|ui| {
