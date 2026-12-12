@@ -34,3 +34,20 @@ After / closure (the R-1 + R-2 pixel closures of the shipped tree):
 
 Source of truth: the `visual-review` document on the AF-UI2-REVIEW task (full 54-frame
 set, per-finding specs and wireframes).
+
+## AF-PR3A (the af-ui-v1 review round) evidence
+
+Before (owner's Windows pixels, x86_64-pc-windows-msvc @200 % scale, ~1440 pt wide):
+
+| Frame | Shows |
+|---|---|
+| `pr3a-before-windows-rows.png` | The header bar with the first row's name glued under it; the folder sub-lines painted faint and CLIPPED at the row boundary (descenders sliced, colliding with the next row - the Angleur / Capping / ClassicUIForever cases) |
+| `pr3a-before-windows-actions.png` | The Actions column at the same width: every row carries the trailing Remove icon at the clipped panel edge |
+
+After (the geometry the fixes produce - computed from the AF-PR3A gate probes, not a
+screenshot; the pixel re-verification is the next Windows test drive):
+
+| Frame | Shows |
+|---|---|
+| `pr3a-row-geometry.svg` | Before/after row-stack geometry on the Windows font class: the fixed 43 pt budget (sub-line overflows by 1.8 pt + margin) vs the measured row (stack + VPAD, sub-line fully inside) + the 6 pt header gap on the first row; the Remove affordance rule (true cell-overflow, live-font measurement) |
+
