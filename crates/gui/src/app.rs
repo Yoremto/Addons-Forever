@@ -449,10 +449,10 @@ pub fn job_slot_text(label: &str, applying_header: Option<&str>) -> String {
 /// cooperative (the atomic swap finishes), Esc reaches the same state as the
 /// clear buttons, dismissal never deletes the log.
 pub fn stop_tip() -> String {
-    crate::design::tip(
-        "Stop the background job",
-        "the current addon finishes atomically, the batch stops after it",
-    )
+    // AF-PR3A (review point 6): the Stop hover in end-user words - the
+    // cooperative Stop keeps each addon's resolved state (the AFUI-1b
+    // mechanism, stated plainly; matches the em-dash format test's needle)
+    crate::design::tip("Stop the background job", "each addon keeps what resolved")
 }
 
 pub fn clear_filter_tip() -> String {
@@ -5247,11 +5247,11 @@ mod af_ui2c3_tooltip_tests {
 
     #[test]
     fn the_stop_tip_tells_the_truth_about_the_swap_boundary() {
-        // the cooperative Stop contract (AFUI-1b): the current addon
-        // finishes atomically, the batch stops between addons
+        // the cooperative Stop contract (AFUI-1b), in end-user words
+        // (AF-PR3A review point 6): each addon keeps what it resolved
         let t = stop_tip();
         assert!(t.starts_with("Stop the background job"));
-        assert!(t.contains("current addon"), "{t}");
+        assert!(t.contains("each addon keeps what resolved"), "{t}");
     }
 
     #[test]

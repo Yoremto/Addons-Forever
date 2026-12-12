@@ -407,8 +407,12 @@ fn addons_tab_inner(
         let stripe = ui.visuals().faint_bg_color;
         let density = app.density();
         // AF-PR3A (review point 1): the skeleton mirrors the real row height
-        // (the measured stack), so the table does not jump at scan->list
+        // (the measured stack) AND the first-row header gap, so the table
+        // does not jump at scan->list (the nit: the gap is on row 0 only)
         let row_h = addon_row_height_measured(ui.ctx(), density, app.cfg.ui.scale);
+        let first_gap = header_first_row_gap(app.cfg.ui.scale);
+        let skel_heights =
+            (0..SKELETON_ROWS).map(move |i| if i == 0 { row_h + first_gap } else { row_h });
         // the skeleton mirrors the table's proportional base widths
         let avail = (ui.available_width() - AUTO_W).max(0.0);
         let base_sum: f32 = crate::design::col::BASE.iter().sum();
@@ -441,7 +445,7 @@ fn addons_tab_inner(
                 }
             })
             .body(|body| {
-                body.rows(row_h, SKELETON_ROWS, |mut row| {
+                body.heterogeneous_rows(skel_heights, |mut row| {
                     // capture the index BEFORE the col closures (the Row is
                     // mutably borrowed by every col call)
                     let idx = row.index() as f32;
