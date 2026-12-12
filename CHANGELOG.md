@@ -9,12 +9,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A, AF-PR3A), built and verified
-locally; the offline suite is 459 tests (184 core + 275 GUI) with 12
-ignored live/profiling tests.
+AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A, AF-PR3A, AF-PR3B), built and
+verified locally; the offline suite is 494 tests (187 core + 300 GUI
++ 7 md2html) with 12 ignored live/profiling tests.
 
 ### Added
 
+- AF-PR3B: a Help tab (after Log, `Alt+5`) - app documentation written for
+  the player: a getting-started list, how scan/check/update/remove work,
+  the full keyboard-shortcut table (the accelerators' authoritative in-app
+  copy, retired from Settings), the GitHub project page (opens in the
+  browser) and a live version line. The content ships as `docs/HELP.md`,
+  embedded at build time and rendered by a structured parser (`help.rs`),
+  so the docs file and the tab cannot drift.
+- AF-PR3B: `crates/md2html` - a deterministic, offline Markdown -> HTML
+  renderer (a workspace crate, no dependencies). The release pipeline
+  renders every shipped markdown file (README, CHANGELOG, PRIVACY,
+  THIRD-PARTY-NOTICES, HELP, KEYBOARD, the specs) to HTML as part of the
+  build; the HTML ships in the artifacts, and a `check` mode is the CI
+  gate (each HTML exists; its heading sequence matches its source).
 - Headless CLI machine surface (`cli.rs`): `--json` on scan, list, check,
   update, install, uninstall, search, changelog, flags, export (manifest to
   stdout) and selfupdate check; stable exit codes (0 ok, 1 fatal, 2 offline-gate
@@ -197,6 +210,42 @@ ignored live/profiling tests.
 
 ### Changed
 
+- AF-PR3B (review round 2): the checkbox-to-name gap - the Addon row's
+  checkbox column is the checkbox's own width (58 -> 22 pt) and the status
+  chip moved behind the name (right-aligned in the Addon cell), so the
+  checkmark and the addon name read as one unit: the gap is exactly the
+  `space::L` token (the pre-fix chain left 117 pt of dead space in front
+  of every name and sub-line). The ARC-92 shared-left-x contract is kept:
+  title and sub-line both paint at the cell's left edge.
+- AF-PR3B: the text-selection scope - only the Log tab, the Changelog
+  window (and the trace it explains) and text fields carry selectable
+  text; labels everywhere else are not selectable (links stay clickable).
+  `Ctrl+C`/`Cmd+C` copies the active selection (text fields and the
+  selectable surfaces) through the worker's clipboard seam - the fresh-
+  handle + retry path - so the copy is confirmed on success and reports
+  `clipboard unavailable` on failure. Never silent, never a no-op.
+- AF-PR3B: the toolbar scope - the Scan / Check updates / Update all /
+  filter row renders only on the My Addons tab (it filtered that tab's
+  list from the start; the P2-5 "inert dim" field is retired with it).
+  The progress phase indicator (spinner, `Checking x / y`, `Updating x/N`,
+  Stop) stays app-wide, so a running scan/check/update is never lost on
+  another tab. `Ctrl+F` goes to My Addons and focuses the filter.
+- AF-PR3B: Discover alignment (pixel-probed) - the provider combo and the
+  "Install from URL" label share one 160 pt label column, Search and
+  Install share one 84 pt action column, header labels paint at their
+  column's text edge (they were inset 8 pt by the framed button), and the
+  Size/Downloads columns are right-aligned, header and cells.
+- AF-PR3B: the Discover Paste button is gone - pasting the URL is native
+  (`Ctrl+V`, the field's right-click Paste).
+- AF-PR3B: column resizing - a drag is a 1:1 pixel follow (the base widths
+  are the display widths after the first measured layout), donors cascade
+  to the right from the boundary (nearest first, not "widest first"), no
+  resized column re-snaps to a content floor on release, the resize cursor
+  stays while dragging and the guide line brightens.
+- AF-PR3B: release artifacts are zipped once - the CI artifact is the
+  payload directory (download = one extraction to the executable + files
+  at the root), and the tag-publish job creates the per-platform archives
+  from the same payload (same names the self-update flow consumes).
 - The official Windows release artifact is now `x86_64-pc-windows-msvc`
   (ARC-60/ARC-67); `x86_64-pc-windows-gnu` is retained as a CI compile
   check and published self-update compat asset, so existing GNU installs
@@ -237,6 +286,12 @@ ignored live/profiling tests.
 
 ### Fixed
 
+- AF-PR3B: the Size column never populated - the local walk measured every
+  addon folder, but the scan merge kept the pre-scan (seeded, unknown) size
+  on surviving rows and an unknown size painted as blank. The merge now
+  carries the freshly measured size onto every row it keeps, a report that
+  did not measure keeps the last known size (never a false 0), and an
+  unknown size paints as a dim dash (the AFUI-18 token) while loading.
 - AF-IMP-1: offline mode is a hard boundary for update installs and the
   self-update payload (SHA256 asset-digest verification, fail-closed);
   never-panic TOC fixes; a single ini writer (no torn autosave); worker

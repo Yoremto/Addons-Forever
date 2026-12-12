@@ -109,11 +109,12 @@ tested layout floor holds at 125/150/200% too.
 
 ## Keyboard
 
-The GUI is operable from the keyboard: `Alt+1..4` switch tabs, `Ctrl+Tab`
+The GUI is operable from the keyboard: `Alt+1..5` switch tabs, `Ctrl+Tab`
 cycles, `F5` / `Ctrl+R` scan, `Ctrl+U` check updates, `Ctrl+Shift+U` update
 all, `Ctrl +/-` zoom, `Escape` closes dialogs (the Remove dialog's confirm
-button is deliberately mouse-only). `Ctrl` is `Cmd` on macOS. Full table and
-the dialog/accessibility model: [docs/KEYBOARD.md](docs/KEYBOARD.md).
+button is deliberately mouse-only). `Ctrl` is `Cmd` on macOS. The full
+table ships in-app on the Help tab and in [docs/KEYBOARD.md](docs/KEYBOARD.md);
+the Help tab is the player-facing guide (flows, shortcuts, the project page).
 
 ## CLI
 
@@ -151,7 +152,8 @@ Exit codes: 0 ok, 1 fatal error, 2 offline-gate refusal (zero requests),
 
 ## Tests
 
-`cargo test --workspace` runs the offline suite: 459 tests (184 core + 275 GUI)
+`cargo test --workspace` runs the offline suite: 494 tests (187 core + 300 GUI
++ 7 md2html)
 as of v0.3.11+; no test opens a socket (the `[network] offline` gate is enforced
 in the engine, and the perf rig's request counters assert zero on refusals).
 `FA_LIVE=1 cargo test --workspace -- --include-ignored` adds live smoke tests
