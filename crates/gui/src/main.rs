@@ -214,6 +214,85 @@ fn ui_font_data() -> Vec<egui::FontData> {
         .collect()
 }
 
+/// WCAG 2.x relative-luminance contrast ratio of two opaque colors
+/// (1.0 = identical, 21.0 = black on white). The AFUI-6 contrast gate
+/// measures the shipped chrome against this definition.
+pub fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    let lum = |c: egui::Color32| {
+        let lin = |v: u8| {
+            let s = v as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (l1, l2) = (lum(a), lum(b));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// AF-UI2-C2 (AFUI-6): the theme block of `setup_style`, extracted as one
+/// pure function so the contrast gates are unit-testable (measured fails at
+/// the spec: dark unchecked checkbox 1.58:1, filter field/dialog frame
+/// 1.0-1.6:1, light weak text 2.89:1, light hyperlink 2.3-2.8:1, progress
+/// fill 2.68/1.77:1 — the light theme had NO overrides at all, the old
+/// block was Dark-only).
+pub mod theme {
+    /// Apply the app's theme visuals for one theme to a style.
+    pub fn apply(style: &mut egui::Style, dark: bool) {
+        if dark {
+            style.visuals = egui::Visuals::dark();
+            style.visuals.panel_fill = egui::Color32::from_rgb(24, 26, 31);
+            style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 33, 39);
+            // contrast: readable body/strong/weak text on the dark background
+            style.visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(236);
+            style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(226);
+            style.visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+            style.visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+            style.visuals.weak_text_color = Some(egui::Color32::from_gray(188));
+        } else {
+            // AFUI-6: the light theme is no longer "egui defaults" — the
+            // measured text inks are set explicitly and pass in both themes.
+            style.visuals = egui::Visuals::light();
+            style.visuals.weak_text_color = Some(egui::Color32::from_gray(110)); // 4.80:1 class
+            style.visuals.hyperlink_color = egui::Color32::from_rgb(0, 102, 180);
+            // D5: one value
+        }
+        // AFUI-6 chrome frames: the checkbox box, the filter field and the
+        // dialog/window borders are 1 px visible strokes (the frame IS the
+        // affordance - measured 1.0-1.6:1 on the old egui defaults).
+        let (frame, frame_hover, frame_active) = if dark {
+            (
+                egui::Color32::from_gray(150),
+                egui::Color32::from_gray(180),
+                egui::Color32::from_gray(205),
+            )
+        } else {
+            (
+                egui::Color32::from_gray(120),
+                egui::Color32::from_gray(90),
+                egui::Color32::from_gray(60),
+            )
+        };
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, frame);
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, frame_hover);
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, frame_active);
+        style.visuals.window_stroke = egui::Stroke::new(1.0, frame);
+        // AFUI-6 progress fill (measured 2.68/1.77:1): egui 0.37 paints the
+        // bar fill from `selection.bg_fill` (and the checked checkbox from
+        // the same color) over the `extreme_bg_color` track - one value that
+        // clears both the track AND the panel in both themes.
+        style.visuals.selection.bg_fill = if dark {
+            egui::Color32::from_rgb(90, 170, 255)
+        } else {
+            egui::Color32::from_rgb(0, 102, 180)
+        };
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
     let os_fonts = ui_font_data();
     if !os_fonts.is_empty() {
@@ -248,15 +327,10 @@ fn setup_style(ctx: &egui::Context) {
             .insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
     });
     ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = egui::Color32::from_rgb(24, 26, 31);
-        style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 33, 39);
-        // contrast: readable body/strong/weak text on the dark background
-        style.visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(236);
-        style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(226);
-        style.visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-        style.visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-        style.visuals.weak_text_color = Some(egui::Color32::from_gray(188));
+        theme::apply(style, true);
+    });
+    ctx.style_mut_of(egui::Theme::Light, |style| {
+        theme::apply(style, false);
     });
 }
 
@@ -360,5 +434,146 @@ mod tests {
             Some(std::path::Path::new("/tmp/af-flag"))
         );
         assert!(cli::usage_text().contains("wins over the"));
+    }
+}
+
+// AF-UI2-C2 (AFUI-6): the contrast & chrome block - one function, two
+// themes. Every gate below was a measured fail at the spec's tip (dark
+// unchecked checkbox 1.58:1, filter field/dialog 1.0-1.6:1, light weak text
+// 2.89:1, light hyperlink 2.3-2.8:1, progress fill 2.68/1.77:1).
+#[cfg(test)]
+mod af_ui2c2_contrast_tests {
+    use super::contrast_ratio;
+    use super::theme;
+
+    fn style(dark: bool) -> egui::Style {
+        let mut st = egui::Style::default();
+        theme::apply(&mut st, dark);
+        st
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_reference_pairs() {
+        let r = |c: u8| egui::Color32::from_gray(c);
+        assert!((contrast_ratio(egui::Color32::BLACK, egui::Color32::WHITE) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(r(150), egui::Color32::WHITE) - 2.98).abs() < 0.05);
+        assert!(
+            (contrast_ratio(r(0), r(0)) - 1.0).abs() < 0.01,
+            "identical colors are 1:1"
+        );
+    }
+
+    #[test]
+    fn dark_unchecked_checkbox_frame_passes_3_to_1() {
+        // frame is the affordance: measured 1.58:1 on egui defaults
+        for dark in [true, false] {
+            let st = style(dark);
+            let panel = st.visuals.panel_fill;
+            let stroke = st.visuals.widgets.inactive.bg_stroke;
+            assert_eq!(stroke.width, 1.0, "checkbox frame is 1 px (dark={dark})");
+            assert!(
+                contrast_ratio(stroke.color, panel) >= 3.0,
+                "dark={dark}: checkbox frame {:?} on panel {:?}",
+                stroke.color,
+                panel
+            );
+        }
+    }
+
+    #[test]
+    fn filter_field_and_dialog_frames_pass_3_to_1() {
+        // fields ride the inactive stroke; windows/dialogs the window stroke
+        for dark in [true, false] {
+            let st = style(dark);
+            let panel = st.visuals.panel_fill;
+            assert!(
+                contrast_ratio(st.visuals.widgets.inactive.bg_stroke.color, panel) >= 3.0,
+                "field frame, dark={dark}"
+            );
+            assert!(
+                contrast_ratio(st.visuals.window_stroke.color, panel) >= 3.0,
+                "window frame, dark={dark}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_weak_text_passes_4_5() {
+        // the workhorse ink: sub-lines, "up to date", all microcopy
+        let st = style(false);
+        let weak = st.visuals.weak_text_color.expect("light weak text set");
+        let panel = st.visuals.panel_fill;
+        assert!(
+            contrast_ratio(weak, panel) >= 4.5,
+            "light weak text {weak:?} on {panel:?}: {}",
+            contrast_ratio(weak, panel)
+        );
+    }
+
+    #[test]
+    fn light_hyperlink_passes_4_5_and_dark_keeps_its_passing_ink() {
+        let st = style(false);
+        let panel = st.visuals.panel_fill;
+        assert!(
+            contrast_ratio(st.visuals.hyperlink_color, panel) >= 4.5,
+            "light hyperlink: {}",
+            contrast_ratio(st.visuals.hyperlink_color, panel)
+        );
+        // dark's (90,170,255) already passes on the dark panel - keep
+        let d = style(true);
+        assert!(contrast_ratio(d.visuals.hyperlink_color, d.visuals.panel_fill) >= 4.5);
+    }
+
+    #[test]
+    fn progress_fill_clears_track_and_panel_in_both_themes() {
+        // measured 2.68/1.77:1 before the block; the fill is
+        // `selection.bg_fill`, the track `extreme_bg_color` (egui 0.37)
+        for dark in [true, false] {
+            let st = style(dark);
+            let fill = st.visuals.selection.bg_fill;
+            assert!(
+                contrast_ratio(fill, st.visuals.extreme_bg_color) >= 3.0,
+                "fill vs track, dark={dark}: {}",
+                contrast_ratio(fill, st.visuals.extreme_bg_color)
+            );
+            assert!(
+                contrast_ratio(fill, st.visuals.panel_fill) >= 4.5,
+                "fill vs panel, dark={dark}: {}",
+                contrast_ratio(fill, st.visuals.panel_fill)
+            );
+        }
+    }
+
+    #[test]
+    fn tone_inks_pass_in_both_themes_bless_afui3() {
+        // AFUI-3's check-incomplete/banner colors (the Warn ink rides the
+        // footer text): every status tone clears the text bar on its theme.
+        for dark in [true, false] {
+            let st = style(dark);
+            let panel = st.visuals.panel_fill;
+            for tone in [
+                crate::tabs::Tone::Good,
+                crate::tabs::Tone::Warn,
+                crate::tabs::Tone::Bad,
+            ] {
+                let ink = crate::tabs::tone_color(dark, tone);
+                assert!(
+                    contrast_ratio(ink, panel) >= 4.5,
+                    "tone {tone:?} {ink:?} on {panel:?} (dark={dark}): {}",
+                    contrast_ratio(ink, panel)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn job_progress_meter_gets_a_named_widget_info() {
+        // AFUI-6: the meter is a named WidgetInfo (a bare bar is glyph-only)
+        let label = crate::app::job_progress_a11y_label(0.42);
+        assert_eq!(label, "job progress 42%");
+        assert_eq!(
+            crate::app::job_progress_a11y_label(1.7),
+            "job progress 100%"
+        );
     }
 }

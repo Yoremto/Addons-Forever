@@ -29,6 +29,7 @@ pub fn art(
 
 /// Status text colors, readable on the active theme's background (egui follows
 /// the OS appearance, so light mode needs darker tones than dark mode).
+#[derive(Debug, Clone, Copy)]
 pub enum Tone {
     Good,
     Warn,
@@ -36,7 +37,14 @@ pub enum Tone {
 }
 
 pub fn tone(ui: &egui::Ui, tone: Tone) -> egui::Color32 {
-    let dark = ui.visuals().dark_mode;
+    tone_color(ui.visuals().dark_mode, tone)
+}
+
+/// AF-UI2-C2 (AFUI-6): the tone inks as a pure function of the theme, so
+/// the WCAG bless of AFUI-3's status colors (esp. Tone::Warn, the
+/// check-incomplete ink) is unit-testable without a live Ui. Text tones
+/// that pass in both themes stay (spec: keep).
+pub fn tone_color(dark: bool, tone: Tone) -> egui::Color32 {
     match tone {
         Tone::Good if dark => egui::Color32::from_rgb(140, 230, 140),
         Tone::Good => egui::Color32::from_rgb(30, 125, 50),

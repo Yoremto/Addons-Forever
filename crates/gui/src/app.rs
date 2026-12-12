@@ -217,6 +217,12 @@ pub fn enrich_progress_phase(scanning: bool, checking: bool) -> (bool, bool) {
     (scanning, false)
 }
 
+/// AF-UI2-C2 (AFUI-6): the accessible name of the status-bar progress meter
+/// (the WCAG 1.1.1 text alternative for a bar that ships as glyph-only).
+pub fn job_progress_a11y_label(frac: f32) -> String {
+    format!("job progress {:.0}%", frac.clamp(0.0, 1.0) * 100.0)
+}
+
 /// AF-UI2-C1 (AFUI-1a): the pure apply-phase UI state. `InstallProgress`
 /// arms it (every path: Update-all, row Update, dependency installs, the
 /// startup auto-apply), `ApplyDone` settles it. While it runs the top bar
@@ -1863,7 +1869,15 @@ impl AppGui {
                 ui.label(egui::RichText::new(&j.phase).weak().small());
                 match j.frac {
                     Some(f) => {
-                        ui.add(egui::ProgressBar::new(f).desired_width(140.0));
+                        let bar = ui.add(egui::ProgressBar::new(f).desired_width(140.0));
+                        // AF-UI2-C2 (AFUI-6): the meter is a named widget -
+                        // egui emits no accessible text for a bare bar.
+                        tabs::set_a11y_label(
+                            &bar,
+                            egui::Role::ProgressIndicator,
+                            true,
+                            job_progress_a11y_label(f),
+                        );
                     }
                     None => {
                         ui.spinner();
