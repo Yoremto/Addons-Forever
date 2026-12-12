@@ -27,33 +27,10 @@ pub fn art(
     egui::Image::from_bytes(uri, bytes).max_size(egui::vec2(max_w, max_h))
 }
 
-/// Status text colors, readable on the active theme's background (egui follows
-/// the OS appearance, so light mode needs darker tones than dark mode).
-#[derive(Debug, Clone, Copy)]
-pub enum Tone {
-    Good,
-    Warn,
-    Bad,
-}
-
-pub fn tone(ui: &egui::Ui, tone: Tone) -> egui::Color32 {
-    tone_color(ui.visuals().dark_mode, tone)
-}
-
-/// AF-UI2-C2 (AFUI-6): the tone inks as a pure function of the theme, so
-/// the WCAG bless of AFUI-3's status colors (esp. Tone::Warn, the
-/// check-incomplete ink) is unit-testable without a live Ui. Text tones
-/// that pass in both themes stay (spec: keep).
-pub fn tone_color(dark: bool, tone: Tone) -> egui::Color32 {
-    match tone {
-        Tone::Good if dark => egui::Color32::from_rgb(140, 230, 140),
-        Tone::Good => egui::Color32::from_rgb(30, 125, 50),
-        Tone::Warn if dark => egui::Color32::GOLD,
-        Tone::Warn => egui::Color32::from_rgb(160, 100, 0),
-        Tone::Bad if dark => egui::Color32::from_rgb(255, 130, 130),
-        Tone::Bad => egui::Color32::from_rgb(185, 30, 30),
-    }
-}
+// AF-UI2-C2 (AFUI-7): the tone inks moved to `design::color` (the token
+// module); these paths stay the GUI-side names (AFUI-6's bless tests use
+// `tone_color`). Text tones that pass in both themes stay (spec: keep).
+pub use crate::design::color::{tone, tone_color, Tone};
 
 enum Act {
     OpenMenu(String),
@@ -196,20 +173,21 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // unwrapped and un-truncated when the window allows, columns grow and
     // shrink with the window, and the table spans the full panel width.
     // The Auto column is a fixed-width control column.
-    const AUTO_W: f32 = 58.0;
-    const ACTIONS_W: f32 = 305.0;
+    use crate::design::col::*;
+    const AUTO_W: f32 = AUTO;
+    const ACTIONS_W: f32 = ACTIONS;
     // AF-UX3b spec 5: width reserved in the Addon column for the row status
     // badge (spinner / check / warning), measured on the small-bold glyph
-    const BADGE_W: f32 = 18.0;
+    const BADGE_W: f32 = BADGE;
     // floors (col 1..6): below these, labels start truncating
-    const ADDONS_MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
+    const ADDONS_MIN: [f32; 6] = MIN;
     if app.addons_cols.is_empty() {
-        app.addons_cols = vec![260.0, 78.0, 84.0, 64.0, 70.0, ACTIONS_W];
+        app.addons_cols = BASE.to_vec();
     }
     // content floor per column: widest visible label (cells use .small(),
     // headers the body font; + cell padding)
     let pad = CELL_PAD;
-    let mut content: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
+    let mut content: [f32; 6] = CONTENT_START;
     for (slot, label) in content.iter_mut().zip([
         "Addon",
         "Installed",
@@ -765,14 +743,14 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 /// budget (14). The magic `38.0` the table used sat BELOW the content height
 /// (the sub-line and the 16 px badge clipped the text - the owner-reported
 /// "text cut off") and ignored font scaling, so zoom made it worse.
-pub const ROW_LINE_H: f32 = 17.0;
-pub const ROW_SUB_LINE_H: f32 = 12.0;
-pub const ROW_VPAD: f32 = 14.0;
-pub const ADDON_ROW_BASE_H: f32 = ROW_LINE_H + ROW_SUB_LINE_H + ROW_VPAD;
-pub const TABLE_HEADER_BASE_H: f32 = 22.0;
+pub const ROW_LINE_H: f32 = crate::design::row::LINE_H;
+pub const ROW_SUB_LINE_H: f32 = crate::design::row::SUB_LINE_H;
+pub const ROW_VPAD: f32 = crate::design::row::VPAD;
+pub const ADDON_ROW_BASE_H: f32 = crate::design::row::ADDON_BASE_H;
+pub const TABLE_HEADER_BASE_H: f32 = crate::design::row::HEADER_BASE_H;
 /// the Discover row: name + description lines + padding (measured like the
 /// addon row: the old 34.0 clipped the description line even at scale 1)
-pub const DISCOVER_ROW_BASE_H: f32 = 44.0;
+pub const DISCOVER_ROW_BASE_H: f32 = crate::design::row::DISCOVER_BASE_H;
 
 /// Height of a base-sized element at a font/zoom scale (egui's zoom factor
 /// grows the glyphs, not the point sizes - every vertical budget that holds
@@ -805,8 +783,8 @@ pub const fn discover_row_height(scale: f32) -> f32 {
 /// arithmetic; the live content floors keep using the real font metrics via
 /// `est_text_w`). Mean character advance of the table's Small font at scale
 /// 1, and the truncation-ellipsis glyph's width.
-pub const CHAR_W_SMALL: f32 = 6.4;
-pub const ELLIPSIS_GLYPH_W: f32 = 10.0;
+pub const CHAR_W_SMALL: f32 = crate::design::col::CHAR_W_SMALL;
+pub const ELLIPSIS_GLYPH_W: f32 = crate::design::col::ELLIPSIS_GLYPH_W;
 
 /// Width of the fully middle-ellipsized version label (the content floor
 /// every version column must honor where the window affords it).
@@ -821,7 +799,7 @@ pub fn ellipsis_budget_w(scale: f32) -> f32 {
     row_height_at(ELLIPSIS_GLYPH_W, scale) + CELL_PAD
 }
 
-pub const TOOLBAR_H: f32 = 34.0;
+pub const TOOLBAR_H: f32 = crate::design::row::TOOLBAR_H;
 
 /// AF-UX3a spec 4: toolbar visibility predicate - hidden at zero selection,
 /// visible at 1+ selected addons.
@@ -872,16 +850,20 @@ pub fn enrich_progress_text(done: usize, total: usize) -> String {
 /// AF-PERF Phase 3: reserved width of the enrichment cluster (progress label +
 /// Stop button) added to the top bar while a background job runs. The label is
 /// capped by `enrich_progress_text`, so this is a fixed, testable figure.
-pub const ENRICH_CLUSTER_W: f32 = 210.0;
+pub const ENRICH_CLUSTER_W: f32 = crate::design::col::ENRICH_CLUSTER_W;
 
 /// AF-UX3b spec 7: width of the top bar's filter field. It was a fixed
 /// 240px; at narrow window widths the row's right-aligned cluster (flavor
 /// combo, [offline]) pushed the filter out of the panel, so it disappeared
 /// after resizing. It now takes a bounded share of what is left.
 pub fn filter_field_w(avail_after_buttons: f32) -> f32 {
-    ((avail_after_buttons - 40.0) * 0.6)
-        .clamp(120.0, 240.0)
-        .max(80.0)
+    ((avail_after_buttons - crate::design::col::FILTER_CLEAR_RESERVE)
+        * crate::design::col::FILTER_SHARE)
+        .clamp(
+            crate::design::col::FILTER_MIN,
+            crate::design::col::FILTER_MAX,
+        )
+        .max(crate::design::col::FILTER_HARD_MIN)
 }
 
 /// AF-UX3a spec 4: "Update for selection" acts on the selected addons that
@@ -981,7 +963,7 @@ fn est_text_w(ui: &egui::Ui, text: &str, small: bool, strong: bool) -> f32 {
 }
 
 /// Cell padding budget around measured text (cell margins + a little slack).
-const CELL_PAD: f32 = 14.0;
+const CELL_PAD: f32 = crate::design::col::CELL_PAD;
 
 /// Column widths for `avail` (inclusive of spacing).
 ///
@@ -1233,7 +1215,7 @@ fn cap_chars(s: &str, n: usize) -> String {
 /// versions (the BlizzThreatPlates case) middle-ellipsize to this budget so
 /// the Installed / Available columns keep a bounded content floor instead of
 /// one row pushing the table wider than the window.
-pub const VERSION_MAX_CHARS: usize = 22;
+pub const VERSION_MAX_CHARS: usize = crate::design::col::VERSION_MAX_CHARS;
 
 /// AF-UX3b spec 6: middle ellipsis. Keeps the head and the tail of a long
 /// token joined by one ellipsis character: the head identifies the product

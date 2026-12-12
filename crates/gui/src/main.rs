@@ -6,6 +6,7 @@
 
 mod app;
 mod cli;
+mod design;
 mod icon;
 mod rowstate;
 mod selfupdate;
@@ -164,7 +165,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Addons Forever")
             .with_inner_size([cfg.ui.window_w, cfg.ui.window_h])
-            .with_min_inner_size([820.0, 540.0])
+            .with_min_inner_size(design::window::MIN)
             .with_icon(icon::window_icon()),
         // no persistence file: window size lives in the ini, zoom too
         persistence_path: None,
@@ -241,55 +242,10 @@ pub fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
 /// fill 2.68/1.77:1 — the light theme had NO overrides at all, the old
 /// block was Dark-only).
 pub mod theme {
-    /// Apply the app's theme visuals for one theme to a style.
+    /// AF-UI2-C2 (AFUI-7): the palette moved to `design::color` (the token
+    /// module); this stays the setup_style seam. Gates: af_ui2c2_contrast_tests.
     pub fn apply(style: &mut egui::Style, dark: bool) {
-        if dark {
-            style.visuals = egui::Visuals::dark();
-            style.visuals.panel_fill = egui::Color32::from_rgb(24, 26, 31);
-            style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(30, 33, 39);
-            // contrast: readable body/strong/weak text on the dark background
-            style.visuals.widgets.noninteractive.fg_stroke.color = egui::Color32::from_gray(236);
-            style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_gray(226);
-            style.visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
-            style.visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
-            style.visuals.weak_text_color = Some(egui::Color32::from_gray(188));
-        } else {
-            // AFUI-6: the light theme is no longer "egui defaults" — the
-            // measured text inks are set explicitly and pass in both themes.
-            style.visuals = egui::Visuals::light();
-            style.visuals.weak_text_color = Some(egui::Color32::from_gray(110)); // 4.80:1 class
-            style.visuals.hyperlink_color = egui::Color32::from_rgb(0, 102, 180);
-            // D5: one value
-        }
-        // AFUI-6 chrome frames: the checkbox box, the filter field and the
-        // dialog/window borders are 1 px visible strokes (the frame IS the
-        // affordance - measured 1.0-1.6:1 on the old egui defaults).
-        let (frame, frame_hover, frame_active) = if dark {
-            (
-                egui::Color32::from_gray(150),
-                egui::Color32::from_gray(180),
-                egui::Color32::from_gray(205),
-            )
-        } else {
-            (
-                egui::Color32::from_gray(120),
-                egui::Color32::from_gray(90),
-                egui::Color32::from_gray(60),
-            )
-        };
-        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, frame);
-        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, frame_hover);
-        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, frame_active);
-        style.visuals.window_stroke = egui::Stroke::new(1.0, frame);
-        // AFUI-6 progress fill (measured 2.68/1.77:1): egui 0.37 paints the
-        // bar fill from `selection.bg_fill` (and the checked checkbox from
-        // the same color) over the `extreme_bg_color` track - one value that
-        // clears both the track AND the panel in both themes.
-        style.visuals.selection.bg_fill = if dark {
-            egui::Color32::from_rgb(90, 170, 255)
-        } else {
-            egui::Color32::from_rgb(0, 102, 180)
-        };
+        crate::design::color::apply_theme(style, dark);
     }
 }
 
@@ -312,19 +268,23 @@ fn setup_style(ctx: &egui::Context) {
     // Sizes and spacing for both themes: egui follows the OS appearance, and
     // light mode otherwise keeps egui's defaults (9 pt Small next to 13 pt Body).
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.5));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Heading, egui::FontId::proportional(19.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, egui::FontId::proportional(13.0));
+        style.spacing.item_spacing = egui::vec2(design::space::ITEM_X, design::space::ITEM_Y);
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(design::r#type::BODY_PT),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(design::r#type::BUTTON_PT),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(design::r#type::HEADING_PT),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional(design::r#type::SMALL_PT),
+        );
     });
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         theme::apply(style, true);
@@ -575,5 +535,72 @@ mod af_ui2c2_contrast_tests {
             crate::app::job_progress_a11y_label(1.7),
             "job progress 100%"
         );
+    }
+}
+
+// AF-UI2-C2 (AFUI-7): the design token module. The tokens NAME the exact
+// fill-contract numbers - if one moves a pixel the resize-matrix tests in
+// tabs.rs break; this test pins the values so a rename can't drift silently.
+#[cfg(test)]
+mod af_ui2c2_tokens_tests {
+    use super::setup_style;
+    use crate::design::{col, control, row, space, window};
+
+    #[test]
+    fn tokens_match_the_measured_contract_numbers() {
+        assert_eq!(control::HEIGHT, 30.0);
+        assert_eq!(col::ACTIONS, 305.0);
+        assert_eq!(col::AUTO, 58.0);
+        assert_eq!(col::BADGE, 18.0);
+        assert_eq!(col::MIN, [120.0, 64.0, 64.0, 48.0, 56.0, 305.0]);
+        assert_eq!(col::BASE, [260.0, 78.0, 84.0, 64.0, 70.0, 305.0]);
+        assert_eq!(col::ENRICH_CLUSTER_W, 210.0);
+        assert_eq!(row::TOOLBAR_H, 34.0);
+        assert_eq!(row::ADDON_BASE_H, 43.0);
+        assert_eq!(row::HEADER_BASE_H, 22.0);
+        assert_eq!(row::DISCOVER_BASE_H, 44.0);
+        assert_eq!(window::MIN, [820.0, 540.0]);
+        assert_eq!(space::ITEM_X, 7.0);
+        assert_eq!(space::ITEM_Y, 5.0);
+    }
+
+    #[test]
+    fn type_scale_has_no_button_body_drift() {
+        // the AFUI-7 audit: Button 15 pt vs Body 15.5 pt
+        assert_eq!(
+            crate::design::r#type::BUTTON_PT,
+            crate::design::r#type::BODY_PT
+        );
+        assert_eq!(crate::design::r#type::BODY_PT, 15.5);
+        assert_eq!(crate::design::r#type::SMALL_PT, 13.0);
+        assert_eq!(crate::design::r#type::HEADING_PT, 19.0);
+    }
+
+    #[test]
+    fn setup_style_applies_the_type_scale_to_both_themes() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let mut got = None;
+            ctx.style_mut_of(theme, |st| {
+                got = Some((
+                    st.text_styles[&egui::TextStyle::Button].size,
+                    st.text_styles[&egui::TextStyle::Body].size,
+                    st.spacing.item_spacing,
+                ));
+            });
+            let (button, body, spacing) = got.unwrap();
+            assert_eq!(button, body, "Button/Body drift under {theme:?}");
+            assert_eq!(button, 15.5, "button pt, {theme:?}");
+            assert_eq!(spacing, egui::vec2(7.0, 5.0), "item spacing, {theme:?}");
+        }
+    }
+
+    #[test]
+    fn tabs_tone_is_the_design_token() {
+        // one source of truth: the GUI-side name and the token are the same fn
+        let d = crate::design::color::tone_color(false, crate::design::color::Tone::Warn);
+        let t = crate::tabs::tone_color(false, crate::tabs::Tone::Warn);
+        assert_eq!(d, t);
     }
 }
