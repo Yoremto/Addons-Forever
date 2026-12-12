@@ -1188,14 +1188,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         // Resizable column widths are deliberately NOT persisted: the
         // `Column::exact` widths here are proportional layout inputs
         // recomputed per frame, not user settings (out of scope by spec).
-        app.send(Cmd::SaveUiConfig {
-            scale: None,
-            window_w: None,
-            window_h: None,
+        app.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
             sort: Some((app.sort_col, app.sort_dir)),
-            discover_sort: None,
-            density: None,
-        });
+            ..Default::default()
+        })));
     }
     app.addons = addons; // AF-P3-c spec 4: the moved-out store returns
 }
@@ -2330,14 +2326,10 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     }
 
     if let Some(save) = dsort_save {
-        app.send(Cmd::SaveUiConfig {
-            scale: None,
-            window_w: None,
-            window_h: None,
-            sort: None,
+        app.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
             discover_sort: Some(save),
-            density: None,
-        });
+            ..Default::default()
+        })));
     }
 
     for c in cmds {

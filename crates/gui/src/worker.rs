@@ -74,20 +74,9 @@ pub enum Cmd {
     /// AF-IMP-1: the UI's autosaves (window autosize, zoom shortcut) go
     /// through the command channel: the worker is the only ini writer, so a
     /// stale UI snapshot can never clobber `[addon ...]` sections the worker
-    /// just persisted. `None` fields stay unchanged.
-    SaveUiConfig {
-        scale: Option<f32>,
-        window_w: Option<f32>,
-        window_h: Option<f32>,
-        /// AF-P3-b spec 7: the addons-table sort `(column, ascending)`, saved
-        /// on header click; the same command path as the other `[ui]` keys.
-        sort: Option<(usize, bool)>,
-        /// AF-P3-b spec 7: the Discover table sort, its own ini keys.
-        discover_sort: Option<(usize, bool)>,
-        /// AF-UI2-C3 (AFUI-17): the resolved table density (F-04: the
-        /// window-derived value the autosave persists as the startup hint).
-        density: Option<String>,
-    },
+    /// just persisted. `None` fields stay unchanged. AF-UI2-C3: the patch is
+    /// a struct (the growing key list wanted a home, not a positional pile).
+    SaveUiConfig(Box<UiPatch>),
     /// Query the app release feed (no install).
     CheckAppUpdate,
     /// Install the app update (swap + restart-on-next-launch).
@@ -167,6 +156,26 @@ pub enum ClipboardTarget {
     DiscoverUrl,
     /// The Settings "AddOns folder" form field.
     SettingsDir,
+}
+
+/// AF-UI2-C3: one autosave patch of the `[ui]` section. Fields are
+/// `None` = leave the key untouched; the worker merges + persists (the
+/// single ini writer, AF-IMP-1).
+#[derive(Clone, Debug, Default)]
+pub struct UiPatch {
+    pub scale: Option<f32>,
+    pub window_w: Option<f32>,
+    pub window_h: Option<f32>,
+    /// AF-P3-b spec 7: the addons table sort `(column, ascending)`, saved
+    /// on header click; the same command path as every other `[ui]` key.
+    pub sort: Option<(usize, bool)>,
+    /// AF-P3-b spec 7: the Discover table sort, its own ini keys.
+    pub discover_sort: Option<(usize, bool)>,
+    /// AF-UI2-C3 (AFUI-17): the resolved table density (the window-derived
+    /// startup hint the autosave persists).
+    pub density: Option<String>,
+    /// AF-UI2-C3 (AFUI-12): the migration-consent dismissal ("Got it").
+    pub consent_seen: Option<bool>,
 }
 
 /// AF-P3-c spec 1/6: the dialog seam. The worker runs this on a blocking
@@ -268,6 +277,13 @@ pub enum Ev {
     StatePatch {
         upsert: Vec<AddonState>,
         remove: Vec<String>,
+    },
+    /// AF-UI2-C3 (AFUI-12 / UX P1-3): the loader collapsed legacy
+    /// per-addon auto-update flags into the global switch. The GUI shows
+    /// the one-time consent banner (the Log line alone was the whisper).
+    AutoUpdateMigration {
+        flags_found: usize,
+        global_on: bool,
     },
     /// AF-P3-c specs 1/6: result of a native file dialog run on a blocking
     /// thread (`Cmd::Dialog`). The egui loop never blocks on `rfd`.
@@ -1587,25 +1603,9 @@ impl Worker {
     /// AF-IMP-1: `[ui]` autosaves (window size, zoom) land on the worker's
     /// *current* config, so they can never drop `[addon ...]` sections the
     /// worker wrote after the UI snapshot was taken.
-    fn do_save_ui(
-        &mut self,
-        scale: Option<f32>,
-        window_w: Option<f32>,
-        window_h: Option<f32>,
-        sort: Option<(usize, bool)>,
-        discover_sort: Option<(usize, bool)>,
-        density: Option<&str>,
-    ) {
+    fn do_save_ui(&mut self, patch: UiPatch) {
         let mut c = (*self.cfg).clone();
-        if apply_ui_config(
-            &mut c,
-            scale,
-            window_w,
-            window_h,
-            sort,
-            discover_sort,
-            density,
-        ) {
+        if apply_ui_config(&mut c, patch) {
             self.cfg = Arc::new(c.clone());
         }
         let path = addons_forever_core::config::AppConfig::config_path(&self.data_dir);
@@ -1993,31 +1993,23 @@ fn sync_rows_to_global(
 
 /// Apply a UI autosave delta to `cfg` (values clamped exactly like the ini
 /// parser). Returns true when anything changed.
-fn apply_ui_config(
-    cfg: &mut AppConfig,
-    scale: Option<f32>,
-    window_w: Option<f32>,
-    window_h: Option<f32>,
-    sort: Option<(usize, bool)>,
-    discover_sort: Option<(usize, bool)>,
-    density: Option<&str>,
-) -> bool {
+fn apply_ui_config(cfg: &mut AppConfig, patch: UiPatch) -> bool {
     let mut changed = false;
-    if let Some(s) = scale {
+    if let Some(s) = patch.scale {
         let s = s.clamp(0.5, 2.5);
         if (cfg.ui.scale - s).abs() > f32::EPSILON {
             cfg.ui.scale = s;
             changed = true;
         }
     }
-    if let Some(w) = window_w {
+    if let Some(w) = patch.window_w {
         let w = w.clamp(600.0, 8000.0);
         if (cfg.ui.window_w - w).abs() > f32::EPSILON {
             cfg.ui.window_w = w;
             changed = true;
         }
     }
-    if let Some(h) = window_h {
+    if let Some(h) = patch.window_h {
         let h = h.clamp(400.0, 8000.0);
         if (cfg.ui.window_h - h).abs() > f32::EPSILON {
             cfg.ui.window_h = h;
@@ -2025,7 +2017,7 @@ fn apply_ui_config(
         }
     }
     // AF-P3-b spec 7: persisted table sorts (clamped like the ini parser).
-    if let Some((col, dir)) = sort {
+    if let Some((col, dir)) = patch.sort {
         let col = col.min(addons_forever_core::config::UI_SORT_COL_MAX);
         if cfg.ui.sort_col != col || cfg.ui.sort_dir != dir {
             cfg.ui.sort_col = col;
@@ -2033,7 +2025,7 @@ fn apply_ui_config(
             changed = true;
         }
     }
-    if let Some((col, dir)) = discover_sort {
+    if let Some((col, dir)) = patch.discover_sort {
         let col = col.min(addons_forever_core::config::UI_SORT_COL_MAX);
         if cfg.ui.discover_sort_col != col || cfg.ui.discover_sort_dir != dir {
             cfg.ui.discover_sort_col = col;
@@ -2043,13 +2035,34 @@ fn apply_ui_config(
     }
     // AF-UI2-C3 (AFUI-17): the window-derived density (validated: an
     // unknown value never reaches the ini)
-    if let Some(d) = density {
+    if let Some(d) = patch.density.as_deref() {
         if matches!(d, "auto" | "comfortable" | "compact") && cfg.ui.density != d {
             cfg.ui.density = d.to_string();
             changed = true;
         }
     }
+    // AF-UI2-C3 (AFUI-12): the migration-consent dismissal is persisted
+    // on "Got it" (a re-migration re-banners: the worker re-emits, the
+    // GUI re-arms only while the flag is not set)
+    if let Some(seen) = patch.consent_seen {
+        if cfg.ui.auto_update_consent != seen {
+            cfg.ui.auto_update_consent = seen;
+            changed = true;
+        }
+    }
     changed
+}
+
+/// AF-UI2-C3 (AFUI-12): the test seam for the consent write path
+#[cfg(test)]
+pub(crate) fn apply_ui_config_test_set_consent(cfg: &mut AppConfig) -> bool {
+    apply_ui_config(
+        cfg,
+        UiPatch {
+            consent_seen: Some(true),
+            ..Default::default()
+        },
+    )
 }
 
 fn phase_str(p: &InstallProgress) -> &'static str {
@@ -2178,6 +2191,12 @@ async fn run_inner(
         }
         if m.flags_found > 0 {
             w.log(auto_update_migration_log_line(&m));
+            // AF-UI2-C3 (AFUI-12): the one-time consent banner (the GUI
+            // gates it on the persisted `[ui]` dismissal)
+            let _ = w.ev.send(Ev::AutoUpdateMigration {
+                flags_found: m.flags_found,
+                global_on: m.global_on,
+            });
             let path = addons_forever_core::config::AppConfig::config_path(&data_dir);
             if let Err(e) = w.cfg.save(&path) {
                 w.log(format!("auto-update migration save failed: {e}"));
@@ -2514,22 +2533,8 @@ async fn dispatch(
             let path = AppConfig::config_path(&w.data_dir);
             w.do_save_config(*new_cfg, &path);
         }
-        Cmd::SaveUiConfig {
-            scale,
-            window_w,
-            window_h,
-            sort,
-            discover_sort,
-            density,
-        } => {
-            w.do_save_ui(
-                scale,
-                window_w,
-                window_h,
-                sort,
-                discover_sort,
-                density.as_deref(),
-            );
+        Cmd::SaveUiConfig(patch) => {
+            w.do_save_ui(*patch);
         }
         Cmd::CheckAppUpdate => w.do_check_app_update(true).await,
         Cmd::SelfUpdate => w.do_self_update(),
@@ -2890,18 +2895,23 @@ mod tests {
         let mut cfg = AppConfig::default();
         let before = cfg.clone();
         assert!(
-            !apply_ui_config(&mut cfg, None, None, None, None, None, None),
+            !apply_ui_config(
+                &mut cfg,
+                UiPatch {
+                    ..Default::default()
+                }
+            ),
             "empty delta = no change"
         );
         assert_eq!(cfg, before);
         assert!(apply_ui_config(
             &mut cfg,
-            Some(1.25),
-            Some(900.0),
-            Some(600.0),
-            None,
-            None,
-            None
+            UiPatch {
+                scale: Some(1.25),
+                window_w: Some(900.0),
+                window_h: Some(600.0),
+                ..Default::default()
+            }
         ));
         assert_eq!(cfg.ui.scale, 1.25);
         assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (900.0, 600.0));
@@ -2909,24 +2919,24 @@ mod tests {
         // clamped exactly like the ini parser
         assert!(apply_ui_config(
             &mut cfg,
-            Some(9.0),
-            Some(-5.0),
-            Some(99000.0),
-            None,
-            None,
-            None
+            UiPatch {
+                scale: Some(9.0),
+                window_w: Some(-5.0),
+                window_h: Some(99000.0),
+                ..Default::default()
+            }
         ));
         assert_eq!(cfg.ui.scale, 2.5);
         assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (600.0, 8000.0));
         assert!(
             !apply_ui_config(
                 &mut cfg,
-                Some(2.5),
-                Some(600.0),
-                Some(8000.0),
-                None,
-                None,
-                None
+                UiPatch {
+                    scale: Some(2.5),
+                    window_w: Some(600.0),
+                    window_h: Some(8000.0),
+                    ..Default::default()
+                }
             ),
             "same values = no write"
         );
@@ -2940,12 +2950,11 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(apply_ui_config(
             &mut cfg,
-            None,
-            None,
-            None,
-            Some((2, false)),
-            Some((1, true)),
-            None
+            UiPatch {
+                sort: Some((2, false)),
+                discover_sort: Some((1, true)),
+                ..Default::default()
+            }
         ));
         assert_eq!((cfg.ui.sort_col, cfg.ui.sort_dir), (2, false));
         assert_eq!(
@@ -2955,24 +2964,22 @@ mod tests {
         assert!(
             !apply_ui_config(
                 &mut cfg,
-                None,
-                None,
-                None,
-                Some((2, false)),
-                Some((1, true)),
-                None
+                UiPatch {
+                    sort: Some((2, false)),
+                    discover_sort: Some((1, true)),
+                    ..Default::default()
+                }
             ),
             "same sort = no write"
         );
         // out-of-range column clamps to the last sortable column
         assert!(apply_ui_config(
             &mut cfg,
-            None,
-            None,
-            None,
-            Some((99, true)),
-            Some((99, false)),
-            None
+            UiPatch {
+                sort: Some((99, true)),
+                discover_sort: Some((99, false)),
+                ..Default::default()
+            }
         ));
         assert_eq!(cfg.ui.sort_col, UI_SORT_COL_MAX);
         assert_eq!(cfg.ui.discover_sort_col, UI_SORT_COL_MAX);
@@ -3179,12 +3186,11 @@ mod tests {
         store.write_overrides(&mut worker_cfg);
         assert!(apply_ui_config(
             &mut worker_cfg,
-            None,
-            Some(1200.0),
-            Some(700.0),
-            None,
-            None,
-            None
+            UiPatch {
+                window_w: Some(1200.0),
+                window_h: Some(700.0),
+                ..Default::default()
+            }
         ));
         let tmp = tempfile::tempdir().unwrap();
         let path = addons_forever_core::config::AppConfig::config_path(tmp.path());

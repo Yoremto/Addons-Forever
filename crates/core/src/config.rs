@@ -195,6 +195,10 @@ pub struct UiSection {
     /// AF-P3-b spec 7: the Discover table sort, its own keys, same semantics.
     pub discover_sort_col: usize,
     pub discover_sort_dir: bool,
+    /// AF-UI2-C3 (AFUI-12 / UX P1-3): the one-time auto-update migration
+    /// consent banner was dismissed ("Got it"). The banner never flips the
+    /// setting; this key only remembers that the user SAW the migration.
+    pub auto_update_consent: bool,
     /// AF-UI2-C3 (AFUI-17 / F-04): the table density. "auto" (never
     /// resolved), "comfortable", "compact" - the GUI derives it from the
     /// window width and the autosave writes the resolved value (the
@@ -222,6 +226,7 @@ impl Default for UiSection {
             discover_sort_col: 3,
             discover_sort_dir: false,
             density: "auto".to_string(),
+            auto_update_consent: false,
         }
     }
 }
@@ -393,6 +398,8 @@ impl AppConfig {
         kv_bool(&mut s, "sort_dir", self.ui.sort_dir);
         // AF-UI2-C3 (AFUI-17): the resolved table density
         kv(&mut s, "density", &self.ui.density);
+        // AF-UI2-C3 (AFUI-12): the migration-consent dismissal
+        kv_bool(&mut s, "auto_update_consent", self.ui.auto_update_consent);
         kv(
             &mut s,
             "discover_sort_col",
@@ -679,6 +686,11 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
         }
         cfg.ui.discover_sort_dir = s
             .get("discover_sort_dir")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
+        // AF-UI2-C3 (AFUI-12): the persisted consent dismissal
+        cfg.ui.auto_update_consent = s
+            .get("auto_update_consent")
             .map(|v| parse_bool(v, false))
             .unwrap_or(false);
         // AF-UI2-C3 (AFUI-17): the persisted density (validated; any
@@ -1384,5 +1396,17 @@ mod af_ui2c3_density_config_tests {
         let ini = Ini::load_from_str("[ui]\ndensity = squished\n").unwrap();
         let cfg = cfg_from_ini(&ini).unwrap();
         assert_eq!(cfg.ui.density, "auto");
+    }
+
+    #[test]
+    fn consent_round_trips() {
+        // AF-UI2-C3 (AFUI-12): the dismissal persists in [ui]
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.ui.auto_update_consent);
+        cfg.ui.auto_update_consent = true;
+        let text = cfg.to_ini_text();
+        assert!(text.contains("auto_update_consent = true"), "{text}");
+        let ini = Ini::load_from_str(&text).unwrap();
+        assert!(cfg_from_ini(&ini).unwrap().ui.auto_update_consent);
     }
 }

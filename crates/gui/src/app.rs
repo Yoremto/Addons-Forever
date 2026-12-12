@@ -916,6 +916,51 @@ impl SelfUpdateBanner {
     }
 }
 
+/// AF-UI2-C3 (AFUI-12 / UX P1-3): the one-time auto-update migration
+/// consent. The ini collapse to the global switch can silently turn
+/// unattended writes ON; the banner tells the truth and points at
+/// Settings - it NEVER flips the setting itself. Dismissal ("Got it") is
+/// persisted in `[ui]` (auto_update_consent), the re-arm rule: a fresh
+/// migration (flags again) re-banners while the flag is unset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationConsent {
+    /// the migration report that armed the banner
+    pub pending: Option<(usize, bool)>,
+    /// the persisted `[ui]` dismissal (one-time, survives restarts)
+    pub seen: bool,
+}
+
+impl MigrationConsent {
+    pub fn on_migration_report(&mut self, flags_found: usize, global_on: bool) {
+        if !self.seen {
+            self.pending = Some((flags_found, global_on));
+        }
+    }
+
+    pub fn visible(&self) -> bool {
+        self.pending.is_some() && !self.seen
+    }
+
+    pub fn banner_text(&self) -> Option<String> {
+        let (n, on) = self.pending.filter(|_| !self.seen)?;
+        let owner = if n == 1 {
+            "1 addon's".to_string()
+        } else {
+            format!("{n} addons'")
+        };
+        Some(format!(
+            "Auto-update: {owner} auto-update settings collapsed into one global switch \u{2014} it is now {}. Unattended updates install without asking.",
+            if on { "ON" } else { "off" }
+        ))
+    }
+
+    /// "Got it": dismiss, and the caller persists the `[ui]` dismissal.
+    pub fn on_got_it(&mut self) {
+        self.pending = None;
+        self.seen = true;
+    }
+}
+
 /// AF-P3-b spec 8: argv for the detached relaunch: the executable plus the
 /// original arguments passthrough, WITHOUT the `cli` subcommand token (the
 /// GUI must start; a `cli` token would run the headless CLI).
@@ -1005,6 +1050,8 @@ pub struct AppGui {
     pub self_update_available: Option<String>,
     /// AF-P3-b spec 8: the "Restart now" banner after a completed swap.
     pub update_ready: SelfUpdateBanner,
+    /// AF-UI2-C3 (AFUI-12): the one-time auto-update migration consent
+    pub migration_consent: MigrationConsent,
     pub last_check: Option<i64>,
     /// AF-18: true when the last check reached every source online (drives the
     /// status bar's "up to date"; failures and offline runs never set it)
@@ -1135,6 +1182,10 @@ impl AppGui {
             self_update_info: None,
             self_update_available: None,
             update_ready: SelfUpdateBanner::default(),
+            migration_consent: MigrationConsent {
+                seen: false,
+                ..Default::default()
+            },
             last_check: None,
             check_clean: false,
             quit: false,
@@ -1202,6 +1253,9 @@ impl AppGui {
                 .min(addons_forever_core::config::UI_SORT_COL_MAX),
             cfg.ui.discover_sort_dir,
         );
+        // AF-UI2-C3 (AFUI-12): the persisted consent dismissal, read
+        // before `cfg` moves into the struct
+        let consent_seen = cfg.ui.auto_update_consent;
         let mut app = AppGui {
             cfg,
             data_dir,
@@ -1246,6 +1300,10 @@ impl AppGui {
             self_update_info: None,
             self_update_available: None,
             update_ready: SelfUpdateBanner::default(),
+            migration_consent: MigrationConsent {
+                seen: consent_seen,
+                ..Default::default()
+            },
             window_title: "Addons Forever".into(),
             last_check: None,
             check_clean: false,
@@ -1807,6 +1865,14 @@ impl AppGui {
                 // AF-P3-b spec 8: a completed swap arms the Restart-now banner
                 self.update_ready.on_self_update_done(&info);
             }
+            Ev::AutoUpdateMigration {
+                flags_found,
+                global_on,
+            } => {
+                // AF-UI2-C3 (AFUI-12): arm the one-time consent banner
+                self.migration_consent
+                    .on_migration_report(flags_found, global_on);
+            }
             Ev::SelfUpdateAvailable { version } => {
                 self.self_update_available = Some(version.clone());
                 self.push_log(format!("app update available: {version} (see Settings)"));
@@ -1885,6 +1951,81 @@ impl AppGui {
                 }
             });
         });
+    }
+
+    /// AF-UI2-C3 (AFUI-12): the one-time migration consent banner,
+    /// reusing the Restart-now pattern: a top strip with two actions.
+    pub fn migration_consent_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.migration_consent.visible() {
+            return;
+        }
+        let text = self.migration_consent.banner_text().expect("visible");
+        egui::Panel::top("auto-update-consent").show(ui, |ui| {
+            let mut open_settings = false;
+            let mut got_it = false;
+            ui.horizontal(|ui| {
+                let label = ui.colored_label(
+                    tabs::tone(ui, tabs::Tone::Warn),
+                    egui::RichText::new(format!("\u{26a0} {text}")).strong(),
+                );
+                tabs::set_a11y_label(
+                    &label,
+                    egui::Role::Alert,
+                    true,
+                    format!("auto-update migration: {text}"),
+                );
+                label.request_focus();
+                let open = ui.button("Open Settings");
+                tabs::set_a11y_label(
+                    &open,
+                    egui::Role::Button,
+                    true,
+                    "Open the auto-update settings".into(),
+                );
+                open.clone().on_hover_text(crate::design::tip(
+                    "Open Settings",
+                    "the auto-update switch lives in the Updates section",
+                ));
+                if open.clicked() {
+                    open_settings = true;
+                }
+                let got = ui.button("Got it");
+                tabs::set_a11y_label(
+                    &got,
+                    egui::Role::Button,
+                    true,
+                    "Dismiss the migration notice".into(),
+                );
+                got.clone().on_hover_text(crate::design::tip(
+                    "Got it",
+                    "nothing changes; the switch stays as it is",
+                ));
+                if got.clicked() {
+                    got_it = true;
+                }
+            });
+            if open_settings {
+                self.tab = Tab::Settings;
+                // dismissal rides with the visit (the banner already acted)
+                self.migration_consent.on_got_it();
+                self.persist_consent();
+            }
+            if got_it {
+                self.migration_consent.on_got_it();
+                self.persist_consent();
+            }
+        });
+    }
+
+    /// AF-UI2-C3 (AFUI-12): persist the dismissal (the worker owns the ini)
+    fn persist_consent(&mut self) {
+        let mut c = (*self.cfg).clone();
+        c.ui.auto_update_consent = true;
+        self.cfg = std::sync::Arc::new(c);
+        self.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
+            consent_seen: Some(true),
+            ..Default::default()
+        })));
     }
 
     /// AF-P3-b spec 8: relaunch the (swapped) executable detached and quit.
@@ -3065,14 +3206,10 @@ impl AppGui {
         let mut c = (*self.cfg).clone();
         c.ui.density = label.to_string();
         self.cfg = std::sync::Arc::new(c);
-        self.send(Cmd::SaveUiConfig {
-            scale: None,
-            window_w: None,
-            window_h: None,
-            sort: None,
-            discover_sort: None,
+        self.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
             density: Some(label.to_string()),
-        });
+            ..Default::default()
+        })));
     }
 
     /// AF-P3-b spec 1/2: a modal window is open, so it owns the keyboard
@@ -3277,14 +3414,10 @@ impl AppGui {
         ));
         // AF-IMP-1: no direct ini write here. The UI's config snapshot can be
         // stale on `[addon ...]` sections; the worker merges + persists.
-        self.send(Cmd::SaveUiConfig {
+        self.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
             scale: Some(c.ui.scale),
-            window_w: None,
-            window_h: None,
-            sort: None,
-            discover_sort: None,
-            density: None,
-        });
+            ..Default::default()
+        })));
     }
 
     fn show_window(&self, ctx: &egui::Context) {
@@ -3313,14 +3446,11 @@ impl AppGui {
         c.ui.window_w = wv;
         c.ui.window_h = hv;
         self.cfg = Arc::new(c);
-        self.send(Cmd::SaveUiConfig {
-            scale: None,
+        self.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
             window_w: Some(wv),
             window_h: Some(hv),
-            sort: None,
-            discover_sort: None,
-            density: None,
-        });
+            ..Default::default()
+        })));
     }
 }
 
@@ -3410,6 +3540,8 @@ impl eframe::App for AppGui {
         self.worker_banner(ui);
         // AF-P3-b spec 8: "Update installed - Restart now / Later"
         self.update_ready_banner(ui);
+        // AF-UI2-C3 (AFUI-12): the one-time migration consent banner
+        self.migration_consent_banner(ui);
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
             ui.add_space(2.0);
@@ -4880,5 +5012,63 @@ mod af_ui2c3_density_tests {
         assert_eq!(app.cfg.ui.density, "auto"); // default: never resolved
         app.persist_density();
         assert_eq!(app.cfg.ui.density, "comfortable");
+    }
+}
+
+// AF-UI2-C3 (AFUI-12 / UX P1-3): auto-update migration consent. The ini
+// collapse of legacy per-addon flags into the global switch could silently
+// turn UNATTENDED WRITES on - the report was one Log line. One-time top
+// banner (the Restart-now pattern), `[Open Settings] [Got it]`, dismissal
+// persisted in `[ui]`. The banner never flips the setting: it tells the
+// truth about a migration that already happened, and points at Settings.
+#[cfg(test)]
+mod af_ui2c3_consent_tests {
+    use super::*;
+
+    #[test]
+    fn the_banner_arms_once_and_stays_dismissed() {
+        let mut c = MigrationConsent::default();
+        assert!(!c.visible());
+        c.on_migration_report(3, true);
+        assert!(c.visible());
+        c.on_got_it();
+        assert!(!c.visible(), "dismissed for good");
+        // the persisted dismissal survives the next launch
+        let c2 = MigrationConsent {
+            seen: true,
+            ..Default::default()
+        };
+        let mut c2 = c2;
+        c2.on_migration_report(3, true);
+        assert!(!c2.visible(), "the [ui] dismissal is the memory");
+    }
+
+    #[test]
+    fn the_banner_names_the_switch_and_points_at_settings() {
+        let mut c = MigrationConsent::default();
+        c.on_migration_report(2, true);
+        let t = c.banner_text().expect("visible");
+        // the truth: what collapsed, and that writes are now unattended
+        assert!(t.contains("2 addons' auto-update"), "{t}");
+        assert!(t.contains("global"), "{t}");
+        assert!(t.contains("on"), "{t}");
+        c.on_migration_report(1, false);
+        // re-armed report for the OFF state says off (never a scary lie)
+        c.pending = None;
+        c.on_got_it();
+        c.seen = false;
+        c.on_migration_report(1, false);
+        let t = c.banner_text().expect("visible");
+        assert!(t.contains("off"), "{t}");
+    }
+
+    #[test]
+    fn the_dismissal_persists_in_the_ui_section() {
+        // the [ui] key round-trips (core test) and apply_ui_config writes
+        // it through the worker (the single ini writer)
+        let mut cfg = addons_forever_core::config::AppConfig::default();
+        assert!(!cfg.ui.auto_update_consent);
+        assert!(crate::worker::apply_ui_config_test_set_consent(&mut cfg));
+        assert!(cfg.ui.auto_update_consent);
     }
 }
