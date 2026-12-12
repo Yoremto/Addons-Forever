@@ -89,15 +89,20 @@ jobs:
           # by the md2html step into dist/payload/) - no markdown in the
           # payload
           cp target/${{ matrix.target }}/release/addons-forever dist/payload/
-          test -f dist/payload/README.html && test -f dist/payload/PRIVACY.html
+          test -f dist/payload/README.html || exit 1
+          test -f dist/payload/PRIVACY.html || exit 1
           find dist/payload -type f | sort
       - name: stage payload (macos)
         if: runner.os == 'macOS'
         run: |
           bash scripts/macos-bundle.sh ${{ matrix.target }} payload
           # AF-PR3C (item 5): the HTML pair (rendered into dist/payload/
-          # by the md2html step) replaces the markdown variants
-          test -f dist/payload/README.html && test -f dist/payload/PRIVACY.html
+          # by the md2html step) replaces the markdown variants; the
+          # guard is a hard exit (a bare `test -f a && test -f b` list is
+          # exempt from bash -e and passed silently when the bundle
+          # staging wiped the docs - the round-3 dispatch caught it).
+          test -f dist/payload/README.html || exit 1
+          test -f dist/payload/PRIVACY.html || exit 1
           find dist/payload -maxdepth 2 | sort
       - uses: actions/upload-artifact@v7
         with:

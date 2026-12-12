@@ -83,10 +83,13 @@ else
 fi
 
 if [ "${2:-}" = "payload" ]; then
-  # the CI leg: stage only (the release job produces the archives)
+  # the CI leg: stage only (the release job produces the archives).
+  # AF-PR3C (item 5): the rendered README.html / PRIVACY.html are ALREADY
+  # in dist/payload (the md2html step runs before staging) - the payload
+  # is reset around the app tree, not over the docs.
   payload="dist/payload"
-  rm -rf "$payload"
   mkdir -p "$payload"
+  find "$payload" -mindepth 1 -maxdepth 1 ! -name '*.html' -exec rm -rf {} + 2>/dev/null || true
   mv "$base/AddonsForever.app" "$base/Launch.command" "$base/MACOS-INSTALL.txt" "$payload/"
   echo "payload staged in $payload"
   exit 0
