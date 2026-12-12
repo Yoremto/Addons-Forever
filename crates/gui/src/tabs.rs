@@ -32,6 +32,7 @@ pub const UNKNOWN_VERSION_LABEL: &str = "unknown";
 /// mark used to be the 16 px checkbox - for a bulk-DESTRUCTIVE list the
 /// row itself carries the state: a cheap paint, theme-derived (the theme's
 /// own selection wash, so it follows both themes and the zoom).
+#[allow(dead_code)] // the AFUI-5 ring composes it (the gate pins it per theme)
 pub fn selected_row_tint(visuals: &egui::Visuals) -> egui::Color32 {
     visuals.selection.bg_fill
 }
