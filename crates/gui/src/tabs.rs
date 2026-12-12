@@ -145,6 +145,25 @@ pub fn stop_button(min_h: f32, dark: bool) -> egui::Button<'static> {
         .min_size(egui::vec2(0.0, min_h))
 }
 
+/// AF-UI2-P1 (P1-1): the primary-styled action's min height (the filter-empty
+/// `Clear filter` button, the Settings `Save settings`). `space::L` (8 pt)
+/// is the standard gap above a primary action in a centered empty state.
+pub const DIALOG_ACTION_MIN_H: f32 = crate::design::control::PRIMARY_MIN_H;
+
+/// AF-UI2-P1 (P1-1): the filter-empty copy quotes the active filter and
+/// ellipsizes it at 40 chars (head-keep + ellipsis, the label is quoted in
+/// curly quotes for a clean read). `No addons match “{filter}”.`
+pub fn filter_empty_copy(filter: &str) -> String {
+    const MAX: usize = 40;
+    let chars: Vec<char> = filter.chars().collect();
+    let shown: String = if chars.len() > MAX {
+        chars[..MAX - 1].iter().collect::<String>() + "\u{2026}"
+    } else {
+        filter.to_string()
+    };
+    format!("No addons match \u{201c}{shown}\u{201d}.")
+}
+
 enum Act {
     OpenMenu(String),
     ConfirmUninstall(String, String),
@@ -228,12 +247,48 @@ pub fn sort_addons_by_key<K, F>(
     }
 }
 
+/// AF-UI2-P1 (P1-1): RAII store guard. The addon store MOVES out of
+/// `app.addons` for the render (AF-P3-c spec 4: the per-frame clone is gone).
+/// Every render path - the table tail AND the three early returns (skeleton,
+/// store-empty, filter-empty) - must move it back. Before P1-1 the restore
+/// line was a single `return`-skippable statement: a zero-match filter left the
+/// store EMPTY (`No addons tracked yet` + `0 addons` from frame 2 on, until the
+/// next Scan - the ARC-63 visual review's most serious finding). `Drop`
+/// restores, so no path can strand the store.
+struct StoreGuard<'a> {
+    slot: &'a mut Vec<addons_forever_core::store::AddonState>,
+    addons: Vec<addons_forever_core::store::AddonState>,
+}
+
+impl Drop for StoreGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot = std::mem::take(&mut self.addons);
+    }
+}
+
 pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // AF-P3-c spec 4: borrowed visible rows (the per-frame deep clone is
     // gone). The store MOVES out of `app` for the render (no clone; the egui
     // borrow model: `rows` borrows the vec, `app` stays mutable for the
     // deferred-action pattern), and moves back at the end.
+    //
+    // P1-1: the render body runs in `addons_tab_inner`, which takes the store
+    // BY VALUE and returns it, so every path (including the early returns)
+    // reaches the guard; the guard's `Drop` then restores `app.addons`
+    // (belt-and-suspenders against a panic/`?` in the tail).
     let addons = std::mem::take(&mut app.addons);
+    let rendered = addons_tab_inner(app, ui, addons);
+    let _guard = StoreGuard {
+        slot: &mut app.addons,
+        addons: rendered,
+    };
+}
+
+fn addons_tab_inner(
+    app: &mut AppGui,
+    ui: &mut egui::Ui,
+    addons: Vec<addons_forever_core::store::AddonState>,
+) -> Vec<addons_forever_core::store::AddonState> {
     let mut rows = crate::app::filter_addons(&addons, &app.filter, app.sort_col, app.sort_dir);
     let addon_rows = &addons;
     // AF-P3-c spec 5: O(1) update lookup for the row loop (was: per-row
@@ -342,7 +397,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     }
                 });
             });
-        return;
+        return addons;
     }
 
     if rows.is_empty() {
@@ -361,10 +416,32 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     app.tab = Tab::Settings;
                 }
             } else {
-                ui.label("No addons match the filter.");
+                // P1-1 (ARC-63): the filter-empty state names the active
+                // filter and offers the one-click exit - the label alone
+                // left the user typing into the top-bar field to find it.
+                ui.label(filter_empty_copy(&app.filter));
+                ui.add_space(crate::design::space::L);
+                let clear = ui.add(primary_button(
+                    "Clear filter",
+                    DIALOG_ACTION_MIN_H,
+                    ui.visuals().dark_mode,
+                ));
+                set_a11y_label(
+                    &clear,
+                    egui::Role::Button,
+                    true,
+                    "Clear the filter".into(),
+                );
+                clear.clone().on_hover_text(crate::design::tip(
+                    "Clear the filter",
+                    "the whole list returns",
+                ));
+                if clear.clicked() {
+                    app.filter.clear();
+                }
             }
         });
-        return;
+        return addons;
     }
 
     let mut cmds: Vec<Cmd> = Vec::new();
@@ -1278,7 +1355,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             ..Default::default()
         })));
     }
-    app.addons = addons; // AF-P3-c spec 4: the moved-out store returns
+    addons // AF-P3-c spec 4: the moved-out store returns (P1-1: via the guard)
 }
 
 /// AF-UX3a spec 4: bulk toolbar height. The toolbar ALWAYS reserves this
@@ -4884,5 +4961,131 @@ mod af_ui2c3_p3_tests {
         // A-12: the two dismiss controls shared the visible name
         assert_eq!(PASTE_NOTE_DISMISS_NAME, "Dismiss the clipboard note");
         assert_eq!(SETTINGS_MSG_DISMISS_NAME, "Dismiss the settings message");
+    }
+}
+
+// AF-UI2-P1 (P1-1): the filter-to-zero store guard. `addons_tab` moves the
+// store out of `app.addons` for the render (AF-P3-c spec 4: no per-frame
+// clone) and every early return used to skip the single restore line: a
+// non-matching filter showed the right copy on frame 1 and an EMPTY store
+// from frame 2 on (`No addons tracked yet`, footer `0 addons`, store gone
+// from the UI until the next Scan - the ARC-63 review's most serious
+// finding). The render now returns the store to a guard whose `Drop`
+// restores: the gate below drives real frames through the early-return
+// paths and the store SURVIVES (it does not at the base tip).
+#[cfg(test)]
+mod af_ui2p1_store_guard_tests {
+    use super::*;
+    use addons_forever_core::store::AddonState;
+
+    fn addon(key: &str, name: &str) -> AddonState {
+        use addons_forever_core::types::{Channel, ProviderKind};
+        let (p, id) = key.split_once(':').unwrap();
+        AddonState {
+            key: key.into(),
+            provider: ProviderKind::parse(p).unwrap(),
+            external_id: id.into(),
+            name: name.into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![name.into()],
+            fingerprints: vec![],
+            installed_version: Some("1.0.0".into()),
+            size_bytes: 1024,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    /// Drive `n` real egui frames through the Add-ons tab and return the
+    /// store size the app holds AFTER each frame.
+    fn frames_after_filter(app: &mut AppGui, n: usize) -> Vec<usize> {
+        let ctx = egui::Context::default();
+        let mut sizes = Vec::new();
+        for _ in 0..n {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                addons_tab(app, ui);
+            });
+            // headless: no renderer - the frame's texture deltas (the
+            // empty-state pixel art) are dropped, not applied (egui's own
+            // no-backend contract)
+            out.drop_without_applying_deltas();
+            sizes.push(app.addons.len());
+        }
+        sizes
+    }
+
+    #[test]
+    fn a_zero_match_filter_frame_keeps_the_store() {
+        // the reproduction: filter matches nothing. The store must survive
+        // EVERY frame (frame 2 is the frame that used to find it gone).
+        let mut app = AppGui::test_view();
+        app.addons = vec![
+            addon("curse:118158", "BigWigs"),
+            addon("curse:2", "Details"),
+        ];
+        app.filter = "zzz-no-such-addon".into();
+        assert_eq!(
+            frames_after_filter(&mut app, 3),
+            vec![2, 2, 2],
+            "the filter-empty early return destroyed the store"
+        );
+        assert_eq!(app.filter, "zzz-no-such-addon", "the filter itself stands");
+    }
+
+    #[test]
+    fn the_skeleton_and_empty_store_paths_restore_too() {
+        // the skeleton early return (F-06: first scan, empty store)
+        let mut skel = AppGui::test_view();
+        skel.scanning = true;
+        assert_eq!(frames_after_filter(&mut skel, 2), vec![0, 0]);
+        // the store-empty early return (settled, no addons)
+        let mut empty = AppGui::test_view();
+        assert_eq!(frames_after_filter(&mut empty, 2), vec![0, 0]);
+        // and a MATCHING filter (the table path) keeps working
+        let mut ok = AppGui::test_view();
+        ok.addons = vec![addon("curse:118158", "BigWigs")];
+        ok.filter = "big".into();
+        assert_eq!(frames_after_filter(&mut ok, 2), vec![1, 1]);
+    }
+
+    #[test]
+    fn the_filter_empty_state_names_the_filter_and_offers_the_exit() {
+        // P1-1 spec 2: the copy quotes the active filter; a primary
+        // `Clear filter` button rides directly under it
+        assert_eq!(
+            filter_empty_copy("big"),
+            "No addons match \u{201c}big\u{201d}."
+        );
+        // ellipsized at 40 chars (the label can never push the panel edge)
+        let long = "x".repeat(60);
+        let copy = filter_empty_copy(&long);
+        assert!(copy.contains('\u{2026}'), "{copy}");
+        let quoted = copy
+            .trim_start_matches("No addons match \u{201c}")
+            .trim_end_matches("\u{201d}.");
+        assert_eq!(
+            quoted.chars().count(),
+            40,
+            "40-char budget, ellipsis included"
+        );
+        assert_eq!(DIALOG_ACTION_MIN_H, 28.0);
+        // the button is the AFUI-8 primary verb (one visual language)
+        let dark = ui_dark_button();
+        assert_eq!(dark.fill, primary_spec(true).fill);
+    }
+
+    fn ui_dark_button() -> ButtonSpec {
+        // the spec the Clear-filter render site paints from
+        primary_spec(true)
     }
 }

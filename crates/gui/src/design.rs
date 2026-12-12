@@ -49,6 +49,10 @@ pub mod control {
     /// AF-UI2-C3 (INT-13): the small action buttons' press floor (the
     /// 21 px button read inert: pressed feedback was a few px)
     pub const ACTION_MIN_H: f32 = 22.0;
+    /// AF-UI2-P1 (P1-1/P1-3/P1-4): the floor of the PRIMARY verbs - the
+    /// filter-empty `Clear filter`, the destructive confirm verb, the pinned
+    /// Settings `Save settings` (the lane's 28 pt dialog-action height)
+    pub const PRIMARY_MIN_H: f32 = 28.0;
 }
 
 /// Row heights: the measured text budgets (AF-UI2-C1 R-1 is the single
