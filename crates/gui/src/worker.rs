@@ -84,6 +84,9 @@ pub enum Cmd {
         sort: Option<(usize, bool)>,
         /// AF-P3-b spec 7: the Discover table sort, its own ini keys.
         discover_sort: Option<(usize, bool)>,
+        /// AF-UI2-C3 (AFUI-17): the resolved table density (F-04: the
+        /// window-derived value the autosave persists as the startup hint).
+        density: Option<String>,
     },
     /// Query the app release feed (no install).
     CheckAppUpdate,
@@ -1591,9 +1594,18 @@ impl Worker {
         window_h: Option<f32>,
         sort: Option<(usize, bool)>,
         discover_sort: Option<(usize, bool)>,
+        density: Option<&str>,
     ) {
         let mut c = (*self.cfg).clone();
-        if apply_ui_config(&mut c, scale, window_w, window_h, sort, discover_sort) {
+        if apply_ui_config(
+            &mut c,
+            scale,
+            window_w,
+            window_h,
+            sort,
+            discover_sort,
+            density,
+        ) {
             self.cfg = Arc::new(c.clone());
         }
         let path = addons_forever_core::config::AppConfig::config_path(&self.data_dir);
@@ -1988,6 +2000,7 @@ fn apply_ui_config(
     window_h: Option<f32>,
     sort: Option<(usize, bool)>,
     discover_sort: Option<(usize, bool)>,
+    density: Option<&str>,
 ) -> bool {
     let mut changed = false;
     if let Some(s) = scale {
@@ -2025,6 +2038,14 @@ fn apply_ui_config(
         if cfg.ui.discover_sort_col != col || cfg.ui.discover_sort_dir != dir {
             cfg.ui.discover_sort_col = col;
             cfg.ui.discover_sort_dir = dir;
+            changed = true;
+        }
+    }
+    // AF-UI2-C3 (AFUI-17): the window-derived density (validated: an
+    // unknown value never reaches the ini)
+    if let Some(d) = density {
+        if matches!(d, "auto" | "comfortable" | "compact") && cfg.ui.density != d {
+            cfg.ui.density = d.to_string();
             changed = true;
         }
     }
@@ -2499,8 +2520,16 @@ async fn dispatch(
             window_h,
             sort,
             discover_sort,
+            density,
         } => {
-            w.do_save_ui(scale, window_w, window_h, sort, discover_sort);
+            w.do_save_ui(
+                scale,
+                window_w,
+                window_h,
+                sort,
+                discover_sort,
+                density.as_deref(),
+            );
         }
         Cmd::CheckAppUpdate => w.do_check_app_update(true).await,
         Cmd::SelfUpdate => w.do_self_update(),
@@ -2861,7 +2890,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         let before = cfg.clone();
         assert!(
-            !apply_ui_config(&mut cfg, None, None, None, None, None),
+            !apply_ui_config(&mut cfg, None, None, None, None, None, None),
             "empty delta = no change"
         );
         assert_eq!(cfg, before);
@@ -2870,6 +2899,7 @@ mod tests {
             Some(1.25),
             Some(900.0),
             Some(600.0),
+            None,
             None,
             None
         ));
@@ -2883,12 +2913,21 @@ mod tests {
             Some(-5.0),
             Some(99000.0),
             None,
+            None,
             None
         ));
         assert_eq!(cfg.ui.scale, 2.5);
         assert_eq!((cfg.ui.window_w, cfg.ui.window_h), (600.0, 8000.0));
         assert!(
-            !apply_ui_config(&mut cfg, Some(2.5), Some(600.0), Some(8000.0), None, None),
+            !apply_ui_config(
+                &mut cfg,
+                Some(2.5),
+                Some(600.0),
+                Some(8000.0),
+                None,
+                None,
+                None
+            ),
             "same values = no write"
         );
     }
@@ -2905,7 +2944,8 @@ mod tests {
             None,
             None,
             Some((2, false)),
-            Some((1, true))
+            Some((1, true)),
+            None
         ));
         assert_eq!((cfg.ui.sort_col, cfg.ui.sort_dir), (2, false));
         assert_eq!(
@@ -2919,7 +2959,8 @@ mod tests {
                 None,
                 None,
                 Some((2, false)),
-                Some((1, true))
+                Some((1, true)),
+                None
             ),
             "same sort = no write"
         );
@@ -2930,7 +2971,8 @@ mod tests {
             None,
             None,
             Some((99, true)),
-            Some((99, false))
+            Some((99, false)),
+            None
         ));
         assert_eq!(cfg.ui.sort_col, UI_SORT_COL_MAX);
         assert_eq!(cfg.ui.discover_sort_col, UI_SORT_COL_MAX);
@@ -3140,6 +3182,7 @@ mod tests {
             None,
             Some(1200.0),
             Some(700.0),
+            None,
             None,
             None
         ));

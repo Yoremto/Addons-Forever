@@ -3044,6 +3044,37 @@ impl AppGui {
         self.applied_theme = Some(theme);
     }
 
+    /// AF-UI2-C3 (AFUI-17 / F-04): the table density - the window width
+    /// is the source (F-04's rule); the persisted `[ui] density` is the
+    /// startup hint until the first frame reports a size.
+    pub fn density(&self) -> crate::design::Density {
+        match self.window_size {
+            Some(w) => crate::design::density_for_width(w.x),
+            None => crate::design::Density::parse(&self.cfg.ui.density)
+                .unwrap_or_else(|| crate::design::density_for_width(self.cfg.ui.window_w)),
+        }
+    }
+
+    /// AF-UI2-C3 (AFUI-17): persist the derived density (the autosave
+    /// writes only on change - the F-04 rule, the [ui] key as the hint).
+    pub fn persist_density(&mut self) {
+        let label = self.density().label();
+        if label == self.cfg.ui.density {
+            return;
+        }
+        let mut c = (*self.cfg).clone();
+        c.ui.density = label.to_string();
+        self.cfg = std::sync::Arc::new(c);
+        self.send(Cmd::SaveUiConfig {
+            scale: None,
+            window_w: None,
+            window_h: None,
+            sort: None,
+            discover_sort: None,
+            density: Some(label.to_string()),
+        });
+    }
+
     /// AF-P3-b spec 1/2: a modal window is open, so it owns the keyboard
     /// (accelerators are inert, Escape/Enter belong to the dialog).
     pub fn modal_open(&self) -> bool {
@@ -3252,6 +3283,7 @@ impl AppGui {
             window_h: None,
             sort: None,
             discover_sort: None,
+            density: None,
         });
     }
 
@@ -3287,6 +3319,7 @@ impl AppGui {
             window_h: Some(hv),
             sort: None,
             discover_sort: None,
+            density: None,
         });
     }
 }
@@ -3365,6 +3398,9 @@ impl eframe::App for AppGui {
             self.window_size = Some(rect.size());
         }
         self.maybe_save_window_size();
+        // AF-UI2-C3 (AFUI-17): the density is window-derived; persist the
+        // resolved value (the `[ui]` startup hint; change-only writes)
+        self.persist_density();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -4763,5 +4799,86 @@ mod af_ui2c3_failed_filter_tests {
         // clearing the chip restores the full visible set; the selection
         // does not resurrect dropped rows (the AF-UX3a spec 4 rule)
         app.failed_filter = false;
+    }
+}
+
+// AF-UI2-C3 (AFUI-17 / F-04): density variants. Comfortable (today's
+// measured row, name + sub-line) and Compact (single line: sub-line ->
+// tooltip; Actions floor 305 -> 220 via the `⋯` menu, funding the AFUI-10
+// chips). Derived from the window width, persisted in `[ui]`. The gates
+// below fail at the C2 tip.
+#[cfg(test)]
+mod af_ui2c3_density_tests {
+    use super::*;
+    use crate::design::Density;
+
+    #[test]
+    fn density_derives_from_the_window_width() {
+        // F-04 default rule: Comfortable at 1360+, Compact 820..1360
+        assert_eq!(
+            crate::design::density_for_width(1600.0),
+            Density::Comfortable
+        );
+        assert_eq!(
+            crate::design::density_for_width(1360.0),
+            Density::Comfortable
+        );
+        assert_eq!(crate::design::density_for_width(1359.0), Density::Compact);
+        assert_eq!(crate::design::density_for_width(820.0), Density::Compact);
+    }
+
+    #[test]
+    fn the_compact_row_is_the_single_line_budget() {
+        // R-1 measured world (C1): Comfortable = name + sub-line + padding
+        // (43 at scale 1); Compact drops the sub-line = name + padding
+        // (the lane's "30 px", measured 31 - the R-1 budget wins over the
+        // pre-R-1 fixed-38 number, the same way AF-UI2-C1's probe is the
+        // single source of truth)
+        assert_eq!(crate::design::row::ADDON_BASE_H, 43.0);
+        assert_eq!(crate::design::row::COMPACT_BASE_H, 31.0);
+        assert_eq!(
+            tabs::addon_row_height_for(crate::design::Density::Compact, 1.0),
+            31.0
+        );
+        assert_eq!(tabs::addon_row_height_for(Density::Comfortable, 2.0), 86.0);
+    }
+
+    #[test]
+    fn the_compact_actions_floor_funds_the_chips() {
+        // F-04: 305 -> 220 (Update - Notes - Web - `.`-menu)
+        assert_eq!(crate::design::col::ACTIONS_COMPACT, 220.0);
+        let compact: f32 = crate::design::col::ACTIONS_COMPACT;
+        assert!(compact < crate::design::col::ACTIONS);
+    }
+
+    #[test]
+    fn the_window_width_is_the_source_and_the_ini_is_the_startup_hint() {
+        // the shipped default window is 1080 px wide -> Compact (F-04's
+        // default table); a known width always derives
+        let mut app = AppGui::test_view();
+        app.window_size = Some(egui::vec2(1080.0, 680.0));
+        assert_eq!(app.density(), Density::Compact);
+        app.window_size = Some(egui::vec2(1920.0, 1080.0));
+        assert_eq!(app.density(), Density::Comfortable);
+        // before the first frame there is no window size: the persisted
+        // density is the startup hint (what the autosave wrote last run)
+        let mut cfg = addons_forever_core::config::AppConfig::default();
+        cfg.ui.density = "comfortable".into();
+        app.cfg = std::sync::Arc::new(cfg);
+        app.window_size = None;
+        assert_eq!(app.density(), Density::Comfortable);
+        // a width known to derive: the window wins (the hint is re-derived)
+        app.window_size = Some(egui::vec2(900.0, 680.0));
+        assert_eq!(app.density(), Density::Compact);
+    }
+
+    #[test]
+    fn the_derived_density_is_persisted_to_the_ui_section() {
+        // F-04: persisted in [ui] (the autosave writes the derived value)
+        let mut app = AppGui::test_view();
+        app.window_size = Some(egui::vec2(1600.0, 900.0));
+        assert_eq!(app.cfg.ui.density, "auto"); // default: never resolved
+        app.persist_density();
+        assert_eq!(app.cfg.ui.density, "comfortable");
     }
 }

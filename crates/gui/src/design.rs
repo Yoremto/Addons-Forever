@@ -62,6 +62,11 @@ pub mod row {
     pub const VPAD: f32 = 14.0;
     /// an Add-ons table row: name + sub-line + padding
     pub const ADDON_BASE_H: f32 = LINE_H + SUB_LINE_H + VPAD;
+    /// AF-UI2-C3 (AFUI-17 / F-04): the Compact row - the single line
+    /// (name + padding; the sub-line rides the hover). The lane's "30 px"
+    /// in the R-1 measured budget: 17 + 14 = 31 (the C1 probe is the
+    /// single source of truth for row math)
+    pub const COMPACT_BASE_H: f32 = LINE_H + VPAD;
     /// the table header row
     pub const HEADER_BASE_H: f32 = 22.0;
     /// the Discover row (name + description + padding)
@@ -77,8 +82,9 @@ pub mod col {
     pub const AUTO: f32 = 58.0;
     /// the Actions column floor (six small buttons)
     pub const ACTIONS: f32 = 305.0;
-    /// the row status badge slot (never widened: the state text belongs in
-    /// the Actions column - INT-8)
+    /// the row status badge slot (legacy glyph width, pinned by the C2
+    /// token test; AF-UI2-C3/AFUI-10 render sites use `BADGE_CHIP`)
+    #[allow(dead_code)] // the C2 fill-contract token, test-pinned
     pub const BADGE: f32 = 18.0;
     /// hard column floors; below these, labels truncate
     pub const MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS];
@@ -129,6 +135,44 @@ pub mod r#type {
     /// AFUI-7: was 15.0 - a silent second body size; now the body value
     pub const BUTTON_PT: f32 = BODY_PT;
     pub const HEADING_PT: f32 = 19.0;
+}
+
+/// AF-UI2-C3 (AFUI-17 / F-04): the row density. Comfortable is the
+/// measured two-line row (name + folder sub-line); Compact is the single
+/// line (the sub-line rides the name's hover, the Actions column folds to
+/// the `.`-menu, funding the AFUI-10 chip widening).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Density {
+    Comfortable,
+    Compact,
+}
+
+impl Density {
+    pub fn label(self) -> &'static str {
+        match self {
+            Density::Comfortable => "comfortable",
+            Density::Compact => "compact",
+        }
+    }
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "comfortable" => Some(Density::Comfortable),
+            "compact" => Some(Density::Compact),
+            _ => None,
+        }
+    }
+}
+
+/// AF-UI2-C3 (AFUI-17 / F-04): density derives from the window width -
+/// Comfortable at 1360 px and wider, Compact in the 820..1360 band (the
+/// lane's default table; the minimum window is the 820 fill-contract
+/// floor).
+pub fn density_for_width(w: f32) -> Density {
+    if w >= 1360.0 {
+        Density::Comfortable
+    } else {
+        Density::Compact
+    }
 }
 
 /// AF-UI2-C3 (AFUI-22 / INT-10): the ONE tooltip format - em-dash pattern

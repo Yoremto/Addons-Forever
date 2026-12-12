@@ -64,6 +64,10 @@ pub enum RowStatus {
 }
 
 impl RowStatus {
+    // AF-UI2-C3 (AFUI-10): the apply banner's failure count text was
+    // replaced by the `Show n failed` action; the API stays (the row-state
+    // model is public, the sweep tests exercise it)
+    #[allow(dead_code)]
     pub fn is_failure(&self) -> bool {
         matches!(self, RowStatus::Failed { .. })
     }
@@ -125,6 +129,7 @@ impl RowStates {
     }
 
     /// Number of unacknowledged failures (drives the tab-level summary).
+    #[allow(dead_code)] // see `is_failure` (AFUI-10 replaced the count text)
     pub fn unacknowledged_failures(&self) -> usize {
         self.map
             .values()

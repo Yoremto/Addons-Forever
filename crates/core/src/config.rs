@@ -195,6 +195,11 @@ pub struct UiSection {
     /// AF-P3-b spec 7: the Discover table sort, its own keys, same semantics.
     pub discover_sort_col: usize,
     pub discover_sort_dir: bool,
+    /// AF-UI2-C3 (AFUI-17 / F-04): the table density. "auto" (never
+    /// resolved), "comfortable", "compact" - the GUI derives it from the
+    /// window width and the autosave writes the resolved value (the
+    /// startup hint before the first frame).
+    pub density: String,
 }
 
 /// AF-P3-b spec 7: the addons table has 5 sortable columns (the Auto and
@@ -216,6 +221,7 @@ impl Default for UiSection {
             // Discover defaults: most downloads first
             discover_sort_col: 3,
             discover_sort_dir: false,
+            density: "auto".to_string(),
         }
     }
 }
@@ -385,6 +391,8 @@ impl AppConfig {
         // AF-P3-b spec 7: table sort persistence (the GUI writes on header click).
         kv(&mut s, "sort_col", &self.ui.sort_col.to_string());
         kv_bool(&mut s, "sort_dir", self.ui.sort_dir);
+        // AF-UI2-C3 (AFUI-17): the resolved table density
+        kv(&mut s, "density", &self.ui.density);
         kv(
             &mut s,
             "discover_sort_col",
@@ -673,6 +681,13 @@ fn cfg_from_ini_with_report(ini: &Ini) -> Result<(AppConfig, Option<AutoUpdateMi
             .get("discover_sort_dir")
             .map(|v| parse_bool(v, false))
             .unwrap_or(false);
+        // AF-UI2-C3 (AFUI-17): the persisted density (validated; any
+        // other value is the shipped default, like the sort clamps)
+        if let Some(v) = s.get("density").map(|v| v.trim().to_lowercase()) {
+            if matches!(v.as_str(), "auto" | "comfortable" | "compact") {
+                cfg.ui.density = v;
+            }
+        }
     }
     for (name, s) in ini.iter() {
         // AF-PERF Phase 2: [hint <folder>] = a remembered per-folder source.
@@ -1346,5 +1361,28 @@ pinned = true
             Some(r"C:\World of Warcraft\Interface\AddOns")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// AF-UI2-C3 (AFUI-17): the `[ui] density` key round-trips (save -> reload)
+// and validates like the other `[ui]` keys.
+#[cfg(test)]
+mod af_ui2c3_density_config_tests {
+    use super::*;
+
+    #[test]
+    fn density_round_trips_and_validates() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.ui.density, "auto");
+        cfg.ui.density = "compact".into();
+        let text = cfg.to_ini_text();
+        assert!(text.contains("density = compact"), "{text}");
+        let ini = Ini::load_from_str(&text).unwrap();
+        assert_eq!(cfg_from_ini(&ini).unwrap().ui.density, "compact");
+        // an invalid value is the shipped default (never a crash, never a
+        // silently-accepted typo)
+        let ini = Ini::load_from_str("[ui]\ndensity = squished\n").unwrap();
+        let cfg = cfg_from_ini(&ini).unwrap();
+        assert_eq!(cfg.ui.density, "auto");
     }
 }
