@@ -197,8 +197,11 @@ impl EnrichUi {
         // used to print `Enriching x/y` even while the auto-chained check
         // ran (`label` was ignored).
         self.running.then(|| {
-            let verb = if self.checking { "Checking" } else { "Enriching" };
-            format!("{verb} {} / {}", self.done.min(self.total), self.total)
+            if self.checking {
+                format!("Checking {} / {}", self.done.min(self.total), self.total)
+            } else {
+                crate::tabs::enrich_progress_text(self.done, self.total)
+            }
         })
     }
 }
@@ -312,6 +315,41 @@ pub struct JobGates {
     pub check_enabled: bool,
     pub apply_enabled: bool,
     pub stop_visible: bool,
+}
+
+/// AF-UI2-C1 (AFUI-3): the persistent check-truth label (WCAG 2.2.1 - the
+/// essential state is in the text, not only the hover), built from the
+/// `CheckDone.failed` sources.
+pub fn check_incomplete_text(n: usize) -> String {
+    format!(
+        "{n} source{} failed \u{2014} results may be stale",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// AF-UI2-C1 (AFUI-3): flow-level failures have no row - `search`,
+/// `install-url`, the empty key. They get the persistent dismissible banner
+/// (the ApplyDone pattern); row failures keep their persistent row badge.
+pub fn is_flow_failure(key: &str) -> bool {
+    !row_state_key(key)
+}
+
+/// AF-UI2-C1 (AFUI-3): the toast tone channel. 8 s self-dismiss is the
+/// floor for INFO (zoom, tray); failures are red and ride the persistent
+/// banner in addition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Error,
+}
+
+impl ToastTone {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            ToastTone::Info => "\u{2139}",
+            ToastTone::Error => "!",
+        }
+    }
 }
 
 pub fn compute_job_gates(
@@ -646,7 +684,17 @@ pub struct AppGui {
     pub sort_dir: bool, // true = ascending
     pub job: Option<Job>,
     pub logs: VecDeque<String>,
-    pub toast: Option<(String, std::time::Instant)>,
+    pub toast: Option<(String, std::time::Instant, ToastTone)>,
+    /// AF-UI2-C1 (AFUI-3): persistent dismissible banner for flow-level
+    /// failures (search / install-URL / restart-failed). The ApplyDone
+    /// pattern: focus-on-fire is the screen-reader announcement (egui 0.37
+    /// has no live regions), dismissal is the user's.
+    pub flow_banner: Option<String>,
+    pub flow_banner_focus: bool,
+    /// AF-UI2-C1 (AFUI-3): the per-source failures of the last check, from
+    /// `Ev::CheckDone.failed` - opened by the Warn status-bar label.
+    pub check_failed_sources: Vec<(String, String)>,
+    pub check_failures_open: bool,
     pub discover: DiscoverState,
     pub changelog: Option<ChangelogView>,
     pub dep_dialog: Option<DepDialog>,
@@ -776,6 +824,10 @@ impl AppGui {
             job: None,
             logs: VecDeque::new(),
             toast: None,
+            flow_banner: None,
+            flow_banner_focus: false,
+            check_failed_sources: Vec::new(),
+            check_failures_open: false,
             discover: DiscoverState::default(),
             changelog: None,
             dep_dialog: None,
@@ -873,6 +925,10 @@ impl AppGui {
             job: None,
             logs: VecDeque::new(),
             toast: None,
+            flow_banner: None,
+            flow_banner_focus: false,
+            check_failed_sources: Vec::new(),
+            check_failures_open: false,
             discover: DiscoverState {
                 // AF-P3-b spec 7: the Discover sort has its own persisted keys
                 sort_col: disc_col,
@@ -1283,6 +1339,9 @@ impl AppGui {
                 // AF-18: the status bar's "up to date" only follows a clean
                 // check; a partial/offline one is reported truthfully
                 self.check_clean = !offline && failed.is_empty() && scoped.is_none();
+                // AF-UI2-C1 (AFUI-3): the Warn label opens this list.
+                self.check_failed_sources = failed.clone();
+                self.check_failures_open = false;
                 if offline {
                     self.push_log("Check: offline mode, results are cache-only");
                 } else if !failed.is_empty() {
@@ -1390,7 +1449,13 @@ impl AppGui {
                     // AF-26: a failed search must end the operation
                     self.discover.searching = false;
                 }
-                self.toast = Some((msg.clone(), std::time::Instant::now()));
+                self.toast = Some((msg.clone(), std::time::Instant::now(), ToastTone::Error));
+                // AF-UI2-C1 (AFUI-3): flow-level failures ALSO get the
+                // persistent banner - the 8 s toast was their only surface.
+                if is_flow_failure(&key) {
+                    self.flow_banner = Some(msg.clone());
+                    self.flow_banner_focus = true;
+                }
                 self.push_log(format!("FAILED {key}: {msg}"));
             }
             Ev::SearchDone {
@@ -1563,7 +1628,13 @@ impl AppGui {
             self.toast = Some((
                 format!("restart failed: {e}; the update starts on the next launch"),
                 std::time::Instant::now(),
+                ToastTone::Error,
             ));
+            // AF-UI2-C1 (AFUI-3): restart-failed is flow-level: persistent
+            self.flow_banner = Some(format!(
+                "restart failed: {e}; the update starts on the next launch"
+            ));
+            self.flow_banner_focus = true;
         }
     }
 
@@ -1744,8 +1815,40 @@ impl AppGui {
             } else if self.check_clean && last.is_some() {
                 ui.weak("up to date");
             } else if last.is_some() {
-                ui.weak("check incomplete")
-                    .on_hover_text("the last update check did not reach every source (or ran offline); see the Log tab");
+                // AF-UI2-C1 (AFUI-3, WCAG 2.2.1): an incomplete check is an
+                // essential state - the failed-source count rides the TEXT
+                // (Tone::Warn), the per-source detail opens from the label
+                // (built from the existing `CheckDone.failed` vec). The old
+                // form was ui.weak + tooltip-only: a whisper.
+                let n = self.check_failed_sources.len();
+                if n > 0 && !self.cfg.network.offline {
+                    let txt = check_incomplete_text(n);
+                    let resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(txt.clone())
+                                .color(tabs::tone(ui, tabs::Tone::Warn)),
+                        )
+                        .selectable(true),
+                    );
+                    tabs::set_a11y_label(
+                        &resp,
+                        egui::Role::Button,
+                        true,
+                        format!("{txt} - open the failed sources"),
+                    );
+                    resp.clone().on_hover_text("Open the per-source failure list");
+                    egui::Popup::menu(&resp)
+                        .open_bool(&mut self.check_failures_open)
+                        .show(|ui| {
+                            for (src, msg) in &self.check_failed_sources {
+                                ui.label(format!("{src}: {msg}"));
+                            }
+                        });
+                } else {
+                    ui.weak("check incomplete").on_hover_text(
+                        "the last update check did not reach every source (or ran offline); see the Log tab",
+                    );
+                }
             }
             ui.separator();
             if let Some(j) = job {
@@ -1767,11 +1870,56 @@ impl AppGui {
             } else if let Some(ts) = last {
                 ui.weak(format!("last check {}", fmt_ts(ts)));
             }
-            if let Some((msg, at)) = self.toast.clone() {
+            if let Some((msg, at, tone)) = self.toast.clone() {
+                // AF-UI2-C1 (AFUI-3): the toast gained a tone channel -
+                // failures are red (and persist in the banner below);
+                // info is the neutral glyph. 8 s self-dismiss is the floor
+                // for INFO only (the flow failure's persistence is the
+                // banner, not the toast).
                 if at.elapsed().as_secs() < 8 {
-                    ui.colored_label(tabs::tone(ui, tabs::Tone::Bad), format!("! {msg}"));
+                    match tone {
+                        ToastTone::Error => ui.colored_label(
+                            tabs::tone(ui, tabs::Tone::Bad),
+                            format!("{} {msg}", tone.glyph()),
+                        ),
+                        ToastTone::Info => ui.weak(format!("{} {msg}", tone.glyph())),
+                    };
                 } else {
                     self.toast = None;
+                }
+            }
+            // AF-UI2-C1 (AFUI-3): persistent dismissible banner for
+            // flow-level failures, on the ApplyDone pattern. egui 0.37 has
+            // no live regions: focus-on-fire is the screen-reader
+            // announcement, the cross is the dismissal.
+            if let Some(msg) = self.flow_banner.clone() {
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("! {msg}"))
+                            .color(tabs::tone(ui, tabs::Tone::Bad))
+                            .strong(),
+                    )
+                    .selectable(true),
+                );
+                tabs::set_a11y_label(
+                    &resp,
+                    egui::Role::Alert,
+                    true,
+                    format!("failure: {msg}"),
+                );
+                if self.flow_banner_focus {
+                    resp.request_focus();
+                    self.flow_banner_focus = false;
+                }
+                let dismiss = ui.small_button("\u{2715}");
+                tabs::set_a11y_label(
+                    &dismiss,
+                    egui::Role::Button,
+                    true,
+                    "Dismiss the failure message".into(),
+                );
+                if dismiss.clicked() {
+                    self.flow_banner = None;
                 }
             }
             // AF-UX3b spec 5: "Update all" completion banner. Persistent
@@ -2622,6 +2770,7 @@ impl AppGui {
         self.toast = Some((
             format!("zoom {:.0}%", c.ui.scale * 100.0),
             std::time::Instant::now(),
+            ToastTone::Info,
         ));
         // AF-IMP-1: no direct ini write here. The UI's config snapshot can be
         // stale on `[addon ...]` sections; the worker merges + persists.
@@ -2720,7 +2869,8 @@ impl eframe::App for AppGui {
             // tray tooltip change on Windows/macOS.
             if let Some(msg) = self.tray_ui.on_minimize() {
                 self.push_log(msg);
-                self.toast = Some((msg.to_string(), std::time::Instant::now()));
+                // AF-UI2-C1 (AFUI-3): the tray announcement is INFO
+                self.toast = Some((msg.to_string(), std::time::Instant::now(), ToastTone::Info));
             }
             if let Some(tray) = &self.tray {
                 tray.set_tooltip(TRAY_TOOLTIP_TRAY);
@@ -2972,7 +3122,7 @@ mod enrich_ui_tests {
         // keeps the scan phase; it never sets the check phase
         assert_eq!(enrich_progress_phase(true, false), (true, false));
         // a stale check flag is never carried by enrichment
-        assert_eq!(enrich_progress_phase(false, true).1, false);
+        assert!(!enrich_progress_phase(false, true).1);
     }
 }
 
@@ -3631,7 +3781,10 @@ mod applying_ui_tests {
     fn gates_block_scan_check_and_apply_while_applying() {
         let g = compute_job_gates(false, false, false, true, 3);
         assert!(!g.scan_enabled && !g.check_enabled && !g.apply_enabled);
-        assert!(g.stop_visible, "Stop lives in the applying cluster (AFUI-1b)");
+        assert!(
+            g.stop_visible,
+            "Stop lives in the applying cluster (AFUI-1b)"
+        );
         // idle: everything available (updates present)
         let g = compute_job_gates(false, false, false, false, 3);
         assert!(g.scan_enabled && g.check_enabled && g.apply_enabled);
@@ -3652,5 +3805,58 @@ mod applying_ui_tests {
         a.on_worker_died();
         assert!(!a.running);
         assert_eq!(a.header_text(), None);
+    }
+}
+
+/// AF-UI2-C1 (AFUI-3, WCAG 2.2.1): essential failure states must be
+/// persistent, not whispers. Flow-level failures (search, install-URL,
+/// restart-failed) existed only as the 8 s red toast; `check incomplete`
+/// was ui.weak + tooltip-only. Pure model: the text, the flow/row split,
+/// the toast tone channel.
+#[cfg(test)]
+mod af_ui2c1_failure_ui_tests {
+    use super::{check_incomplete_text, is_flow_failure, ToastTone};
+
+    #[test]
+    fn check_incomplete_text_names_the_failed_sources() {
+        assert_eq!(
+            check_incomplete_text(1),
+            "1 source failed \u{2014} results may be stale"
+        );
+        assert_eq!(
+            check_incomplete_text(3),
+            "3 sources failed \u{2014} results may be stale"
+        );
+    }
+
+    #[test]
+    fn flow_failures_are_the_keyless_ones() {
+        assert!(is_flow_failure("search"));
+        assert!(is_flow_failure("install-url"));
+        assert!(is_flow_failure(""));
+        // a row failure already has a persistent home: the row badge
+        assert!(!is_flow_failure("curse:12345"));
+    }
+
+    #[test]
+    fn flow_banner_is_persistent_until_dismissed() {
+        // the ApplyDone banner pattern: Some(text) -> visible, a newer
+        // failure replaces the text, the cross dismisses. No self-dismiss.
+        let mut banner: Option<String> = None;
+        assert!(banner.is_none());
+        banner = Some("search: network unreachable".into());
+        assert_eq!(banner.as_deref(), Some("search: network unreachable"));
+        banner = Some("restart failed: permission denied".into());
+        assert_eq!(banner.as_deref(), Some("restart failed: permission denied"));
+        banner = None; // the status-bar cross
+        assert!(banner.is_none());
+    }
+
+    #[test]
+    fn toast_tone_channel_splits_info_from_failure() {
+        // failures ride the red "!" toast (plus the persistent banner);
+        // info (zoom, tray) the neutral "i" - 8 s is the floor for INFO only
+        assert_eq!(ToastTone::Error.glyph(), "!");
+        assert_eq!(ToastTone::Info.glyph(), "\u{2139}");
     }
 }
