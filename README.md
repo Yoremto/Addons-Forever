@@ -151,7 +151,7 @@ Exit codes: 0 ok, 1 fatal error, 2 offline-gate refusal (zero requests),
 
 ## Tests
 
-`cargo test --workspace` runs the offline suite: 305 tests (179 core + 126 GUI)
+`cargo test --workspace` runs the offline suite: 437 tests (182 core + 255 GUI)
 as of v0.3.11+; no test opens a socket (the `[network] offline` gate is enforced
 in the engine, and the perf rig's request counters assert zero on refusals).
 `FA_LIVE=1 cargo test --workspace -- --include-ignored` adds live smoke tests
