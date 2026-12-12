@@ -9,12 +9,41 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
-AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A, AF-PR3A, AF-PR3B), built and
-verified locally; the offline suite is 495 tests (187 core + 301 GUI
-+ 7 md2html) with 12 ignored live/profiling tests.
+AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A, AF-PR3A, AF-PR3B, AF-PR3C), built and
+verified locally; the offline suite is 510 tests (191 core + 310 GUI
++ 9 md2html) with 12 ignored live/profiling tests.
 
 ### Added
 
+- AF-PR3C (review round 3): update detection on community version
+  strings. The version comparator grew two ordering classes the real
+  releases need: the WoW-style trailing ` letter` suffix (`1.0.7 c` reads
+  as `1.0.7c`, so `1.0.7 d` is an update over `1.0.7 c`) and semver
+  prerelease precedence (alpha < beta < rc, numerically padded; a
+  prerelease orders BELOW the release of the same core). A prerelease
+  file that is a genuine update is never dropped: the check escalates to
+  the beta/alpha channel when that target is strictly newer than the
+  channel pick and a real update over the installed version (AuctionMaster
+  11.9.3 -> 12.0.0-beta1 IS an available update for this audience), and
+  the Available cell marks it with a `beta` chip. Product-word-prefixed
+  versions (`forever-0.8.2` -> `auxForever 0.10.1`) parse past the prefix.
+  The three owner-cited cases are named fixtures through the comparator,
+  the update rule and the live check loop.
+- AF-PR3C (review round 3): the OS clipboard bridge, bidirectional.
+  Every copy output (selection Ctrl+C in fields and selectable labels,
+  Copy log, hovered-line copy, Copy trace) writes through the
+  fresh-handle arboard seam (retry budget, confirmed/failed report) AND
+  pushes into egui's clipboard; every paste gesture (Ctrl/Cmd+V on any
+  paste target) first reads the SYSTEM clipboard through the seam and
+  delivers it as a Paste event (deduped against a working native path),
+  so content crosses the application boundary in both directions on
+  Windows, unchanged on macOS/Linux.
+- AF-PR3C (review round 3): the release documents are exactly the two
+  the owner named - README and PRIVACY, rendered to DARK MODE HTML and
+  shipped in the payload INSTEAD of the markdown variants (the round-2
+  8-page html/ tree is retired; CHANGELOG, HELP, KEYBOARD and the specs
+  stay markdown in the repo). The `check` gate asserts the scope, the
+  heading fidelity and the dark stylesheet.
 - AF-PR3B: a Help tab (after Log, `Alt+5`) - app documentation written for
   the player: a getting-started list, how scan/check/update/remove work,
   the full keyboard-shortcut table (the accelerators' authoritative in-app
@@ -290,6 +319,24 @@ verified locally; the offline suite is 495 tests (187 core + 301 GUI
 
 ### Fixed
 
+- AF-PR3C (review round 3): the addon names rendered center-justified -
+  the full-width name slot created by the checkbox column laid its child
+  out centered, so the name galley centered itself in the Addon cell.
+  The name now allocates a left-aligned slot; the gate probe asserts the
+  name text and the sub-line both start AT the Addon column's content
+  edge (the header's text x) at three window widths in both densities
+  (the ARC-92 shared-left-x contract, restored).
+- AF-PR3C (review round 3): the toolbar placement. The Scan / Check
+  updates / Update all / filter row is the My Addons tab's content now,
+  rendered directly under the tab strip (it was in the global header and
+  hid blank on the other tabs). The header keeps the app-wide layer -
+  the job phase indicator and Stop, and the flavor/offline cluster - so
+  scan status is never lost on another tab; `Ctrl+F` lands on My Addons
+  and focuses the filter.
+- AF-PR3C (review round 3): the two helper texts are retired at the
+  owner's ask: the zero-selection bulk-actions caption ("Select addons
+  for bulk actions ...") and the Settings pointer line ("Keyboard
+  shortcuts, guides, and the project page: the Help tab.").
 - AF-PR3B: the Size column never populated - the local walk measured every
   addon folder, but the scan merge kept the pre-scan (seeded, unknown) size
   on surviving rows and an unknown size painted as blank. The merge now
