@@ -565,15 +565,23 @@ fn addons_tab_inner(
         // `.`-menu set (F-04: 220), not the 6-button 305
         content[5] = ACTIONS_C;
     }
-    for (slot, label) in content.iter_mut().zip([
-        "Addon",
-        "Installed",
-        "Available",
-        "Size",
-        "Source",
-        "Actions",
-    ]) {
-        *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
+    for (i, (slot, label)) in content
+        .iter_mut()
+        .zip([
+            "Addon",
+            "Installed",
+            "Available",
+            "Size",
+            "Source",
+            "Actions",
+        ])
+        .enumerate()
+    {
+        // AF-PR3B verdict (ARC-107): sortable columns floor at header +
+        // caret gutter (the caret paints in that gutter); Actions has no
+        // sort caret, so it keeps the plain label floor.
+        let gutter = if i < 5 { HEADER_CARET_GUTTER } else { 0.0 };
+        *slot = (*slot).max(est_text_w(ui, label, false, false) + pad + gutter);
     }
     for a in &rows {
         // + BADGE_W: AF-UX3b spec 5 reserves the row badge slot (AF-PR3B
@@ -2177,6 +2185,10 @@ fn apply_boundary_drag(base: &mut [f32], min: &[f32], scale: f32, i: usize, dx: 
 /// AF-PR3B (review round 2, item 4): the label paints at the cell's text
 /// edge - left for text columns, right for numeric columns (shared with the
 /// right-aligned cells) - the pixel probe's header/body alignment gate.
+/// AF-PR3B verdict (ARC-107): the caret paints at the cell's outer edge
+/// (spans edge+3 .. edge+13); an active header label reserves this gutter
+/// on the caret side so glyphs and the triangle never share an x.
+pub const HEADER_CARET_GUTTER: f32 = 16.0;
 /// Painted by hand (a widget's own centering is what mis-aligned it):
 /// layout job -> galley -> painter, with a full-cell click target.
 fn header_cell(
@@ -2190,6 +2202,10 @@ fn header_cell(
     let active = sort_indicator(active_col, col, asc).is_some();
     let cell = ui.max_rect();
     let w = (cell.width() - 2.0).max(24.0);
+    // the active column yields its caret side to the caret: a truncated
+    // label ellipsizes before it reaches the triangle (closes the narrow
+    // column case at every resize floor)
+    let w = (w - if active { HEADER_CARET_GUTTER } else { 0.0 }).max(12.0);
     // one styled section (the old RichText: weak / strong-when-active)
     let mut job = egui::text::LayoutJob::default();
     job.append(
@@ -2228,7 +2244,14 @@ fn header_cell(
     set_a11y_label(&resp, egui::Role::Button, true, format!("Sort by {label}"));
     if let Some(asc) = sort_indicator(active_col, col, asc) {
         let r = cell;
-        let cx = r.right() - 8.0;
+        // AF-PR3B verdict (ARC-107): a right-aligned header label occupies the
+        // cell's right edge, so the caret mirrors to the left edge there —
+        // never inside the glyph band.
+        let cx = if right {
+            r.min.x + 8.0
+        } else {
+            r.right() - 8.0
+        };
         let cy = r.center().y;
         let pts = if asc {
             [
@@ -2876,7 +2899,10 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     .iter_mut()
                     .zip(["Addon", "Author", "Size", "Downloads", "Updated"])
             {
-                *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
+                // AF-PR3B verdict (ARC-107): header + caret gutter floor,
+                // so the sort caret never paints on the header label
+                let floor = est_text_w(ui, label, false, false) + pad + HEADER_CARET_GUTTER;
+                *slot = (*slot).max(floor);
             }
             for it in items.iter() {
                 content[0] = content[0].max(est_text_w(ui, &it.name, false, true) + pad);
@@ -7086,7 +7112,21 @@ mod af_pr3b_discover_alignment_tests {
         text: String,
     }
 
+    /// ARC-107 verdict hardening: the caret is a polygon shape, so the
+    /// text-only probe could not see it collide with a right-aligned label.
+    #[derive(Clone)]
+    struct Poly {
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    }
+
     fn paint_discover(w: f32, ppp: f32) -> Vec<Painted> {
+        paint_discover_full(w, ppp).0
+    }
+
+    fn paint_discover_full(w: f32, ppp: f32) -> (Vec<Painted>, Vec<Poly>) {
         let mut app = AppGui::test_view();
         app.tab = crate::app::Tab::Discover;
         app.discover.items = (0..4).map(item).collect();
@@ -7131,8 +7171,26 @@ mod af_pr3b_discover_alignment_tests {
                 .unwrap()
                 .then(a.x.partial_cmp(&b.x).unwrap())
         });
+        let polys: Vec<Poly> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                // egui 0.37: convex_polygon bakes into a closed Path shape
+                egui::epaint::Shape::Path(p) if p.closed && p.points.len() == 3 => {
+                    let xs: Vec<f32> = p.points.iter().map(|pt| pt.x).collect();
+                    let ys: Vec<f32> = p.points.iter().map(|pt| pt.y).collect();
+                    Some(Poly {
+                        min_x: xs.iter().cloned().fold(f32::MAX, f32::min),
+                        max_x: xs.iter().cloned().fold(f32::MIN, f32::max),
+                        min_y: ys.iter().cloned().fold(f32::MAX, f32::min),
+                        max_y: ys.iter().cloned().fold(f32::MIN, f32::max),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
         out.drop_without_applying_deltas();
-        v
+        (v, polys)
     }
 
     #[test]
@@ -7259,6 +7317,43 @@ mod af_pr3b_discover_alignment_tests {
                      left, not centered in a wide cell",
                     hdr.x,
                     first.x
+                );
+            }
+        }
+    }
+
+    /// ARC-107 verdict (item 4): the default sort is Downloads desc, so the
+    /// caret ships on a RIGHT-aligned header on every Discover frame. It must
+    /// mirror to the cell's left edge, never paint inside the label's glyphs.
+    #[test]
+    fn the_sort_caret_never_paints_on_the_right_aligned_header_label() {
+        for &w in [820.0, 1280.0, 2560.0].iter() {
+            for &ppp in [1.0f32, 1.5, 2.0].iter() {
+                let (p, polys) = paint_discover_full(w, ppp);
+                let hdr = p
+                    .iter()
+                    .find(|x| x.text == "Downloads")
+                    .expect("Downloads header (default sort)");
+                let in_band: Vec<_> = polys
+                    .iter()
+                    .filter(|q| q.min_y > hdr.y - 2.0 && q.max_y < hdr.y + 26.0)
+                    .collect();
+                assert_eq!(
+                    in_band.len(),
+                    1,
+                    "w={w} ppp={ppp}: expected the one sort caret on the \
+                     header row, found {} polygons in the band",
+                    in_band.len()
+                );
+                let caret = in_band[0];
+                assert!(
+                    caret.max_x < hdr.x,
+                    "w={w} ppp={ppp}: caret spans [{:.1}, {:.1}], the \
+                     right-aligned label starts at {:.1} - the caret must \
+                     mirror to the cell's left edge, never inside the glyphs",
+                    caret.min_x,
+                    caret.max_x,
+                    hdr.x
                 );
             }
         }

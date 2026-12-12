@@ -24,6 +24,16 @@ the executable gate.
   underline and a11y names unchanged), Size/Downloads right-aligned
   header + cells. Gate: `af_pr3b_discover_alignment_tests` (3 widths x
   3 ppp classes, painted-galley assertions).
+- `pr3b-caret-fix.svg` — item 4, the design-lane verdict fix: the default
+  Downloads-sorted state painted the sort caret at the cell's right edge,
+  inside the right-aligned header label's glyphs. Now the caret mirrors to
+  the left edge for right-aligned headers, and every sortable header floors
+  at label + 16 pt caret gutter (`HEADER_CARET_GUTTER`; the active header
+  label yields the same gutter to its wrap width, closing the narrow-column
+  case at the resize floors). Gate:
+  `the_sort_caret_never_paints_on_the_right_aligned_header_label` (caret
+  polygon x-range asserted disjoint from the active header galley, 3 widths
+  x 3 ppp classes).
 - `pr3b-toolbar-scope.svg` — item 3: the Scan / Check updates / Update
   all / filter row renders ONLY on My Addons; the AFUI-2 phase indicator
   + Stop stay app-wide; the flavor/offline cluster is window-level.

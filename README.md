@@ -152,7 +152,7 @@ Exit codes: 0 ok, 1 fatal error, 2 offline-gate refusal (zero requests),
 
 ## Tests
 
-`cargo test --workspace` runs the offline suite: 494 tests (187 core + 300 GUI
+`cargo test --workspace` runs the offline suite: 495 tests (187 core + 301 GUI
 + 7 md2html)
 as of v0.3.11+; no test opens a socket (the `[network] offline` gate is enforced
 in the engine, and the perf rig's request counters assert zero on refusals).

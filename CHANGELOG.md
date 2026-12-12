@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
 AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A, AF-PR3A, AF-PR3B), built and
-verified locally; the offline suite is 494 tests (187 core + 300 GUI
+verified locally; the offline suite is 495 tests (187 core + 301 GUI
 + 7 md2html) with 12 ignored live/profiling tests.
 
 ### Added
@@ -234,7 +234,11 @@ verified locally; the offline suite is 494 tests (187 core + 300 GUI
   "Install from URL" label share one 160 pt label column, Search and
   Install share one 84 pt action column, header labels paint at their
   column's text edge (they were inset 8 pt by the framed button), and the
-  Size/Downloads columns are right-aligned, header and cells.
+  Size/Downloads columns are right-aligned, header and cells. The sort
+  caret mirrors to a right-aligned column's left edge and reserves a
+  caret gutter in every sortable header, so the caret never paints over
+  the header word - in the default Downloads-sorted state and at every
+  resize floor.
 - AF-PR3B: the Discover Paste button is gone - pasting the URL is native
   (`Ctrl+V`, the field's right-click Paste).
 - AF-PR3B: column resizing - a drag is a 1:1 pixel follow (the base widths
