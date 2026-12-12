@@ -826,6 +826,38 @@ pub const NO_TRAY_CLOSE_TOAST: &str =
 pub const TRAY_TOOLTIP_TRAY: &str = "Addons Forever - running in the tray";
 pub const TRAY_TOOLTIP_NORMAL: &str = "Addons Forever - WoW: Forever addon manager";
 
+/// AF-UI2-C3 (AFUI-14 / INT-3, INT-14): the LIVE tray tooltip - the
+/// hidden app has a face (counts + freshness, the footer's grammar).
+pub fn tray_tooltip_text(updates: usize, last_check: Option<i64>) -> String {
+    let Some(ts) = last_check else {
+        return TRAY_TOOLTIP_TRAY.to_string();
+    };
+    let head = match updates {
+        0 => "up to date".to_string(),
+        1 => "1 update available".to_string(),
+        n => format!("{n} updates available"),
+    };
+    format!("{head} \u{b7} last check {}", fmt_ts(ts))
+}
+
+/// AF-UI2-C3 (AFUI-14 / ARC-2 P2-3): the silent auto-apply's face.
+pub fn auto_apply_tooltip(updated: usize) -> String {
+    format!("Auto-updated {}", crate::design::plural(updated, "addon"))
+}
+
+/// AF-UI2-C3 (AFUI-14 / UX P2-1): the restore-time banner - the
+/// announcement that used to paint in the window that just hid. `None`
+/// when there is nothing to report (an idle tray stint with no state).
+pub fn tray_restore_text(updates: usize, last_check: Option<i64>) -> Option<String> {
+    if updates == 0 && last_check.is_none() {
+        return None;
+    }
+    Some(format!(
+        "From the tray: {}",
+        tray_tooltip_text(updates, last_check)
+    ))
+}
+
 impl TrayUi {
     /// Minimized to the tray: Some(toast) on the FIRST minimize in a session,
     /// None afterwards. The tooltip switches to the tray text (call site).
@@ -1052,6 +1084,12 @@ pub struct AppGui {
     pub update_ready: SelfUpdateBanner,
     /// AF-UI2-C3 (AFUI-12): the one-time auto-update migration consent
     pub migration_consent: MigrationConsent,
+    /// AF-UI2-C3 (AFUI-14): the restore-time state banner (armed on tray
+    /// restore; the AFUI-3 persistent banner pattern, dismissed by ✕)
+    pub restore_banner: Option<String>,
+    /// AF-UI2-C3 (AFUI-14): a silent (tray) auto-apply completed; the next
+    /// restore reports it (the journey's invisible end, ARC-2 P2-3)
+    pub silent_apply: Option<usize>,
     pub last_check: Option<i64>,
     /// AF-18: true when the last check reached every source online (drives the
     /// status bar's "up to date"; failures and offline runs never set it)
@@ -1186,6 +1224,8 @@ impl AppGui {
                 seen: false,
                 ..Default::default()
             },
+            restore_banner: None,
+            silent_apply: None,
             last_check: None,
             check_clean: false,
             quit: false,
@@ -1304,6 +1344,8 @@ impl AppGui {
                 seen: consent_seen,
                 ..Default::default()
             },
+            restore_banner: None,
+            silent_apply: None,
             window_title: "Addons Forever".into(),
             last_check: None,
             check_clean: false,
@@ -1700,6 +1742,8 @@ impl AppGui {
                 // AF-UI2-C1 (AFUI-3): the Warn label opens this list.
                 self.check_failed_sources = failed.clone();
                 self.check_failures_open = false;
+                // AF-UI2-C3 (AFUI-14 / INT-14): the tray keeps the face
+                self.refresh_tray_tooltip();
                 if offline {
                     self.push_log("Check: offline mode, results are cache-only");
                 } else if !failed.is_empty() {
@@ -1777,6 +1821,15 @@ impl AppGui {
                 // banner, dismissed by the user, not only a log line.
                 // AF-UI2-C1 (AFUI-1a): the same event closes the apply phase.
                 self.applying.on_apply_done();
+                // AF-UI2-C3 (AFUI-14): an apply that finished while the
+                // window hid in the tray is the journey's invisible end -
+                // the tooltip gets the count, the restore banner the report
+                if self.tray_ui.tooltip_in_tray {
+                    self.silent_apply = Some(updated);
+                    if let Some(tray) = &self.tray {
+                        tray.set_tooltip(&auto_apply_tooltip(updated));
+                    }
+                }
                 self.apply_banner = Some(crate::rowstate::ApplyReport {
                     total,
                     updated,
@@ -2015,6 +2068,15 @@ impl AppGui {
                 self.persist_consent();
             }
         });
+    }
+
+    /// AF-UI2-C3 (AFUI-14): push the live state into the tray tooltip
+    /// while the app is in the tray (INT-14: the hidden app has a face)
+    fn refresh_tray_tooltip(&self) {
+        let Some(tray) = &self.tray else { return };
+        if self.tray_ui.tooltip_in_tray {
+            tray.set_tooltip(&tray_tooltip_text(self.updates.len(), self.last_check));
+        }
     }
 
     /// AF-UI2-C3 (AFUI-12): persist the dismissal (the worker owns the ini)
@@ -3480,6 +3542,13 @@ impl eframe::App for AppGui {
                     // AF-P3-b spec 6: restore the normal tooltip from the tray one
                     if self.tray_ui.on_restore() {
                         tray.set_tooltip(TRAY_TOOLTIP_NORMAL);
+                        // AF-UI2-C3 (AFUI-14): the announcement moves to
+                        // the first VISIBLE moment - a top banner (the
+                        // toast painted in the window that had just hidden)
+                        self.restore_banner = match self.silent_apply.take() {
+                            Some(k) => Some(format!("From the tray: {}", auto_apply_tooltip(k))),
+                            None => tray_restore_text(self.updates.len(), self.last_check),
+                        };
                     }
                 }
                 crate::tray::TrayAction::Check => self.send(Cmd::Check),
@@ -3508,7 +3577,9 @@ impl eframe::App for AppGui {
                 self.toast = Some((msg.to_string(), std::time::Instant::now(), ToastTone::Info));
             }
             if let Some(tray) = &self.tray {
-                tray.set_tooltip(TRAY_TOOLTIP_TRAY);
+                // AF-UI2-C3 (AFUI-14): the tray face is live from the
+                // first moment in the tray
+                tray.set_tooltip(&tray_tooltip_text(self.updates.len(), self.last_check));
             }
         }
         // AF-P3-b spec 6: `minimize_to_tray` on a platform WITHOUT a tray
@@ -3542,6 +3613,38 @@ impl eframe::App for AppGui {
         self.update_ready_banner(ui);
         // AF-UI2-C3 (AFUI-12): the one-time migration consent banner
         self.migration_consent_banner(ui);
+        // AF-UI2-C3 (AFUI-14): the restore-time state banner
+        if let Some(text) = self.restore_banner.clone() {
+            egui::Panel::top("tray-restore").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.colored_label(
+                        tabs::tone(ui, tabs::Tone::Good),
+                        egui::RichText::new(text.clone()).strong(),
+                    );
+                    tabs::set_a11y_label(
+                        &label,
+                        egui::Role::Alert,
+                        true,
+                        format!("tray restore report: {text}"),
+                    );
+                    label.request_focus();
+                    let dismiss = ui.small_button("\u{2715}");
+                    tabs::set_a11y_label(
+                        &dismiss,
+                        egui::Role::Button,
+                        true,
+                        "Dismiss the tray report".into(),
+                    );
+                    dismiss.clone().on_hover_text(crate::design::tip(
+                        "Dismiss the tray report",
+                        "the footer keeps the facts",
+                    ));
+                    if dismiss.clicked() {
+                        self.restore_banner = None;
+                    }
+                });
+            });
+        }
         egui::Panel::top("top").show(ui, |ui| {
             self.top_bar(ui);
             ui.add_space(2.0);
@@ -5070,5 +5173,60 @@ mod af_ui2c3_consent_tests {
         assert!(!cfg.ui.auto_update_consent);
         assert!(crate::worker::apply_ui_config_test_set_consent(&mut cfg));
         assert!(cfg.ui.auto_update_consent);
+    }
+}
+
+// AF-UI2-C3 (AFUI-14 / INT-3, INT-14, UX P2-1): tray moments. The
+// "running in the tray" toast painted in the window that just hid
+// (invisible by construction), the tray Check fired with zero readback,
+// and the silent auto-apply had no face. Fixes: the restore-time banner
+// (the AFUI-3 host), the live tray tooltip (`n updates available · last
+// check HH:MM`; `Auto-updated k addons`), NO OS notification (privacy
+// scope - the Owner's call, not granted). The gates below fail at C2.
+#[cfg(test)]
+mod af_ui2c3_tray_tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_tooltip_is_the_live_state_face() {
+        // INT-3/INT-14: the hidden app has a face - counts + freshness
+        assert_eq!(
+            tray_tooltip_text(3, Some(1_700_000_000)),
+            format!(
+                "3 updates available \u{b7} last check {}",
+                fmt_ts(1_700_000_000)
+            )
+        );
+        assert_eq!(
+            tray_tooltip_text(1, Some(1_700_000_000)),
+            format!(
+                "1 update available \u{b7} last check {}",
+                fmt_ts(1_700_000_000)
+            )
+        );
+        assert_eq!(
+            tray_tooltip_text(0, Some(1_700_000_000)),
+            format!("up to date \u{b7} last check {}", fmt_ts(1_700_000_000))
+        );
+        // never checked: the tray announcement, unchanged
+        assert_eq!(tray_tooltip_text(3, None), TRAY_TOOLTIP_TRAY);
+    }
+
+    #[test]
+    fn the_silent_auto_apply_gets_a_face() {
+        // ARC-2 P2-3: the journey's invisible end, made visible
+        assert_eq!(auto_apply_tooltip(4), "Auto-updated 4 addons");
+        assert_eq!(auto_apply_tooltip(1), "Auto-updated 1 addon");
+    }
+
+    #[test]
+    fn restoring_from_the_tray_shows_the_state_banner() {
+        // the toast-in-the-hidden-window defect: the announcement moves to
+        // the FIRST VISIBLE MOMENT (AFUI-3's banner host)
+        let t = tray_restore_text(2, Some(1_700_000_000)).expect("a moment to report");
+        assert!(t.starts_with("From the tray: "), "{t}");
+        assert!(t.contains("2 updates available"), "{t}");
+        // nothing to say after a checkless idle tray stint is NOT a banner
+        assert_eq!(tray_restore_text(0, None), None);
     }
 }
