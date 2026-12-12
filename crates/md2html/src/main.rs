@@ -12,13 +12,23 @@
 //! inline code, emphasis, links, autolinks, tables, rules - escaped into a
 //! self-contained HTML page (no network resources).
 //!
+//! AF-PR4 (item 2): the payload ships the executable + README.html +
+//! PRIVACY.html and nothing else, so a link to a repo file that is NOT in
+//! the zip (LICENSE, CHANGELOG.md, docs/*, screenshots, the repo-relative
+//! releases path) must not render as an anchor. Relative links that point
+//! AT one of the two shipped pages are rewritten to their .html target;
+//! every other relative link is de-linked (the label text stays) and
+//! images are dropped. `check` gates it: every href on a shipped page must
+//! be external (http/https/mailto), an in-page anchor, or the HTML pair.
+//!
 //! CLI:
 //!   md2html render <mapfile>   one `src.md<TAB>out.html` pair per line
 //!   md2html check  <mapfile>   the map is exactly README + PRIVACY (the
 //!                              scope gate), every out exists, its
 //!                              <h1..h6> sequence matches the source's ATX
-//!                              headings exactly, and it carries the dark
-//!                              CSS
+//!                              headings exactly, it carries the dark
+//!                              CSS, and it links only payload-safe
+//!                              targets
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -114,6 +124,19 @@ fn main() -> ExitCode {
                         eprintln!("md2html check: {out} is missing the dark CSS marker {marker:?}");
                         failed = true;
                     }
+                }
+                // AF-PR4 (item 2): every link on a shipped page points at
+                // something the recipient can actually open (the zip ships
+                // only the executable + this HTML pair)
+                let bad = payload_link_violations(&on_disk);
+                if !bad.is_empty() {
+                    eprintln!(
+                        "md2html check: {out} links to files that are not in the payload: \
+                         {bad:?}"
+                    );
+                    failed = true;
+                } else {
+                    println!("md2html check: {out} links are payload-safe");
                 }
             }
             m => {
@@ -448,6 +471,84 @@ fn atx(t: &str) -> Option<(u8, &str)> {
     None
 }
 
+/// AF-PR4 (item 2): what the renderer does with a link target, given the
+/// release payload (executable + README.html + PRIVACY.html, nothing else).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// render the anchor with this href
+    Keep(String),
+    /// the target is a file that is not in the payload: no anchor
+    Strip,
+}
+
+/// Classify a link URL: absolute web links and in-page anchors stay;
+/// relative links to the two shipped pages are retargeted to their .html
+/// name; every other relative target (LICENSE, CHANGELOG.md, docs/*,
+/// screenshots, the repo-relative releases path) is de-linked.
+pub fn classify_link(url: &str) -> LinkTarget {
+    if url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("mailto:")
+        || url.starts_with('#')
+    {
+        return LinkTarget::Keep(url.to_string());
+    }
+    let (path, frag) = match url.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (url, None),
+    };
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let shipped = match base {
+        "README.md" => "README.html",
+        "PRIVACY.md" => "PRIVACY.html",
+        _ => return LinkTarget::Strip,
+    };
+    LinkTarget::Keep(match frag {
+        Some(f) => format!("{shipped}#{f}"),
+        None => shipped.to_string(),
+    })
+}
+
+/// The payload-safety gate for `check`: every href on a rendered page must
+/// be an absolute link, an in-page anchor, or one of the two shipped HTML
+/// pages (optionally with an in-page anchor).
+pub fn payload_link_violations(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("href=\"") {
+        let after = &rest[at + "href=\"".len()..];
+        let Some(end) = after.find('"') else { break };
+        let href = &after[..end];
+        let ok = href.starts_with("http://")
+            || href.starts_with("https://")
+            || href.starts_with("mailto:")
+            || href.starts_with('#')
+            || href == "README.html"
+            || href == "PRIVACY.html"
+            || href.starts_with("README.html#")
+            || href.starts_with("PRIVACY.html#");
+        if !ok {
+            out.push(href.to_string());
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+/// Parse a `[label](url)` link at `i` (chars[i] == '['): label, url and the
+/// index just past the closing ')'.
+fn parse_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
+    let close = (i + 1..chars.len()).find(|&j| chars[j] == ']')?;
+    let after = close + 1;
+    if chars.get(after) != Some(&'(') {
+        return None;
+    }
+    let paren = (after..chars.len()).find(|&j| chars[j] == ')')?;
+    let label: String = chars[i + 1..close].iter().collect();
+    let url: String = chars[after + 1..paren].iter().collect();
+    Some((label, url, paren + 1))
+}
+
 /// Inline markdown: code spans, autolinks, links, emphasis.
 pub fn inline(s: &str, out: &mut String) {
     let chars: Vec<char> = s.chars().collect();
@@ -491,31 +592,38 @@ pub fn inline(s: &str, out: &mut String) {
                 text.push('<');
                 i += 1;
             }
-            '[' => {
-                if let Some(close) = (i..chars.len()).position(|j| chars[j] == ']') {
-                    let after = i + close + 1;
-                    if after < chars.len() && chars[after] == '(' {
-                        if let Some(paren) = (after..chars.len()).position(|j| chars[j] == ')') {
-                            let label: String = chars[i + 1..i + close].iter().collect();
-                            let url: String = chars[after + 1..after + paren].iter().collect();
-                            if url.starts_with("http://")
-                                || url.starts_with("https://")
-                                || url.starts_with('#')
-                                || !url.contains(' ')
-                            {
-                                flush(out, &mut text);
-                                let mut label_html = String::new();
-                                inline(&label, &mut label_html);
-                                out.push_str(&format!(
-                                    "<a href=\"{}\">{}</a>",
-                                    escape(&url),
-                                    label_html
-                                ));
-                                i = after + paren + 1;
-                                continue;
-                            }
-                        }
+            '!' => {
+                // AF-PR4 (item 2): image syntax. No image asset ships in the
+                // payload and the renderer is offline - drop the whole span
+                // (a broken image link is exactly the complaint).
+                if chars.get(i + 1) == Some(&'[') {
+                    if let Some((_, _, next)) = parse_link(&chars, i + 1) {
+                        i = next;
+                        continue;
                     }
+                }
+                text.push('!');
+                i += 1;
+            }
+            '[' => {
+                if let Some((label, url, next)) = parse_link(&chars, i) {
+                    flush(out, &mut text);
+                    let mut label_html = String::new();
+                    inline(&label, &mut label_html);
+                    match classify_link(&url) {
+                        LinkTarget::Keep(href) => {
+                            out.push_str(&format!(
+                                "<a href=\"{}\">{}</a>",
+                                escape(&href),
+                                label_html
+                            ));
+                        }
+                        // AF-PR4 (item 2): the target file is not in the zip
+                        // - keep the words, drop the link
+                        LinkTarget::Strip => out.push_str(&label_html),
+                    }
+                    i = next;
+                    continue;
                 }
                 text.push('[');
                 i += 1;
@@ -704,6 +812,124 @@ mod tests {
                 ),
             ],
             "the map must render exactly the two shipped HTML pages"
+        );
+    }
+
+    /// AF-PR4 (item 2) gate: links to files that are NOT in the release zip
+    /// (LICENSE, CHANGELOG.md, docs/*, the repo-relative releases path) are
+    /// removed - the label text stays, the anchor goes.
+    #[test]
+    fn links_to_files_that_are_not_in_the_payload_are_removed() {
+        let md = "[LICENSE](LICENSE), [CHANGELOG.md](CHANGELOG.md), \
+                  [docs/KEYBOARD.md](docs/KEYBOARD.md) and [Releases](../../releases)\n";
+        let html = render_page("t", md);
+        assert!(
+            !html.contains("<a href"),
+            "unshipped file links must not render as anchors: {html}"
+        );
+        for label in ["LICENSE", "CHANGELOG.md", "docs/KEYBOARD.md", "Releases"] {
+            assert!(
+                html.contains(label),
+                "the label {label:?} must stay as text"
+            );
+        }
+        assert_eq!(
+            payload_link_violations(&html),
+            Vec::<String>::new(),
+            "the rendered page must pass the check gate"
+        );
+    }
+
+    /// AF-PR4 (item 2) gate: the two shipped pages are kept as targets
+    /// (retargeted to the .html name, anchor preserved); absolute web links
+    /// and in-page anchors are untouched.
+    #[test]
+    fn shipped_and_external_links_survive() {
+        let md = "[PRIVACY.md](PRIVACY.md), [README.md](README.md#features), \
+                  [egui](https://github.com/emilk/egui), [top](#top)\n";
+        let html = render_page("t", md);
+        assert!(
+            html.contains("<a href=\"PRIVACY.html\">PRIVACY.md</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"README.html#features\">README.md</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"https://github.com/emilk/egui\">egui</a>"),
+            "{html}"
+        );
+        assert!(html.contains("<a href=\"#top\">top</a>"), "{html}");
+        assert_eq!(payload_link_violations(&html), Vec::<String>::new());
+    }
+
+    /// AF-PR4 (item 2) gate: images point at assets the payload does not
+    /// ship - the whole span is dropped (no <img>, no anchor, no label).
+    #[test]
+    fn images_are_dropped_whole() {
+        let md = "![My Addons](docs/screenshots/addons.png) text\n";
+        let html = render_page("t", md);
+        assert!(!html.contains("<img"), "{html}");
+        assert!(!html.contains("href"), "{html}");
+        assert!(!html.contains("screenshots"), "{html}");
+        assert!(!html.contains("!My Addons"), "{html}");
+        assert!(html.contains("text"), "{html}");
+    }
+
+    #[test]
+    fn classify_link_is_the_single_rule() {
+        use LinkTarget::{Keep, Strip};
+        assert_eq!(classify_link("https://x.y"), Keep("https://x.y".into()));
+        assert_eq!(classify_link("http://x.y"), Keep("http://x.y".into()));
+        assert_eq!(classify_link("mailto:a@b.c"), Keep("mailto:a@b.c".into()));
+        assert_eq!(classify_link("#sec"), Keep("#sec".into()));
+        assert_eq!(classify_link("PRIVACY.md"), Keep("PRIVACY.html".into()));
+        assert_eq!(
+            classify_link("dir/README.md#x"),
+            Keep("README.html#x".into())
+        );
+        assert_eq!(classify_link("LICENSE"), Strip);
+        assert_eq!(classify_link("CHANGELOG.md"), Strip);
+        assert_eq!(classify_link("docs/KEYBOARD.md"), Strip);
+        assert_eq!(classify_link("../../releases"), Strip);
+        assert_eq!(classify_link("docs/screenshots/addons.png"), Strip);
+        assert_eq!(classify_link(""), Strip);
+    }
+
+    #[test]
+    fn check_flags_any_unshipped_href_in_the_rendered_page() {
+        assert_eq!(
+            payload_link_violations("<a href=\"LICENSE\">x</a><a href=\"CHANGELOG.md\">y</a>"),
+            vec!["LICENSE".to_string(), "CHANGELOG.md".to_string()]
+        );
+        assert!(payload_link_violations(
+            "<a href=\"https://x.y\">a</a> <a href=\"#b\">c</a> <a href=\"PRIVACY.html#d\">e</a>"
+        )
+        .is_empty());
+    }
+
+    /// AF-PR4 (item 2) gate on the REAL shipped document: the rendered
+    /// README (the only shipped page with links) must contain zero anchors
+    /// pointing at files the zip does not carry.
+    #[test]
+    fn the_shipped_readme_links_only_payload_safe_targets() {
+        let path = format!("{}/../../README.md", env!("CARGO_MANIFEST_DIR"));
+        let Ok(md) = std::fs::read_to_string(&path) else {
+            return; // cross-target builds without the docs tree
+        };
+        let html = render_page("README.md", &md);
+        assert_eq!(
+            payload_link_violations(&html),
+            Vec::<String>::new(),
+            "the shipped README.html links to files that are not in the payload"
+        );
+        // the de-linked labels remain readable text (owner: remove the
+        // LINKS, not the sentences)
+        assert!(html.contains("CHANGELOG.md"), "the label text must survive");
+        assert!(
+            html.contains("PRIVACY.html"),
+            "the privacy link is retargeted"
         );
     }
 }
