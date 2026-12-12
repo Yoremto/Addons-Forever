@@ -212,6 +212,10 @@ pub mod color {
         /// visible-and-calm against the panel, with body text clearing 4.5:1.
         pub const STRIPE_DARK: egui::Color32 = egui::Color32::from_rgb(0x21, 0x24, 0x2B);
         pub const STRIPE_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xEE, 0xF1, 0xF5);
+        /// AF-UI2-C3 (F-05 layer contract): the L3 bulk-toolbar band -
+        /// the selection-verbs layer rides on its own calm surface
+        pub const L3_BAND_DARK: egui::Color32 = egui::Color32::from_rgb(0x1E, 0x21, 0x27);
+        pub const L3_BAND_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xE9, 0xED, 0xF2);
     }
 
     /// AF-UI2-C3 (AFUI-8 / visual lane F-02, interaction lane INT-13): the

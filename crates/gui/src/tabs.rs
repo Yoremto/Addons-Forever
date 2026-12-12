@@ -376,13 +376,30 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let panel_w = ui.available_width();
     let reserve = toolbar_reserve_h_at(panel_w, app.cfg.ui.scale);
     ui.allocate_ui(egui::vec2(panel_w, reserve), |ui| {
+        // AF-UI2-C3 (AFUI-16 / F-05): the L3 band tint - the reserved
+        // strip is the SELECTION layer, painted at zero selection too
+        let band = ui.max_rect();
+        let band_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.painter().rect(
+            band,
+            0.0,
+            l3_band_tint(ui.visuals().dark_mode),
+            band_stroke,
+            egui::StrokeKind::Inside,
+        );
+        // AF-UI2-C3 (AFUI-16 / INT-12): the band never renders as an
+        // unexplained blank - the inert caption hints the verbs
         if !toolbar_visible(sel_keys.len()) {
+            ui.weak(bulk_caption());
             return;
         }
+        let (check_lbl, _update, remove_lbl) = toolbar_verb_labels(sel_keys.len(), 0);
+        let _ = _update; // the update verb is re-counted below (the count
+                         // is what the label carries)
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{} selected", sel_keys.len()));
             if ui
-                .button("Check selection")
+                .button(check_lbl)
                 .on_hover_text("Check for updates of the selected addons only")
                 .clicked()
             {
@@ -391,11 +408,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 cmds.push(Cmd::CheckKeys(sel_keys.clone()));
             }
             let upd = selection_update_keys(&sel_keys, &updates);
+            let update_lbl = toolbar_verb_labels(sel_keys.len(), upd.len()).1;
             if ui
-                .add_enabled(
-                    !upd.is_empty(),
-                    egui::Button::new(format!("Update for selection ({})", upd.len())),
-                )
+                .add_enabled(!upd.is_empty(), egui::Button::new(update_lbl))
                 .on_hover_text(if upd.is_empty() {
                     "No selected addon has an available update"
                 } else {
@@ -410,7 +425,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 }
             }
             let bulk_remove = ui
-                .button(format!("Remove ({})", sel_keys.len()))
+                .button(remove_lbl)
                 .on_hover_text("Remove the selected addons (asks first)");
             if bulk_remove.clicked() {
                 crate::app::open_remove_dialog(
@@ -422,7 +437,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 // AF-UI2-C2 (AFUI-4): focus returns to the toolbar on close
                 app.modal_return_focus = Some(bulk_remove.id);
             }
-            let clear_sel = ui.button("Clear selection");
+            // AF-UI2-C3 (UX P2-3): the verb shortens to "Clear" - the
+            // hover text carries what it clears (AFUI-22)
+            let clear_sel = ui.button("Clear");
             clear_sel
                 .clone()
                 .on_hover_text(crate::app::clear_selection_tip());
@@ -1059,6 +1076,40 @@ pub fn ellipsis_budget_w(scale: f32) -> f32 {
 
 pub const TOOLBAR_H: f32 = crate::design::row::TOOLBAR_H;
 
+/// The CentralPanel's side margin (the panel width the toolbar measures
+/// against is the window minus this twice).
+const PANEL_SIDE_MARGIN: f32 = 8.0;
+
+/// AF-UI2-C3 (AFUI-16 / INT-12): the inert caption of the reserved band
+/// at zero selection - the bulk verbs the checkboxes lead to, in the
+/// spec's exact wording.
+pub fn bulk_caption() -> String {
+    "Select addons for bulk actions \u{2014} Check \u{b7} Update \u{b7} Remove".to_string()
+}
+
+/// AF-UI2-C3 (AFUI-16 / UX P2-3): the shortened verb labels - copy-level
+/// fix (lead call D7: the reserve mechanism stays), counts stay where they
+/// act.
+pub fn toolbar_verb_labels(n_selected: usize, n_updates: usize) -> (String, String, String) {
+    let upd = if n_updates > 0 {
+        format!("Update ({n_updates})")
+    } else {
+        "Update".to_string()
+    };
+    ("Check".to_string(), upd, format!("Remove ({n_selected})"))
+}
+
+/// AF-UI2-C3 (AFUI-16 / F-05): the L3 layer tint - the selection-verbs
+/// band sits on its own calm surface (dark #1E2127, the lane's layer
+/// contract; the light theme gets the same relationship to its panel).
+pub fn l3_band_tint(dark: bool) -> egui::Color32 {
+    if dark {
+        crate::design::color::surface::L3_BAND_DARK
+    } else {
+        crate::design::color::surface::L3_BAND_LIGHT
+    }
+}
+
 /// AF-UX3a spec 4: toolbar visibility predicate - hidden at zero selection,
 /// visible at 1+ selected addons.
 pub fn toolbar_visible(n_selected: usize) -> bool {
@@ -1073,18 +1124,24 @@ pub fn toolbar_reserve_h(n_selected: usize) -> f32 {
 }
 
 /// AF-UX3b spec 7: how many wrapped rows the bulk toolbar's controls
-/// ("n selected" + Check updates + Update for selection + Remove + Clear)
+/// ("n selected" + Check + Update + Remove + Clear)
 /// need at a panel this wide. The buttons used to be one un-wrapped row:
 /// below ~760px the trailing ones (Remove, Clear selection) were painted
 /// outside the panel - invisible controls during resize at the narrow end
 /// of the owner report.
 pub fn toolbar_wrap_rows(panel_w: f32) -> usize {
-    if panel_w >= 760.0 {
+    // AF-UI2-C3 (UX P2-3, lead call D7): the verbs shortened ("Check",
+    // "Update (n)", "Remove (n)", "Clear") fit ONE row from the 430 px
+    // threshold down; below it the strip wraps to two rows - the 68 px
+    // reserve cap. The reserve MECHANISM is untouched (anti-jump, AF-UX3a
+    // spec 4); only the thresholds move with the copy, as the lane calls
+    // for. The old 760/430/3-row thresholds were measured against the
+    // long verbs (Update-for-selection) - retired on purpose. The
+    // threshold is the 430 px WINDOW width minus the panel margins.
+    if panel_w >= 430.0 - 2.0 * PANEL_SIDE_MARGIN {
         1
-    } else if panel_w >= 430.0 {
-        2
     } else {
-        3
+        2
     }
 }
 
@@ -1131,7 +1188,7 @@ pub fn filter_field_w(avail_after_buttons: f32) -> f32 {
         .max(crate::design::col::FILTER_HARD_MIN)
 }
 
-/// AF-UX3a spec 4: "Update for selection" acts on the selected addons that
+/// AF-UX3a spec 4: the toolbar's Update verb acts on the selected addons
 /// have an available update. AF-P3-c spec 5: membership over the `HashSet`
 /// mirror (was: linear scan per selected key).
 pub fn selection_update_keys(
@@ -3251,15 +3308,29 @@ mod af_ux3b_resize_matrix_tests {
         for w in [200.0, 320.0, 429.0, 430.0, 480.0, 640.0, 759.0] {
             let panel_w = w - 2.0 * PANEL_MARGIN;
             let rows = toolbar_wrap_rows(panel_w);
-            assert!(
-                toolbar_reserve_h_at(panel_w, 1.0)
-                    >= 2.0 * 34.0_f32.min(toolbar_reserve_h_at(panel_w, 1.0)),
-                "reserve must cover the wrapped rows at w={w}"
+            // AF-UI2-C3 (UX P2-3): the shortened verbs fit ONE row from
+            // 430 px panel width; below it the strip wraps to two rows and
+            // the reserve CAPS at 68 px (three rows never needed). The
+            // 2-rows-minimum expectation of the long-label era is retired
+            // deliberately with the labels - the anti-jump reserve
+            // mechanism is untouched (lead call D7).
+            assert_eq!(
+                rows,
+                if panel_w >= 430.0 - 2.0 * PANEL_MARGIN {
+                    1
+                } else {
+                    2
+                },
+                "wrapped rows at w={w}"
             );
             assert!(
                 toolbar_reserve_h_at(panel_w, 1.0) >= rows as f32 * 34.0 - 0.01,
                 "toolbar reserve {r} < wrapped rows {rows} at w={w}",
                 r = toolbar_reserve_h_at(panel_w, 1.0)
+            );
+            assert!(
+                toolbar_reserve_h_at(panel_w, 1.0) <= 68.0 + 0.01,
+                "toolbar reserve exceeds the 68 px cap at w={w}"
             );
             // wrapped rows shrink as the window grows (monotonic)
             assert!(
@@ -3276,13 +3347,16 @@ mod af_ux3b_resize_matrix_tests {
             );
         }
         // the toolbar fits in one row at wide widths (no wasted space)
+        // AF-UI2-C3 (UX P2-3): the shortened verbs collapsed the middle
+        // band - one row from 430, two rows below (the 68 px cap).
+        // (Changed deliberately with the label shortening, the lane's call.)
         assert_eq!(toolbar_wrap_rows(760.0), 1);
         assert_eq!(toolbar_wrap_rows(2000.0), 1);
         // and gains rows as it narrows
-        assert_eq!(toolbar_wrap_rows(640.0), 2);
-        assert_eq!(toolbar_wrap_rows(430.0), 2);
-        assert_eq!(toolbar_wrap_rows(429.0), 3);
-        assert_eq!(toolbar_wrap_rows(320.0), 3);
+        assert_eq!(toolbar_wrap_rows(640.0), 1);
+        assert_eq!(toolbar_wrap_rows(430.0), 1);
+        assert_eq!(toolbar_wrap_rows(429.0), 2);
+        assert_eq!(toolbar_wrap_rows(320.0), 2);
         assert_eq!(toolbar_wrap_rows(200.0), 3);
     }
     #[test]
@@ -4081,5 +4155,112 @@ mod af_ui2c3_a11y_tests {
             row_a11y_name("BigWigs, up to date", false),
             "BigWigs, up to date \u{2014} not selected"
         );
+    }
+}
+
+// AF-UI2-C3 (AFUI-16 / INT-12, UX P2-3): the bulk-toolbar strip. The
+// always-reserved band rendered as unexplained dead whitespace at zero
+// selection, the verb labels were long (Check-selection,
+// Update-for-selection (2)), and the strip had no visual layer. Fixes: the inert
+// caption, shortened verbs (toolbar fits ONE row at >= 430 px, the reserve
+// caps at two rows below), and the L3 band tint. The reserve math stays -
+// lead call D7. The gates below fail at the C2 tip.
+#[cfg(test)]
+mod af_ui2c3_toolbar_tests {
+    use super::*;
+
+    #[test]
+    fn the_zero_selection_band_explains_itself() {
+        // INT-12: the caption is inert (no widgets), it hints the verbs the
+        // checkboxes lead to - the exact spec string
+        assert_eq!(
+            bulk_caption(),
+            "Select addons for bulk actions \u{2014} Check \u{b7} Update \u{b7} Remove"
+        );
+    }
+
+    #[test]
+    fn the_verbs_are_short_and_count_where_it_matters() {
+        // UX P2-3: copy-level shortening, counts stay where they act
+        assert_eq!(
+            toolbar_verb_labels(3, 2),
+            (
+                "Check".to_string(),
+                "Update (2)".to_string(),
+                "Remove (3)".to_string()
+            )
+        );
+        assert_eq!(
+            toolbar_verb_labels(1, 0),
+            (
+                "Check".to_string(),
+                "Update".to_string(),
+                "Remove (1)".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn shortened_verbs_fit_one_row_at_430_and_the_reserve_caps_at_two() {
+        // the reserve MECHANISM is untouched (anti-jump); the thresholds
+        // move with the shortened labels: 1 row at >= 430, 2 below (68 px
+        // cap) - the long-label 760/430/3 thresholds are retired
+        assert_eq!(toolbar_wrap_rows(2000.0), 1);
+        // the 430 px WINDOW (panel = 430 - 2*8 margins) is one row
+        assert_eq!(toolbar_wrap_rows(430.0 - 2.0 * PANEL_SIDE_MARGIN), 1);
+        assert_eq!(toolbar_wrap_rows(413.0), 2);
+        assert_eq!(toolbar_wrap_rows(200.0), 2);
+        // the reserve at the panel floor: 2 rows, never 3
+        assert_eq!(toolbar_reserve_h_at(200.0, 1.0), TOOLBAR_H * 2.0);
+    }
+
+    #[test]
+    fn the_l3_band_tint_marks_the_selection_layer() {
+        // F-05 layer contract: L3 = selection verbs on a tinted band
+        let dark = l3_band_tint(true);
+        let light = l3_band_tint(false);
+        assert_ne!(dark, light);
+        let panel = crate::design::color::surface::DARK_PANEL;
+        assert!(
+            main_contrast(dark, panel) > 1.05,
+            "dark band distinct from the panel"
+        );
+        assert!(main_contrast(dark, panel) < 1.6, "dark band stays calm");
+    }
+
+    fn main_contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        // the app's contrast function lives in main; re-derive the ratio
+        // locally (the gate needs the definition, not the wiring)
+        let lum = |c: egui::Color32| {
+            let lin = |v: u8| {
+                let s = v as f32 / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (l1, l2) = (lum(a), lum(b));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn the_long_labels_are_gone() {
+        // the shortening is a code fact, not a comment
+        let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        // built at runtime: the scanner must not match its own literals
+        // (the AF-UI2-C2 DPI-test pattern)
+        let q = "\"";
+        for hyphenated in ["Update-for-selection", "Check-selection", "Clear-selection"] {
+            // the words are built at runtime so the scanner cannot match
+            // its own literals
+            let long = hyphenated.replace('-', " ");
+            let needle = format!("{q}{long}{q}");
+            assert!(!src.contains(&needle), "long verb {long} still rendered");
+        }
     }
 }
