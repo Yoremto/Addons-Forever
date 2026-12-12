@@ -1387,7 +1387,8 @@ impl AppGui {
             {
                 use std::os::windows::process::CommandExt;
                 // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-                cmd = cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+                // creation_flags mutates in place and returns &mut Command
+                cmd.creation_flags(0x0000_0008 | 0x0000_0200);
             }
             cmd.spawn().map_err(|e| e.to_string())?;
             Ok(())
