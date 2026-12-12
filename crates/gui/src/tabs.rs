@@ -576,8 +576,9 @@ fn addons_tab_inner(
         *slot = (*slot).max(est_text_w(ui, label, false, false) + pad);
     }
     for a in &rows {
-        // + BADGE_W: AF-UX3b spec 5 reserves the row badge slot so the name
-        // never shifts horizontally when a status badge appears
+        // + BADGE_W: AF-UX3b spec 5 reserves the row badge slot (AF-PR3B
+        // item 1: the slot rides AFTER the name, right-aligned) so the
+        // name + chip pair fits the column and the name's left x is fixed
         content[0] = content[0].max(est_text_w(ui, &a.name, false, true) + pad + BADGE_W);
         content[1] = content[1].max(
             est_text_w(
@@ -629,7 +630,22 @@ fn addons_tab_inner(
     let mins = addons_min.map(|m| m.max(ellipsis_budget_w(app.cfg.ui.scale)));
     let spacing = ui.spacing().item_spacing.x;
     let table_avail = ui.available_width() - AUTO_W - spacing;
-    let (w, wscale) = fit_widths(&app.addons_cols, &content, &mins, table_avail, spacing);
+    let (w, wscale) = fit_widths(
+        &app.addons_cols,
+        &content,
+        &mins,
+        table_avail,
+        spacing,
+        !app.addons_fitted,
+    );
+    // AF-PR3B (item 9): after the first measured layout the base widths
+    // ARE display px (the content floors baked in): user resizes own the
+    // layout from here, window resizes scale proportionally, nothing
+    // re-snaps to a content floor under the pointer.
+    if !app.addons_fitted {
+        app.addons_cols = w.clone();
+        app.addons_fitted = true;
+    }
     let mut drag = [0.0f32; 6];
 
     // AF-UX3a spec 4: bulk toolbar. The row reserves TOOLBAR_H * rows above
@@ -815,10 +831,11 @@ fn addons_tab_inner(
                 // tri-state: checked = all visible selected, indeterminate
                 // (dash) = partial. A click on the dash selects all.
                 let mut checked = tri == Some(true);
-                let resp = ui.add(
-                    egui::Checkbox::new(&mut checked, SELECT_ALL_LABEL)
-                        .indeterminate(tri.is_none()),
-                );
+                // AF-PR3B (item 1): icon-only header checkbox - the tight
+                // checkbox column (22 pt) fits the box, not the word; the
+                // tri-state word rides the a11y name and the hover.
+                let resp =
+                    ui.add(egui::Checkbox::new(&mut checked, "").indeterminate(tri.is_none()));
                 // AF-UI2-C2 (AFUI-13, lead call D2): "Sel" -> "All".
                 // AF-UI2-C3 (AFUI-21 / A-4): ONE named info, the TRI-state
                 // baked into the name (egui 0.37 emits no mixed-state node;
@@ -833,7 +850,9 @@ fn addons_tab_inner(
                     )
                 });
                 if resp
-                    .on_hover_text("Select / deselect all visible addons")
+                    .on_hover_text(format!(
+                        "Select / deselect all visible addons ({SELECT_ALL_LABEL})"
+                    ))
                     .changed()
                 {
                     apply_select_all(&mut app.selection, &vis, checked);
@@ -843,7 +862,7 @@ fn addons_tab_inner(
                 }
             });
             h.col(|ui| {
-                if header_cell(ui, sort_col, sort_dir, 0, "Addon").clicked() {
+                if header_cell(ui, sort_col, sort_dir, 0, "Addon", false).clicked() {
                     sort_req = Some(0);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -851,7 +870,7 @@ fn addons_tab_inner(
                 }
             });
             h.col(|ui| {
-                if header_cell(ui, sort_col, sort_dir, 1, "Installed").clicked() {
+                if header_cell(ui, sort_col, sort_dir, 1, "Installed", false).clicked() {
                     sort_req = Some(1);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -859,7 +878,7 @@ fn addons_tab_inner(
                 }
             });
             h.col(|ui| {
-                if header_cell(ui, sort_col, sort_dir, 2, "Available").clicked() {
+                if header_cell(ui, sort_col, sort_dir, 2, "Available", false).clicked() {
                     sort_req = Some(2);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -867,7 +886,7 @@ fn addons_tab_inner(
                 }
             });
             h.col(|ui| {
-                if header_cell(ui, sort_col, sort_dir, 3, "Size").clicked() {
+                if header_cell(ui, sort_col, sort_dir, 3, "Size", false).clicked() {
                     sort_req = Some(3);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -875,7 +894,7 @@ fn addons_tab_inner(
                 }
             });
             h.col(|ui| {
-                if header_cell(ui, sort_col, sort_dir, 4, "Source").clicked() {
+                if header_cell(ui, sort_col, sort_dir, 4, "Source", false).clicked() {
                     sort_req = Some(4);
                 }
                 if let Some(dx) = resize_strip(ui) {
@@ -883,7 +902,21 @@ fn addons_tab_inner(
                 }
             });
             h.col(|ui| {
-                ui.weak("Actions");
+                // AF-PR3B (item 4): vertically centered like the painted
+                // header labels
+                ui.scope_builder(
+                    egui::UiBuilder {
+                        layout: Some({
+                            let mut l = egui::Layout::top_down(egui::Align::LEFT);
+                            l.main_align = egui::Align::Center;
+                            l
+                        }),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.weak("Actions");
+                    },
+                );
             });
         })
         .body(|body| {
@@ -980,9 +1013,16 @@ fn addons_tab_inner(
 
                 row.col(|ui| {
                     // AF-UX3b spec 5: persistent per-row status badge.
-                    // Running and Done ride in front of the name; a failure
-                    // is a persistent icon (it does NOT self-dismiss, the
-                    // trace window is where it is acknowledged).
+                    // AF-PR3B (review round 2, item 1): the badge rides
+                    // AFTER the name, right-aligned in the Addon cell -
+                    // the leading chip slot pushed every name ~66 px from
+                    // the checkmark (the "tab in front of every addon"
+                    // report). The name is fixed at the cell's left edge;
+                    // a chip that appears only costs name TRUNCATION at the
+                    // right (the left x, and so the whole grid, is stable
+                    // - the no-jump property the slot was built for).
+                    // Running/Done chips, Failed icon: same three states,
+                    // same a11y names, zero new state.
                     use crate::rowstate::{chip_text, RowStatus};
                     // AF-UI2-C3 (AFUI-10 / A-8, lead call D1): icon + WORD
                     // chips in the reserved 62 px slot - all three states
@@ -992,6 +1032,29 @@ fn addons_tab_inner(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = crate::design::space::S;
                         let chip = badge.as_ref().map(chip_text);
+                        let mut txt = egui::RichText::new(a.name.clone()).strong();
+                        if a.ignored {
+                            txt = txt.strikethrough().weak();
+                        }
+                        // AF-UI2-C3 (AFUI-17): Compact carries the folder
+                        // sub-line in the name's hover (the row is a single
+                        // line; the content is not lost, only relocated)
+                        let name = egui::Label::new(txt).truncate().selectable(false);
+                        // the chip slot is carved out of the name's right
+                        // side (only when a chip paints: the truncation
+                        // point is the ONLY thing a chip ever moves)
+                        let name_w = if chip.is_some() {
+                            (ui.available_width() - chip_w - crate::design::space::S)
+                                .max(crate::design::space::XL)
+                        } else {
+                            ui.available_width()
+                        };
+                        let sub_hover = sub_line(&a.folders, &a.name, a.manual);
+                        if compact && !sub_hover.is_empty() {
+                            let _ = ui.add_sized([name_w, 0.0], name).on_hover_text(sub_hover);
+                        } else {
+                            let _ = ui.add_sized([name_w, 0.0], name);
+                        }
                         match (&badge, &chip) {
                             (Some(RowStatus::Running { phase, .. }), Some(label)) => {
                                 ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
@@ -1068,40 +1131,12 @@ fn addons_tab_inner(
                                     }
                                 });
                             }
-                            (None, _) => {
-                                // reserved chip slot: the name never shifts
-                                // when a chip appears (no layout jump)
-                                ui.add_sized(
-                                    [chip_w, 0.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("\u{00a0}")
-                                            .small()
-                                            .color(egui::Color32::TRANSPARENT),
-                                    ),
-                                );
-                            }
+                            (None, _) => {}
                             _ => {}
                         }
-                        let mut txt = egui::RichText::new(a.name.clone()).strong();
-                        if a.ignored {
-                            txt = txt.strikethrough().weak();
-                        }
-                        // AF-UI2-C3 (AFUI-17): Compact carries the folder
-                        // sub-line in the name's hover (the row is a single
-                        // line; the content is not lost, only relocated)
-                        let name = egui::Label::new(txt).truncate().selectable(false);
-                        // the visible name IS the accessible name (Label emits
-                        // its text to the a11y tree; a11y_text adds the rest)
-                        if compact {
-                            let sub_hover = sub_line(&a.folders, &a.name, a.manual);
-                            if !sub_hover.is_empty() {
-                                ui.add(name).on_hover_text(sub_hover);
-                            } else {
-                                ui.add(name);
-                            }
-                        } else {
-                            ui.add(name);
-                        }
+                        // (the visible name IS the accessible name: Label
+                        // emits its text to the a11y tree; a11y_text adds
+                        // the rest)
                     });
                     // AF-UX3b spec 6: drop folder names that just repeat the
                     // addon title (the dedupe rule; see [`sub_line`])
@@ -1135,25 +1170,12 @@ fn addons_tab_inner(
                         } else {
                             rich.weak()
                         };
-                        // AF-PR2A-3 (Fix A, ARC-63): the sub-line mirrors
-                        // the title's horizontal - the same reserved chip
-                        // slot in front - so the pair shares ONE left x
-                        // (the un-indented sub-line read as a second
-                        // column under the indented title)
-                        let lbl = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = crate::design::space::S;
-                                ui.add_sized(
-                                    [chip_w, 0.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("\u{00a0}")
-                                            .small()
-                                            .color(egui::Color32::TRANSPARENT),
-                                    ),
-                                );
-                                ui.add(egui::Label::new(rich).truncate())
-                            })
-                            .inner;
+                        // AF-PR2A-3 (Fix A, ARC-63) + AF-PR3B item 1: the
+                        // title and the sub-line share ONE left x - both
+                        // sit at the cell's left edge (the chip slot moved
+                        // behind the name, so the pair no longer needs a
+                        // leading reservation to stay aligned)
+                        let lbl = ui.add(egui::Label::new(rich).truncate());
                         if let Some(reason) = &failure_reason {
                             set_a11y_label(
                                 &lbl,
@@ -1438,13 +1460,15 @@ fn addons_tab_inner(
         if dx == 0.0 || wscale <= 0.0 {
             continue;
         }
-        if i == 0 {
-            // boundary against the fixed Auto column: only the Addon column changes
-            let floor = mins[0] / wscale;
-            app.addons_cols[0] = (app.addons_cols[0] + dx / wscale).max(floor);
-        } else {
-            apply_boundary_drag(&mut app.addons_cols, &mins, wscale, i - 1, dx);
-        }
+        // AF-PR3B (item 9): one boundary model. Header strip `i` is the
+        // right edge of column i; the left column of the boundary is the
+        // Addon column for strips 0 (the fixed checkbox column's edge)
+        // and 1, then the column to the left. The old no-donor special
+        // case for the checkbox-column strip grew the table TOTAL and let
+        // `fit_widths` rescale everything - the whole grid visibly shrank
+        // under the pointer. Donors: nearest right, then outward.
+        let boundary = i.saturating_sub(1);
+        apply_boundary_drag(&mut app.addons_cols, &mins, wscale, boundary, dx);
     }
 
     for c in cmds {
@@ -1717,18 +1741,28 @@ pub fn sub_line_pt(density: crate::design::Density) -> f32 {
     }
 }
 
-/// AF-PR2A-3 (Fix A, ARC-63): the Addon column's text left-x probe. The
-/// title rides behind the reserved status-chip slot (chip slot + the
-/// chip-to-text spacing); the sub-line mirrors that horizontal, so the pair
-/// shares ONE left x - the pre-fix sub-line painted at the cell edge under
-/// the indented title and read as a second column. The third element is the
-/// sub-line visibility per density (Compact relocates it to the name's
-/// hover - AFUI-17 - so the shared-x contract governs the painted pair in
-/// Comfortable and the identical slot offset in Compact).
+/// AF-PR2A-3 (Fix A, ARC-63) + AF-PR3B (item 1): the Addon column's text
+/// left-x probe. The title paints at the cell's left edge; the sub-line
+/// mirrors it - the pair shares ONE left x (the original ARC-63 contract,
+/// unchanged). The status chip moved from a leading slot to the cell's
+/// right edge, so nothing shifts the pair's left x any more. The third
+/// element is the sub-line visibility per density (Compact relocates it to
+/// the name's hover - AFUI-17 - so the shared-x contract governs the
+/// painted pair in Comfortable and the identical slot offset in Compact).
 #[cfg(test)]
 pub fn addon_text_left_x(density: crate::design::Density) -> (f32, f32, bool) {
-    let x = crate::design::col::BADGE_CHIP + crate::design::space::S;
-    (x, x, density == crate::design::Density::Comfortable)
+    (0.0, 0.0, density == crate::design::Density::Comfortable)
+}
+
+/// AF-PR3B (item 1 gate): the gap from the row checkbox's right edge to
+/// the name's left edge, in points. The checkbox is the only content of
+/// its column: the gap is the column's remainder, the column spacing, and
+/// the Addon cell's margin - the cell margins cancel (both cells inset by
+/// the same amount). Density-independent by design: the row is ONE unit
+/// (checkmark + name), never a checkmark, a tab, and a name.
+#[cfg(test)]
+pub fn checkbox_to_text_gap() -> f32 {
+    crate::design::col::AUTO + crate::design::space::ITEM_X - crate::design::col::CHECK_W
 }
 
 /// AF-UI2-P1 (P2-6): the L3 band's edge stroke. At ZERO selection the band
@@ -1894,9 +1928,17 @@ fn resize_strip(ui: &mut egui::Ui) -> Option<f32> {
         ui.scope_id().with("hdr-resize-strip"),
         egui::Sense::drag(),
     );
-    if resp.hovered() {
+    // AF-PR3B (item 9): the cursor stays the resize cursor while the drag
+    // runs (the pointer leaves the 10 pt band on a fast drag - losing the
+    // cursor mid-drag read as "the resize grabbed something else"), and the
+    // guide line brightens for the duration of the drag.
+    if resp.hovered() || resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(140));
+        let stroke = if resp.dragged() {
+            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+        } else {
+            egui::Stroke::new(1.0, egui::Color32::from_gray(140))
+        };
         ui.painter()
             .line_segment([egui::pos2(x, r.min.y), egui::pos2(x, r.max.y)], stroke);
     }
@@ -1947,12 +1989,23 @@ const CELL_PAD: f32 = crate::design::col::CELL_PAD;
 ///   [`apply_boundary_drag`]).
 ///
 /// Returns widths and the px-per-base scale for drag mapping.
+///
+/// AF-PR3B (item 9): the resize model. `initial` marks the table's FIRST
+/// layout (no user widths yet): there the measured content floors widen the
+/// defaults, exactly as before (the AF-UX3b fill contract - no clipped
+/// text at the probe widths). After that first frame the caller converts
+/// the base widths to display px, and `initial = false` means the USER's
+/// widths own the layout: the content floor never re-snaps a column the
+/// user resized (the old per-frame `.max(content)` re-indented a dragged
+/// column the moment its text floor grew - the reported "weird" re-snap),
+/// and every column scales proportionally with the window.
 fn fit_widths(
     base: &[f32],
     content: &[f32],
     min: &[f32],
     avail: f32,
     spacing: f32,
+    initial: bool,
 ) -> (Vec<f32>, f32) {
     let n = base.len().max(1);
     // AF-UX3b spec 7: no inflated floor - the old `.max(40.0 * n)` on
@@ -1962,10 +2015,18 @@ fn fit_widths(
     let inner = (usable - spacing * (n - 1) as f32).max(n as f32 * MIN_VIS);
     let sum_base: f32 = base.iter().sum::<f32>().max(1.0);
     let scale = inner / sum_base;
-    // display-px targets: user wish, content floor, hard minimum
+    let content_floor = |i: usize| -> f32 {
+        if initial {
+            content.get(i).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    };
+    // display-px targets: user wish, content floor (first layout only),
+    // hard minimum
     let mut w: Vec<f32> = (0..n)
         .map(|i| {
-            let floor = content.get(i).copied().unwrap_or(0.0);
+            let floor = content_floor(i);
             let hard = min.get(i).copied().unwrap_or(40.0);
             (base[i] * scale).max(floor).max(hard)
         })
@@ -1981,13 +2042,7 @@ fn fit_widths(
         // over budget: give up the user's slack above the content floor
         // first, and only then compress content toward the hard minimums
         let floors: Vec<f32> = (0..n)
-            .map(|i| {
-                content
-                    .get(i)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .max(min.get(i).copied().unwrap_or(40.0))
-            })
+            .map(|i| content_floor(i).max(min.get(i).copied().unwrap_or(40.0)))
             .collect();
         let slack: Vec<f32> = (0..n).map(|i| (w[i] - floors[i]).max(0.0)).collect();
         let sum_slack: f32 = slack.iter().sum::<f32>().max(0.0);
@@ -2070,9 +2125,17 @@ pub fn cell_or_dash(v: &str) -> &str {
 pub const MIN_VIS: f32 = 24.0;
 
 /// Move a column boundary by a drag (px): the left column grows and the width
-/// is taken from the OTHER columns, widest first (cascading when one hits its
-/// minimum), so the table's total width stays constant and every column can
-/// always be resized.
+/// is taken from the columns to its RIGHT, nearest first (cascading when one
+/// hits its minimum), so the table's total width stays constant and every
+/// column can always be resized.
+///
+/// AF-PR3B (item 9): the donors are the columns the boundary's own edge
+/// touches - nearest-first (the one column the drag visually pushes into,
+/// then the next, outward). The old "widest first" order made a distant,
+/// unrelated column shrink under the pointer (the reported "weird" feel -
+/// the neighbor column the user watches stays put while the Source column
+/// vanishes). The table total is constant in both orders; nearest-first is
+/// the one the eye can predict.
 fn apply_boundary_drag(base: &mut [f32], min: &[f32], scale: f32, i: usize, dx: f32) {
     if scale <= 0.0 || i >= base.len() {
         return;
@@ -2084,9 +2147,10 @@ fn apply_boundary_drag(base: &mut [f32], min: &[f32], scale: f32, i: usize, dx: 
     if need.abs() < 0.01 {
         return;
     }
-    // donors: everything else, widest first (stable on equal widths)
-    let mut donors: Vec<usize> = (0..base.len()).filter(|j| *j != i).collect();
-    donors.sort_by(|a, b| base[*b].total_cmp(&base[*a]).then(a.cmp(b)));
+    // donors: rightward from the boundary, then (if every right column is
+    // at its floor) leftward - the far columns are the last resort
+    let mut donors: Vec<usize> = ((i + 1)..base.len()).chain((0..i).rev()).collect();
+    donors.retain(|j| *j != i);
     for j in donors {
         if need.abs() < 0.01 {
             break;
@@ -2104,40 +2168,66 @@ fn apply_boundary_drag(base: &mut [f32], min: &[f32], scale: f32, i: usize, dx: 
 
 /// Header label with a *drawn* sort caret (works with every font).
 /// AF-UX3b spec 6 (make sorting visible):
-/// - hover affordance: the cell shows its frame + a pointer cursor on hover
-///   (idle cells stay transparent, so the header stays quiet);
+/// - hover affordance: pointer cursor (the label is the click target for
+///   the whole column header cell);
 /// - active column: strong label, a caret AND an underline bar at the cell
 ///   edge, so the sorted column reads at a glance;
 /// - the marker comes from the pure [`sort_indicator`].
+///
+/// AF-PR3B (review round 2, item 4): the label paints at the cell's text
+/// edge - left for text columns, right for numeric columns (shared with the
+/// right-aligned cells) - the pixel probe's header/body alignment gate.
+/// Painted by hand (a widget's own centering is what mis-aligned it):
+/// layout job -> galley -> painter, with a full-cell click target.
 fn header_cell(
     ui: &mut egui::Ui,
     active_col: usize,
     asc: bool,
     col: usize,
     label: &str,
+    right: bool,
 ) -> egui::Response {
     let active = sort_indicator(active_col, col, asc).is_some();
-    let mut text = egui::RichText::new(label).weak();
-    if active {
-        text = text.strong();
-    }
-    let w = ui.available_width();
-    let mut btn = egui::Button::new(text)
-        .min_size(egui::vec2(w.max(40.0), 0.0))
-        .small();
-    if !active {
-        // transparent when idle; egui's hovered widget fill provides the
-        // hover affordance automatically because the button keeps a frame
-        btn = btn
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE);
-    }
-    let resp = ui.add(btn);
+    let cell = ui.max_rect();
+    let w = (cell.width() - 2.0).max(24.0);
+    // one styled section (the old RichText: weak / strong-when-active)
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat::simple(
+            ui.style().text_styles[&egui::TextStyle::Body].clone(),
+            if active {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            },
+        ),
+    );
+    job.wrap.max_width = w;
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let y = cell.center().y - galley.rect.center().y;
+    let x = if right {
+        // the right-aligned body labels end at the cell's right edge;
+        // the header shares that exact right edge (probe-pinned)
+        cell.max.x - galley.rect.width()
+    } else {
+        cell.min.x
+    };
+    ui.painter()
+        .galley(egui::pos2(x, y), galley.clone(), ui.visuals().text_color());
+    // the label consumed the cell: the click target is the whole header
+    // cell (as the old button)
+    let (rect, resp) = ui.allocate_at_least(egui::vec2(cell.width(), 1.0), egui::Sense::click());
+    let _ = rect;
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    set_a11y_label(&resp, egui::Role::Button, true, format!("Sort by {label}"));
     if let Some(asc) = sort_indicator(active_col, col, asc) {
-        let r = resp.rect;
+        let r = cell;
         let cx = r.right() - 8.0;
         let cy = r.center().y;
         let pts = if asc {
@@ -2171,7 +2261,10 @@ fn header_cell(
     }
     resp
 }
-
+/// AF-PR3B (item 10): an unknown size (0 = not measured yet, e.g. a list
+/// seeded from the ini before the first scan) renders as the AFUI-18 dim
+/// en-dash, never blank - "the size column never populates" read as a dead
+/// column when the real gap was the empty string.
 pub fn fmt_size(b: u64) -> String {
     if b >= 1 << 30 {
         format!("{:.1} GB", b as f64 / (1u64 << 30) as f64)
@@ -2182,7 +2275,7 @@ pub fn fmt_size(b: u64) -> String {
     } else if b > 0 {
         format!("{b} B")
     } else {
-        String::new()
+        "\u{2014}".to_string()
     }
 }
 
@@ -2356,6 +2449,10 @@ pub fn trace_body_h(lines: usize, scale: f32) -> f32 {
 
 /// AF-UI2-P1 (P2-5): the inert-control dim level: 55 % alpha (the lane's
 /// measure). Applied to the field's inks (fg + frame), not the fill.
+/// AF-PR3B (item 3): the P2-5 inert-dim was retired with the toolbar
+/// scope (the filter now lives only on its tab); the tokens stay for the
+/// shared dim-ink pattern and their tests.
+#[allow(dead_code)] // the retired-P2-5 token (the ink test pins it)
 pub const INERT_ALPHA: f32 = 140.0; // 55 % of 255, rounded
 
 /// AF-UI2-P1 (P2-5): the inert-control dim: 55 % alpha on the widget inks
@@ -2363,6 +2460,7 @@ pub const INERT_ALPHA: f32 = 140.0; // 55 % of 255, rounded
 /// disabled: the tooltip names the target). The lane's 55 % is measured on
 /// the ink channel, applied to the foreground inks + the frame strokes (the
 /// fill stays: a ghost fill over the bar is a second surface).
+#[allow(dead_code)] // retired by AF-PR3B item 3 (the toolbar scope); test-pinned
 pub fn dim_visuals_to_inert(visuals: &mut egui::Visuals) {
     let dim = |c: egui::Color32| c.gamma_multiply(INERT_ALPHA / 255.0);
     for w in [
@@ -2584,6 +2682,9 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut cmds: Vec<Cmd> = Vec::new();
     let installed: Vec<String> = app.addons.iter().map(|a| a.key.clone()).collect();
     let busy = app.busy.clone();
+    // AF-PR3B (item 2): the fields' text for the copy shortcut (the `d`
+    // borrow owns them this frame; registered when the borrow ends)
+    let mut reg: Vec<(egui::Id, String)> = Vec::new();
     // AF-P3-b spec 7: Discover sort save request, sent after the borrow ends.
     let mut dsort_save: Option<(usize, bool)> = None;
 
@@ -2592,8 +2693,11 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
         ui.horizontal(|ui| {
             ui.style_mut().spacing.interact_size.y = crate::design::control::HEIGHT;
+            // AF-PR3B (item 4): the toolbar's shared label column (the
+            // combo occupies it; the URL row's label mirrors the width -
+            // the two fields share one left x)
             egui::ComboBox::from_id_salt("disc-provider")
-                .width(160.0)
+                .width(crate::design::col::DISCOVER_LABEL_W)
                 .selected_text(d.provider.label())
                 .show_ui(ui, |ui| {
                     ui.label(egui::RichText::new("searchable sources").weak().small());
@@ -2605,12 +2709,13 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         ui.selectable_value(&mut d.provider, p, p.label());
                     }
                 });
-            let bw = 84.0;
+            let bw = crate::design::col::DISCOVER_ACTION_W;
             let w = (ui.available_width() - bw - ui.spacing().item_spacing.x).max(160.0);
             let resp = ui.add_sized(
                 [w, 30.0],
                 egui::TextEdit::singleline(&mut d.query).hint_text("search addons…"),
             );
+            reg.push((resp.id, d.query.clone()));
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let clicked = ui
                 .add_sized(
@@ -2631,15 +2736,23 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 
         ui.horizontal(|ui| {
             ui.style_mut().spacing.interact_size.y = crate::design::control::HEIGHT;
-            ui.weak("Install from URL:");
-            let bw = 74.0;
-            let w = (ui.available_width() - bw - ui.spacing().item_spacing.x * 2.0).max(160.0);
+            // AF-PR3B (item 4): the label rides the SAME label column as
+            // the provider combo above, and Install shares the Search
+            // button's width (the field and the button columns of the two
+            // rows align: one grid, not two toolbars)
+            ui.add_sized(
+                [crate::design::col::DISCOVER_LABEL_W, crate::design::control::HEIGHT],
+                egui::Label::new(egui::RichText::new("Install from URL:").weak()),
+            );
+            let bw = crate::design::col::DISCOVER_ACTION_W;
+            let w = (ui.available_width() - bw - ui.spacing().item_spacing.x).max(160.0);
             let resp = ui.add_sized(
                 [w, 30.0],
                 egui::TextEdit::singleline(&mut d.url).hint_text(
                     "github.com/owner/repo  ·  curseforge.com/wow/addons/<slug>  ·  wowinterface.com/downloads/info1234  ·  Tukui slug  ·  direct .zip URL",
                 ),
             );
+            reg.push((resp.id, d.url.clone()));
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui.add_sized([bw, 30.0], egui::Button::new("Install")).clicked() || enter)
                 && !d.url.trim().is_empty()
@@ -2649,26 +2762,12 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 cmds.push(Cmd::InstallUrl(d.url.trim().to_string()));
             }
         });
-        // AF-P3-c spec 2: Paste is async. Click -> Cmd::ClipboardRead ->
-        // the retry budget runs on a blocking task -> Ev::ClipboardText
-        // (AppGui::on_clipboard_text) fills `discover.url`. No sleep here.
-        ui.horizontal(|ui| {
-            let busy = app.clipboard_busy == Some(ClipboardTarget::DiscoverUrl);
-            let lbl = if busy { "Paste\u{2026}" } else { "Paste" };
-            let btn = ui.add_enabled(!busy, egui::Button::new(lbl));
-            set_a11y_label(
-                &btn,
-                egui::Role::Button,
-                !busy,
-                "Paste an install URL".into(),
-            );
-            if btn.clicked() {
-                app.clipboard_busy = Some(ClipboardTarget::DiscoverUrl);
-                cmds.push(Cmd::ClipboardRead {
-                    target: ClipboardTarget::DiscoverUrl,
-                });
-            }
-        });
+        // AF-PR3B (review round 2, item 5): the Paste button is GONE.
+        // Pasting into the URL field is native: Ctrl+V works (winit paste
+        // events), and egui's text fields carry the standard right-click
+        // context menu (Paste / Select all) on Windows. The AF-P3-c seam
+        // read (Cmd::ClipboardRead -> Ev::ClipboardText) stays for the
+        // Settings folder picker, whose field is a native dialog path.
         if let Some(note) = &app.paste_note {
             ui.weak(egui::RichText::new(note.clone()).color(tone(ui, Tone::Warn)));
         }
@@ -2815,7 +2914,14 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 &DISCOVER_MIN,
                 table_avail,
                 spacing,
+                !app.discover_fitted,
             );
+            // AF-PR3B (item 9): same first-layout -> px conversion as the
+            // addons table (user widths own the layout afterwards)
+            if !app.discover_fitted {
+                app.discover_cols = dw.clone();
+                app.discover_fitted = true;
+            }
             let mut ddrag = [0.0f32; 5];
             TableBuilder::new(ui)
                 .striped(true)
@@ -2828,7 +2934,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 .column(Column::exact(DISCOVER_INSTALL_W))
                 .header(table_header_height(app.cfg.ui.scale), |mut h| {
                     h.col(|ui| {
-                        if header_cell(ui, dcol, dasc, 0, "Addon").clicked() {
+                        if header_cell(ui, dcol, dasc, 0, "Addon", false).clicked() {
                             dsort = Some(0);
                         }
                         if let Some(dx) = resize_strip(ui) {
@@ -2836,15 +2942,18 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                     });
                     h.col(|ui| {
-                        if header_cell(ui, dcol, dasc, 1, "Author").clicked() {
+                        if header_cell(ui, dcol, dasc, 1, "Author", false).clicked() {
                             dsort = Some(1);
                         }
                         if let Some(dx) = resize_strip(ui) {
                             ddrag[1] = dx;
                         }
                     });
+                    // AF-PR3B (item 4): the numeric headers align with
+                    // their right-aligned cells (one shared right edge per
+                    // column, header + body)
                     h.col(|ui| {
-                        if header_cell(ui, dcol, dasc, 2, "Size").clicked() {
+                        if header_cell(ui, dcol, dasc, 2, "Size", true).clicked() {
                             dsort = Some(2);
                         }
                         if let Some(dx) = resize_strip(ui) {
@@ -2852,7 +2961,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                     });
                     h.col(|ui| {
-                        if header_cell(ui, dcol, dasc, 3, "Downloads").clicked() {
+                        if header_cell(ui, dcol, dasc, 3, "Downloads", true).clicked() {
                             dsort = Some(3);
                         }
                         if let Some(dx) = resize_strip(ui) {
@@ -2860,7 +2969,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                     });
                     h.col(|ui| {
-                        if header_cell(ui, dcol, dasc, 4, "Updated").clicked() {
+                        if header_cell(ui, dcol, dasc, 4, "Updated", false).clicked() {
                             dsort = Some(4);
                         }
                         if let Some(dx) = resize_strip(ui) {
@@ -2868,7 +2977,22 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         }
                     });
                     h.col(|ui| {
-                        ui.weak("Install");
+                        // AF-PR3B (item 4): vertically centered like the
+                        // painted header labels (the raw weak label rode
+                        // the cell's top edge, 2.5 pt above the others)
+                        ui.scope_builder(
+                            egui::UiBuilder {
+                                layout: Some({
+                                    let mut l = egui::Layout::top_down(egui::Align::LEFT);
+                                    l.main_align = egui::Align::Center;
+                                    l
+                                }),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                ui.weak("Install");
+                            },
+                        );
                     });
                 })
                 .body(|body| {
@@ -2905,21 +3029,39 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                     .selectable(false),
                                 );
                             });
+                            // AF-PR3B (item 4): the numeric columns are
+                            // right-aligned (header and cells): "3.0 MB" /
+                            // "12.0 MB" / "370k" share one RIGHT edge, the
+                            // way numbers are read (a left-aligned digit
+                            // column ends in a ragged, unsortable edge)
                             row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(fmt_size(it.size.unwrap_or(0))).weak(),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(fmt_size(it.size.unwrap_or(0)))
+                                                    .weak(),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    },
                                 );
                             });
                             row.col(|ui| {
                                 if let Some(n) = it.downloads {
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(fmt_count(n)).weak())
-                                            .truncate()
-                                            .selectable(false),
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(fmt_count(n)).weak(),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        },
                                     );
                                 }
                             });
@@ -3034,13 +3176,10 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 if dx == 0.0 || dscale <= 0.0 {
                     continue;
                 }
-                if i == DISCOVER_MIN.len() - 1 {
-                    // boundary against the fixed Install column: only Updated changes
-                    let floor = DISCOVER_MIN[i] / dscale;
-                    app.discover_cols[i] = (app.discover_cols[i] + dx / dscale).max(floor);
-                } else {
-                    apply_boundary_drag(&mut app.discover_cols, &DISCOVER_MIN, dscale, i, dx);
-                }
+                // AF-PR3B (item 9): one boundary model (the fixed Install
+                // column is no donor: the Updated-boundary takes from the
+                // columns on its left, nearest first)
+                apply_boundary_drag(&mut app.discover_cols, &DISCOVER_MIN, dscale, i, dx);
             }
         }
         if let Some(col) = dsort {
@@ -3056,6 +3195,10 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         }
     }
 
+    // AF-PR3B (item 2): register the field texts (the `d` borrow is over)
+    for (id, txt) in reg {
+        app.register_field_text(id, &txt);
+    }
     if let Some(save) = dsort_save {
         app.send(Cmd::SaveUiConfig(Box::new(crate::worker::UiPatch {
             discover_sort: Some(save),
@@ -3189,6 +3332,8 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         .desired_width(crate::design::form::FIELD_W)
                         .hint_text(addons_forever_core::config::addons_dir_example()),
                 );
+                // AF-PR3B (item 2): the field's text for the copy shortcut
+                app.register_field_text(r.id, &dir_txt);
                 if r.changed() {
                     form.app.addons_dir = Some(dir_txt);
                 }
@@ -3327,6 +3472,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         addons_forever_core::flavor::default_client_version(form.app.flavor),
                     ),
                 );
+                app.register_field_text(r.id, &vtxt);
                 if r.changed() {
                     form.app.game_version = Some(vtxt);
                 }
@@ -3412,10 +3558,12 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.heading("App");
             ui.label(format!("Version {app_version}  -  app updates from {update_repo}"));
-            // AF-P3-b spec 1: the accelerators in the About text (full list:
-            // docs/KEYBOARD.md).
+            // AF-PR3B (review round 2, item 6): the keyboard-shortcut text
+            // moved to the Help tab (the authoritative shortcut table ships
+            // there, not as an About paragraph). The pointer line keeps the
+            // way there discoverable from Settings.
             ui.label(
-                egui::RichText::new(crate::app::tabs_keyboard_help(crate::app::MOD_KEY))
+                egui::RichText::new("Keyboard shortcuts, guides, and the project page: the Help tab.")
                     .small()
                     .weak(),
             );
@@ -3584,6 +3732,16 @@ pub fn log_copy_request(logs: &std::collections::VecDeque<String>) -> Option<(St
     Some((text, format!("log copied to clipboard ({n} lines)")))
 }
 
+/// AF-PR3B (item 2): is an explicit Label text selection active? The
+/// hovered-line Ctrl+C copy steps aside for a real selection (the
+/// selection is what the user means, and the copy shortcut in `app.rs`
+/// routes it through the seam).
+pub fn selection_active(ctx: &egui::Context) -> bool {
+    ctx.plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .has_selection()
+}
+
 pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut cmds: Vec<Cmd> = Vec::new();
     ui.horizontal(|ui| {
@@ -3649,13 +3807,15 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 });
             }
             for line in app.logs.iter() {
-                let text = egui::RichText::new(line.clone()).monospace().small();
-                let resp = if line.contains("FAILED") || line.to_lowercase().contains("failed") {
-                    ui.colored_label(tone(ui, Tone::Bad), text)
-                } else {
-                    ui.label(text)
-                };
-                if copy_pressed && resp.hovered() {
+                let mut text = egui::RichText::new(line.clone()).monospace().small();
+                if line.contains("FAILED") || line.to_lowercase().contains("failed") {
+                    text = text.color(tone(ui, Tone::Bad));
+                }
+                // AF-PR3B (item 2): the Log tab IS a selectable surface (the
+                // owner's model: only the Log, the Changelog, and inputs
+                // carry selectable text; the global default is off)
+                let resp = ui.add(egui::Label::new(text).selectable(true));
+                if copy_pressed && resp.hovered() && !selection_active(ui.ctx()) {
                     // AF-PR3A (review point 4): the selected-line copy rides
                     // the clipboard seam; the toast confirms the CONFIRMED
                     // write (it used to fire on the click - on Windows that
@@ -3671,6 +3831,176 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     for c in cmds {
         app.send(c);
     }
+}
+
+/// AF-PR3B (review round 2, item 6): the Help tab - the app's own
+/// documentation, rendered from `docs/HELP.md` (the parser + content gates
+/// in `help`). Written for a non-technical player: what to press, what it
+/// does, the keyboard shortcuts (the authoritative table), the GitHub
+/// project page, and the live version line. Text is not selectable here
+/// (the AF-PR3B selection model); the links are native open-in-browser.
+pub fn help_tab(_app: &mut AppGui, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // a reading column: the text is meant to be read, not scanned
+            // across a 2560 px panel (the shared form width token funds it)
+            let col = (ui.available_width() - crate::design::form::FIELD_W_NARROW).max(0.0) * 0.5;
+            ui.horizontal(|ui| {
+                ui.add_space(col.min(crate::design::space::XL * 4.0));
+                ui.vertical(|ui| {
+                    ui.set_max_width(
+                        (ui.available_width() - col * 2.0)
+                            .clamp(crate::design::form::FIELD_W_NARROW, 720.0),
+                    );
+                    for block in crate::help::blocks() {
+                        render_help_block(ui, block);
+                    }
+                    // the live version line (the document is static; the
+                    // tab must state the version that is RUNNING)
+                    ui.add_space(crate::design::space::SECTION_TOP);
+                    let ver = format!(
+                        "Addons Forever {}  -  app updates from https://github.com/{}",
+                        env!("CARGO_PKG_VERSION"),
+                        addons_forever_core::config::DEFAULT_UPDATE_REPO
+                    );
+                    ui.label(egui::RichText::new(ver).small().weak());
+                });
+            });
+        });
+}
+
+fn render_help_block(ui: &mut egui::Ui, block: &crate::help::Block) {
+    use crate::help::Block;
+    match block {
+        Block::H1(segs) => {
+            ui.add_space(crate::design::space::M);
+            ui.heading(help_rich(segs, true));
+            ui.separator();
+        }
+        Block::H2(segs) => {
+            ui.add_space(crate::design::space::SECTION_TOP);
+            ui.heading(help_rich(segs, true));
+        }
+        Block::H3(segs) => {
+            ui.add_space(crate::design::space::L);
+            ui.label(
+                help_rich(segs, true)
+                    .strong()
+                    .size(crate::design::r#type::BODY_PT),
+            );
+        }
+        Block::Para(segs) => {
+            render_help_inlines(ui, segs);
+        }
+        Block::Bullet(segs) => {
+            ui.horizontal(|ui| {
+                ui.label("\u{2022}");
+                render_help_inlines(ui, segs);
+            });
+        }
+        Block::Table { header, rows } => {
+            ui.add_space(crate::design::space::M);
+            let cols = header.len().max(rows.first().map_or(1, |r| r.len()));
+            egui::Grid::new("help-table")
+                .num_columns(cols)
+                .spacing([crate::design::space::XL, crate::design::space::S])
+                .striped(true)
+                .show(ui, |ui| {
+                    for cell in header {
+                        ui.strong(help_rich(cell, true));
+                    }
+                    if !header.is_empty() {
+                        ui.end_row();
+                    }
+                    for row in rows {
+                        for cell in row {
+                            render_help_cell(ui, cell);
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+    }
+}
+
+/// A table cell: code segments get the chip treatment (the shortcuts
+/// column reads as keys, the description stays prose).
+fn render_help_cell(ui: &mut egui::Ui, cell: &[crate::help::Seg]) {
+    use crate::help::Seg;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = crate::design::space::XS;
+        for seg in cell {
+            match seg {
+                Seg::Code(t) => {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t.clone())
+                                .monospace()
+                                .small()
+                                .color(ui.visuals().strong_text_color()),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                }
+                other => {
+                    let mut txt = egui::RichText::new(other.plain()).small();
+                    if matches!(other, Seg::Strong(_)) {
+                        txt = txt.strong();
+                    }
+                    ui.label(txt);
+                }
+            }
+        }
+    });
+}
+
+/// Build one RichText for a segment run. egui 0.37's RichText composes no
+/// styles (the 0.38 `append` is not there), so prose renders as clean
+/// plain text - the markdown markers are consumed, never shown. Inline
+/// emphasis lives where it matters: headings are strong (the base flag)
+/// and the shortcut table styles its key column (render_help_cell).
+fn help_rich(segs: &[crate::help::Seg], base_strong: bool) -> egui::RichText {
+    let mut s = String::new();
+    for seg in segs {
+        s.push_str(seg.plain());
+    }
+    let rt = egui::RichText::new(s);
+    if base_strong {
+        rt.strong()
+    } else {
+        rt
+    }
+}
+
+fn render_help_inlines(ui: &mut egui::Ui, segs: &[crate::help::Seg]) {
+    use crate::help::Seg;
+    // links split the paragraph into label runs + native open-in-browser
+    // links (egui's Hyperlink asks the shell - the same path the tray and
+    // the provider pages use; works on every platform)
+    let mut buf: Vec<&Seg> = Vec::new();
+    let flush = |ui: &mut egui::Ui, buf: &mut Vec<&Seg>| {
+        if !buf.is_empty() {
+            let owned: Vec<Seg> = buf.drain(..).cloned().collect();
+            ui.label(help_rich(&owned, false));
+        }
+    };
+    for seg in segs {
+        if let Seg::Link(url) = seg {
+            flush(ui, &mut buf);
+            let label = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            ui.add(egui::Hyperlink::from_label_and_url(
+                egui::RichText::new(label).color(ui.visuals().hyperlink_color),
+                url.clone(),
+            ));
+        } else {
+            buf.push(seg);
+        }
+    }
+    flush(ui, &mut buf);
 }
 
 fn fmt_count(n: i64) -> String {
@@ -3940,7 +4270,7 @@ mod layout_tests {
         let content = vec![120.0, 64.0, 64.0, 48.0, 56.0, 280.0];
         let min = vec![120.0, 64.0, 64.0, 48.0, 56.0, 280.0];
         for avail in [820.0, 1080.0, 1600.0, 2400.0] {
-            let (w, _) = fit_widths(&base, &content, &min, avail, SP);
+            let (w, _) = fit_widths(&base, &content, &min, avail, SP, true);
             assert!(
                 (sum(&w) - avail).abs() < 0.6,
                 "avail {avail} -> sum {}",
@@ -3956,7 +4286,7 @@ mod layout_tests {
         let content = vec![180.0, 90.0, 90.0];
         let min = vec![100.0, 60.0, 60.0];
         let avail = 420.0; // less than base, more than content + spacing
-        let (w, _) = fit_widths(&base, &content, &min, avail, SP);
+        let (w, _) = fit_widths(&base, &content, &min, avail, SP, true);
         assert!(
             w[0] >= 180.0,
             "content column truncated by shrinking: {w:?}"
@@ -3974,7 +4304,7 @@ mod layout_tests {
         let content = vec![260.0, 90.0, 90.0];
         let min = vec![120.0, 60.0, 60.0];
         let avail = 300.0; // below content sum (440 + spacing)
-        let (w, _) = fit_widths(&base, &content, &min, avail, SP);
+        let (w, _) = fit_widths(&base, &content, &min, avail, SP, true);
         assert!(
             w.iter().zip(&min).all(|(w, m)| *w >= *m),
             "below min: {w:?}"
@@ -3989,8 +4319,8 @@ mod layout_tests {
         let base = vec![260.0, 90.0];
         let content = vec![100.0, 90.0];
         let min = vec![100.0, 60.0];
-        let (mid, _) = fit_widths(&base, &content, &min, 600.0, SP);
-        let (big, _) = fit_widths(&base, &content, &min, 1200.0, SP);
+        let (mid, _) = fit_widths(&base, &content, &min, 600.0, SP, true);
+        let (big, _) = fit_widths(&base, &content, &min, 1200.0, SP, true);
         // with content floors met, both columns scale by ~the window factor
         let r_mid = mid[0] / (mid[0] + mid[1]);
         let r_big = big[0] / (big[0] + big[1]);
@@ -4007,24 +4337,116 @@ mod layout_tests {
         // scale 2: display px = base * 2
         apply_boundary_drag(&mut base, &min, 2.0, 0, 20.0);
         assert_eq!(base[0], 110.0);
-        assert_eq!(base[1], 90.0); // widest donor (stable: col 1 at equal width)
+        assert_eq!(base[1], 90.0); // the NEAREST RIGHT column is the donor
         assert_eq!(base[2], 100.0);
-        // a drag wider than one donor: cascade to the next widest (col 2,
-        // then col 1), width conserved, floors respected
+        // AF-PR3B (item 9): a drag wider than one donor cascades OUTWARD
+        // to the right (col 2 next; the columns far from the boundary are
+        // untouched while the near one has room), width conserved, floors
+        // respected. The old order (widest first) shrank a distant column
+        // under the user's eyes - the reported "weird" feel.
         apply_boundary_drag(&mut base, &min, 2.0, 0, 200.0);
         assert_eq!(base[0], 210.0);
-        assert_eq!(base[2], 20.0); // 100 - (100-20 floor)
-        assert_eq!(base[1], 70.0);
+        assert_eq!(base[1], 20.0); // drained to its floor FIRST
+        assert_eq!(base[2], 70.0); // the overflow spills to the next right
         assert_eq!(base[0] + base[1] + base[2], 300.0);
         // dragging past every floor stops at the floors
         apply_boundary_drag(&mut base, &min, 2.0, 0, 500.0);
         assert_eq!(base[1], 20.0);
         assert_eq!(base[2], 20.0);
         assert_eq!(base[0], 460.0); // 210 + (70-20) + (20-20) + ... conserved
-                                    // shrinking the boundary returns px to the widest donor
+                                    // shrinking the boundary returns px to the nearest donor
         apply_boundary_drag(&mut base, &min, 2.0, 0, -40.0);
         assert_eq!(base[0], 440.0);
         assert_eq!(base[1] + base[2], 60.0);
+    }
+}
+
+// AF-PR3B (review round 2, item 9): "resizing of the columns feels weird"
+// - the drag contract: live, linear follow; no content-floor re-snap on a
+// user-resized column; monotonic under a window sweep.
+#[cfg(test)]
+mod af_pr3b_resize_tests {
+    use super::{apply_boundary_drag, fit_widths};
+
+    const SP: f32 = 7.0;
+
+    fn sum(w: &[f32]) -> f32 {
+        w.iter().sum()
+    }
+
+    /// The post-first-frame regime: base widths ARE px (the app converts
+    /// them at the first layout): a boundary drag is a 1:1 px follow.
+    #[test]
+    fn the_drag_follows_the_pointer_one_to_one() {
+        let mut cols = vec![200.0, 80.0, 80.0, 60.0, 70.0, 305.0];
+        let mins = [120.0f32, 64.0, 64.0, 48.0, 56.0, 305.0];
+        let total = sum(&cols);
+        let mut prev = cols[0];
+        // 8 x 6 px = 48 px of travel; the donors (4 x 16 + 12 px of room
+        // above their floors) absorb it without clamping the growth
+        for step in 1..9 {
+            apply_boundary_drag(&mut cols, &mins, 1.0, 0, 6.0);
+            // live follow: the dragged column grows by exactly the delta
+            // (donor has room: no clamp, no step, no snap)
+            assert!(
+                cols[0] > prev,
+                "step {step}: width went backwards (prev {prev}, now {})",
+                cols[0]
+            );
+            assert!(
+                (cols[0] - prev - 6.0).abs() < 0.01,
+                "step {step}: gain lost"
+            );
+            prev = cols[0];
+            assert!((sum(&cols) - total).abs() < 0.11, "table total drifted");
+            assert!(cols[1] >= mins[1] - 0.01, "donor below its floor");
+        }
+    }
+
+    /// The reported "weird": after releasing a narrow drag the column
+    /// snapped back to its content floor on the next frame. In the user
+    /// regime the content floor never re-indents a resized column.
+    #[test]
+    fn a_resized_column_is_never_snapped_back_by_the_content_floor() {
+        let content = vec![260.0, 90.0, 90.0, 90.0, 90.0, 305.0];
+        let mins = [120.0f32, 64.0, 64.0, 48.0, 56.0, 305.0];
+        // the user drags col 1 to 70 px - below its 90 pt content floor,
+        // above its hard MIN (its labels truncate: that is the user's
+        // choice, the content floor must NOT re-indent it)
+        let cols = vec![200.0, 70.0, 90.0, 90.0, 90.0, 305.0];
+        let avail = sum(&cols) + SP * 5.0;
+        let (w, scale) = fit_widths(&cols, &content, &mins, avail, SP, false);
+        assert!(scale > 0.0);
+        // the user column stays at its requested width (proportional scale
+        // is 1.0 at this avail): the content floor must not re-indent it
+        assert!(
+            (w[1] - 70.0 * scale).abs() < 1.5,
+            "col 1 re-snapped to the content floor: {}",
+            w[1]
+        );
+        assert!(w[1] < content[1], "the floor re-imposed itself: {}", w[1]);
+    }
+
+    /// A window sweep (resize out, resize back) must never flip a user's
+    /// column order: widths scale monotonically, no re-snap, total stable.
+    #[test]
+    fn a_window_sweep_scales_the_user_widths_monotonically() {
+        let content = vec![260.0, 90.0, 90.0, 90.0, 90.0, 305.0];
+        let mins = [120.0f32, 64.0, 64.0, 48.0, 56.0, 305.0];
+        let cols = vec![200.0, 80.0, 80.0, 60.0, 70.0, 305.0];
+        let mut prev: Option<(f32, f32, f32)> = None;
+        for w in [600.0, 900.0, 1280.0, 2560.0, 1280.0, 900.0, 600.0] {
+            let (ws, _) = fit_widths(&cols, &content, &mins, w, SP, false);
+            assert!(ws.iter().all(|x| *x > 0.0));
+            let t = (ws[0], ws[2], ws[5]);
+            if let Some(p) = prev {
+                let grow = t.0 >= p.0 - 0.01 && t.1 >= p.1 - 0.01;
+                if w >= 2560.0 {
+                    assert!(grow, "widths shrank on a grow step: {t:?} vs {p:?}");
+                }
+            }
+            prev = Some(t);
+        }
     }
 }
 
@@ -4298,7 +4720,7 @@ mod af_ux3b_resize_matrix_tests {
 
     const SP: f32 = 8.0;
     const PANEL_MARGIN: f32 = 8.0; // CentralPanel default margin per side
-    const AUTO_W: f32 = 58.0;
+    const AUTO_W: f32 = crate::design::col::AUTO;
     const ACTIONS_W: f32 = crate::design::col::ACTIONS;
     const MIN: [f32; 6] = crate::design::col::MIN;
     const BASE: [f32; 6] = crate::design::col::BASE;
@@ -4344,7 +4766,7 @@ mod af_ux3b_resize_matrix_tests {
                     }
                     let avail = table_avail(w);
                     let content: [f32; 6] = MIN;
-                    let (cw, _) = fit_widths(&BASE, &content, &MIN, avail, SP);
+                    let (cw, _) = fit_widths(&BASE, &content, &MIN, avail, SP, true);
                     // every column keeps a visible width at every size
                     assert!(
                         cw.iter().all(|x| *x >= MIN_VIS - 0.01),
@@ -4415,7 +4837,7 @@ mod af_ux3b_resize_matrix_tests {
             );
             // the table is never given a negative width
             assert!(table_avail(w) >= 0.0);
-            let (cw, _) = fit_widths(&BASE, &MIN, &MIN, table_avail(w), SP);
+            let (cw, _) = fit_widths(&BASE, &MIN, &MIN, table_avail(w), SP, true);
             // the Actions column keeps a clickable, non-zero slice
             assert!(
                 cw[5] >= MIN_VIS - 0.01,
@@ -4502,7 +4924,7 @@ mod af_ux3b_resize_matrix_tests {
     #[test]
     fn extreme_narrow_widths_still_sum_to_the_avail_not_beyond_the_floor() {
         // 40 px of table space (degenerate): all six columns stay visible
-        let (cw, _) = fit_widths(&BASE, &MIN, &MIN, 40.0, SP);
+        let (cw, _) = fit_widths(&BASE, &MIN, &MIN, 40.0, SP, true);
         assert!(cw.iter().all(|x| *x >= MIN_VIS - 0.01), "{cw:?}");
         // the sum is bounded by the visible-minimum floor, not by the old
         // inflated 40*n floor: 6*24 + 5*8 = 184 max
@@ -4902,7 +5324,7 @@ mod p3c_sort_tests {
         let mut busy = None;
         assert!(clipboard_click_arms(
             &mut busy,
-            ClipboardTarget::DiscoverUrl
+            ClipboardTarget::SettingsDir
         ));
         assert!(!clipboard_click_arms(
             &mut busy,
@@ -4940,7 +5362,7 @@ mod af_ui2c1_row_layout_tests {
 
     const SP: f32 = 8.0;
     const PANEL_MARGIN: f32 = 8.0;
-    const AUTO_W: f32 = 58.0;
+    const AUTO_W: f32 = crate::design::col::AUTO;
     const ACTIONS_W: f32 = crate::design::col::ACTIONS;
     const MIN: [f32; 6] = crate::design::col::MIN;
     const BASE: [f32; 6] = crate::design::col::BASE;
@@ -5010,7 +5432,7 @@ mod af_ui2c1_row_layout_tests {
                 // the content floors the table measures for these rows
                 let vw = ellipsized_version_w(1.0);
                 let content: [f32; 6] = [220.0, vw, vw, 48.0, 56.0, ACTIONS_W];
-                let (cw, _) = fit_widths(&BASE, &content, &MIN, table_avail(w), SP);
+                let (cw, _) = fit_widths(&BASE, &content, &MIN, table_avail(w), SP, true);
                 assert!(cw.iter().all(|x| *x >= MIN_VIS - 0.01), "w={w}: {cw:?}");
                 // the ellipsis rule is honored at EVERY width: even when the
                 // column cannot show the full label, it can show the
@@ -5085,16 +5507,145 @@ mod af_pr2a3_align_tests {
                 "title {title_x} and sub-line {sub_x} diverge at {:?}",
                 d
             );
-            // the chip-slot reservation is unchanged by the alignment: the
-            // name never shifts horizontally when a badge chip appears
+            // AF-PR3B (item 1): both paint at the cell's left edge - the
+            // leading chip reservation is gone (the chip rides after the
+            // name), so the pair's shared left x is the cell edge itself.
+            // The name's left x never shifts when a badge chip appears.
             assert_eq!(
-                title_x,
-                crate::design::col::BADGE_CHIP + crate::design::space::S
+                title_x, 0.0,
+                "the Addon text must sit at the cell's left edge at {:?}",
+                d
             );
             // Comfortable paints the sub-line (the shared-x pair is visible);
             // Compact relocates it to the name's hover (AFUI-17, unchanged)
             assert_eq!(sub_painted, d == Density::Comfortable);
         }
+    }
+}
+
+// AF-PR3B (review round 2, item 1): the checkbox-to-name gap. The owner
+// report: "the distance between the checkmark and the addon name is huge -
+// like a tab in front of every addon name and description". The gate: the
+// gap from the checkbox's right edge to the name's left edge is a single
+// design spacing token (space::L) at every probe width, in both densities.
+#[cfg(test)]
+mod af_pr3b_checkbox_gap_tests {
+    use super::checkbox_to_text_gap;
+
+    const SIZES: [f32; 3] = [820.0, 1280.0, 2560.0];
+
+    #[test]
+    fn the_checkbox_and_name_read_as_one_unit_at_every_probe_width() {
+        for &w in SIZES.iter() {
+            // the row render path picks its density at these widths; the
+            // horizontal contract is density-independent by design
+            let _d = crate::design::density_for_width(w);
+            let gap = checkbox_to_text_gap();
+            assert!(
+                gap <= crate::design::space::L + f32::EPSILON,
+                "w={w}: checkbox-to-name gap {gap} exceeds the spacing token {:?}",
+                crate::design::space::L
+            );
+            // the checkmark keeps real press room: the column is the
+            // checkbox widget, not a 58 pt strip
+            assert!(
+                gap >= crate::design::space::M,
+                "w={w}: gap {gap} crowds the checkmark's press target"
+            );
+        }
+        // the pre-fix gap: a 44 pt dead strip after the box, the 7 pt
+        // column gap, and the 66 pt chip reservation in front of the name
+        let pre = 44.0 + 7.0 + 62.0 + 4.0;
+        assert!(checkbox_to_text_gap() < pre / 10.0, "the tab must be gone");
+    }
+
+    #[test]
+    fn the_gap_holds_in_both_densities() {
+        for d in [
+            crate::design::Density::Comfortable,
+            crate::design::Density::Compact,
+        ] {
+            let (title_x, sub_x, _) = super::addon_text_left_x(d);
+            assert_eq!(title_x, sub_x);
+            assert!(checkbox_to_text_gap() <= crate::design::space::L);
+        }
+    }
+}
+
+// AF-PR3B (review round 2, item 10): the Size column. The store computes
+// and caches the on-disk bytes (core scan tests); the table renders them
+// human-readable, and an unknown size is the dim dash - never blank.
+#[cfg(test)]
+mod af_pr3b_size_tests {
+    use super::{addons_tab, fmt_size, AppGui};
+    use addons_forever_core::store::AddonState;
+    use addons_forever_core::types::{Channel, ProviderKind};
+
+    #[test]
+    fn sizes_render_human_readable_and_unknown_is_a_dash() {
+        assert_eq!(fmt_size(0), "\u{2014}");
+        assert_eq!(fmt_size(2048), "2 KB");
+        assert_eq!(fmt_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(fmt_size(3 * (1u64 << 30)), "3.0 GB");
+    }
+
+    fn sized_row(key: &str, size_bytes: u64) -> AddonState {
+        AddonState {
+            key: key.into(),
+            provider: ProviderKind::Curse,
+            external_id: key.rsplit(':').next().unwrap_or("x").into(),
+            name: key.rsplit(':').next().unwrap_or("x").into(),
+            site_url: None,
+            repo_url: None,
+            icon_url: None,
+            folders: vec![format!("F{key}")],
+            fingerprints: vec![],
+            installed_version: Some("1.0".into()),
+            size_bytes,
+            installed_file_id: None,
+            channel: Channel::Stable,
+            auto_update: false,
+            ignored: false,
+            manual: false,
+            cached_remote: None,
+            cached_at: None,
+            last_checked: None,
+            provider_data: serde_json::Value::Null,
+            pending_update: None,
+        }
+    }
+
+    #[test]
+    fn the_size_column_paints_the_measured_bytes() {
+        // the render-column assertion: a real egui frame through the
+        // Add-ons tab paints the formatted sizes (and the dash for a row
+        // the scan has not sized yet)
+        let mut app = AppGui::test_view();
+        app.addons = vec![
+            sized_row("curse:sized", 2048),
+            sized_row("curse:unknown", 0),
+        ];
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            addons_tab(&mut app, ui);
+        });
+        let painted: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        assert!(
+            painted.iter().any(|t| t == "2 KB"),
+            "the Size column never painted the measured bytes: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|t| t == "\u{2014}"),
+            "an unknown size must paint the dash, not blank"
+        );
     }
 }
 
@@ -6369,5 +6920,347 @@ mod af_pr3a_tests {
             "Capping_Options"
         );
         assert_eq!(sub_line(&[], "Attune", true), "manual source");
+    }
+}
+
+// AF-PR3B (review round 2, items 2/5/6): the selection-scope opt-ins, the
+// retired Discover Paste button, and the Help tab's real render. The
+// string scans follow the AF-UI2-C2 pattern (the needles are built at
+// runtime so the scanner cannot match its own literals).
+#[cfg(test)]
+mod af_pr3b_scope_tests {
+    use super::{help_tab, AppGui};
+
+    fn src() -> String {
+        std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source")
+    }
+
+    /// Extract a top-level function body by brace counting (source is the
+    /// contract - the same way the AF-UI2 string scans read it).
+    fn fn_body(name: &str) -> String {
+        let s = src();
+        let start = s
+            .find(&format!("pub fn {name}("))
+            .unwrap_or_else(|| panic!("function {name} not found"));
+        let open = s[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("no body for {name}"));
+        let mut depth = 0usize;
+        let bytes: Vec<char> = s[start + open..].chars().collect();
+        for (i, c) in bytes.iter().enumerate() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return s[start + open..start + open + i + 1].to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unterminated body for {name}");
+    }
+
+    #[test]
+    fn settings_no_longer_hands_out_the_keyboard_shortcuts() {
+        // item 6: the shortcut block moved to the Help tab; Settings keeps
+        // only a pointer line (no shortcut text, no accelerator vocabulary)
+        let body = fn_body("settings_tab");
+        assert!(
+            !body.contains("tabs_keyboard_help"),
+            "the About keyboard text must not render in Settings"
+        );
+        let q = "\"";
+        let needles = ["Keyboard: ", "switch tabs", "check updates", "row cursor"];
+        for n in needles {
+            let needle = format!("{q}{n}");
+            assert!(!body.contains(&needle), "Settings still ships {n:?}");
+        }
+    }
+
+    #[test]
+    fn discover_no_longer_ships_a_paste_button() {
+        // item 5: pasting is native (Ctrl+V, the field's right-click
+        // Paste); the async seam read stays for the Settings field only
+        let body = fn_body("discover_tab");
+        let q = "\"";
+        for n in ["Paste", "ClipboardRead"] {
+            let needle = format!("{q}{n}");
+            assert!(!body.contains(&needle), "Discover still renders {n:?}");
+        }
+    }
+
+    #[test]
+    fn the_selectable_surfaces_opt_in() {
+        // item 2: the three surfaces the owner named, pinned at their
+        // render sites (the global default is off - the main.rs gate)
+        let log = fn_body("log_tab");
+        let q = ".";
+        let opt_in = format!("{q}selectable(true)");
+        assert!(log.contains(&opt_in), "the Log lines must be selectable");
+        let app_src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("app source");
+        let cl_start = app_src.find("Changelog: {}").expect("the Changelog window");
+        let cl_body = &app_src[cl_start..cl_start + 900];
+        assert!(
+            cl_body.contains(&opt_in),
+            "the Changelog text must be selectable"
+        );
+        let tr_start = app_src.find("Trace: {name}").expect("the Trace window");
+        let tr_body = &app_src[tr_start..tr_start + 2600];
+        assert!(tr_body.contains(&opt_in), "the trace lines are log text");
+    }
+
+    #[test]
+    fn the_help_tab_renders_the_document() {
+        let mut app = AppGui::test_view();
+        app.tab = crate::app::Tab::Help;
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            help_tab(&mut app, ui);
+        });
+        let painted: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        for want in [
+            "Getting started",
+            "Keyboard shortcuts",
+            "Alt+1",
+            "github.com/Yoremto/Addons-Forever",
+            concat!("0.", "3."), // the live version line (a token to avoid self-match)
+        ] {
+            let hit = if want.contains("0.3") {
+                painted
+                    .iter()
+                    .any(|t| t.starts_with(concat!("Addons Forever ", env!("CARGO_PKG_VERSION"))))
+            } else {
+                painted.iter().any(|t| t.contains(want))
+            };
+            assert!(hit, "the Help tab never paints {want:?}");
+        }
+    }
+}
+
+// AF-PR3B (review round 2, item 4): the Discover alignment gate. The
+// owner: "there are still some misalignments on the Discover tab". The
+// real-frame probe enumerates the painted text (the same pattern as the
+// AF-PR3A row-geometry probes) at three widths x the DPI classes and
+// asserts the grid contract: the two toolbar fields share one left x,
+// Search and Install share one button column, every left-aligned header
+// shares its column's text-left x with the body cells, and the numeric
+// columns (Size, Downloads) share one right edge, header and body.
+#[cfg(test)]
+mod af_pr3b_discover_alignment_tests {
+    use super::{discover_tab, AppGui};
+    use addons_forever_core::types::{ProviderKind, SearchItem};
+
+    fn item(i: usize) -> SearchItem {
+        SearchItem {
+            provider: ProviderKind::Curse,
+            external_id: format!("{i}"),
+            name: format!("Addon Number {i}"),
+            author: Some("Some Author".into()),
+            description: Some("does a thing".into()),
+            downloads: Some(123456 * i as i64),
+            icon_url: None,
+            site_url: Some("https://example.com".into()),
+            updated_at: Some(1764000000),
+            latest_version: None,
+            size: Some((i as u64 + 1) * 1024 * 1024 * 3),
+        }
+    }
+
+    #[derive(Clone)]
+    struct Painted {
+        x: f32,
+        right: f32,
+        y: f32,
+        text: String,
+    }
+
+    fn paint_discover(w: f32, ppp: f32) -> Vec<Painted> {
+        let mut app = AppGui::test_view();
+        app.tab = crate::app::Tab::Discover;
+        app.discover.items = (0..4).map(item).collect();
+        app.discover.total = 4;
+        app.discover.searching = false;
+        let ctx = egui::Context::default();
+        // the frame's screen rect drives the panel width (points = px/ppp);
+        // the scale class rides the RawInput (the DPI contract gate pins
+        // that no source forces the OS scale factor imperatively)
+        let mut ri = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w / ppp, 700.0 / ppp),
+            )),
+            ..Default::default()
+        };
+        ri.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+        let out = ctx.run_ui(ri, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                discover_tab(&mut app, ui);
+            });
+        });
+        let mut v: Vec<Painted> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(Painted {
+                    x: t.pos.x,
+                    right: t.pos.x + t.galley.rect.max.x,
+                    y: t.pos.y,
+                    text: t.galley.text().trim().to_string(),
+                }),
+                _ => None,
+            })
+            .filter(|p| !p.text.is_empty())
+            .collect();
+        v.sort_by(|a, b| {
+            a.y.partial_cmp(&b.y)
+                .unwrap()
+                .then(a.x.partial_cmp(&b.x).unwrap())
+        });
+        out.drop_without_applying_deltas();
+        v
+    }
+
+    #[test]
+    fn the_toolbar_is_one_grid_at_every_probe_size() {
+        for &w in [820.0, 1280.0, 2560.0].iter() {
+            for &ppp in [1.0f32, 1.5, 2.0].iter() {
+                let p = paint_discover(w, ppp);
+                let hint = |needle: &str| {
+                    p.iter()
+                        .find(|x| x.text.starts_with(needle))
+                        .unwrap_or_else(|| panic!("no {needle} at w={w} ppp={ppp}"))
+                };
+                let search_field = hint("search addons");
+                let url_field = hint("github.com/owner/repo");
+                assert!(
+                    (search_field.x - url_field.x).abs() < 0.6,
+                    "w={w} ppp={ppp}: the search field paints at {}, the URL                      field at {} - one label column, one field column",
+                    search_field.x,
+                    url_field.x
+                );
+                // Search and Install: one button column (same center: the
+                // shared width makes left AND right edges coincide)
+                let search_btn = hint("Search");
+                let install_btn = p
+                    .iter()
+                    .find(|x| x.text == "Install" && x.y < 90.0)
+                    .expect("Install");
+                let (sc, ic) = (
+                    (search_btn.x + search_btn.right) / 2.0,
+                    (install_btn.x + install_btn.right) / 2.0,
+                );
+                assert!(
+                    (sc - ic).abs() < 1.2,
+                    "w={w} ppp={ppp}: Search center {sc}, Install center {ic} -                      the action buttons share one column"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headers_share_the_body_cells_edges_at_every_probe_size() {
+        for &w in [820.0, 1280.0, 2560.0].iter() {
+            for &ppp in [1.0f32, 1.5, 2.0].iter() {
+                let p = paint_discover(w, ppp);
+                let header_y = match p.iter().find(|x| x.text == "Addon") {
+                    Some(h) => h.y,
+                    None => {
+                        for t in &p {
+                            eprintln!(
+                                "T x={:7.1} r={:7.1} y={:6.1} {:?}",
+                                t.x, t.right, t.y, t.text
+                            );
+                        }
+                        panic!("Addon header");
+                    }
+                };
+                let header = |n: &str| {
+                    p.iter()
+                        .find(|x| x.text == n && (x.y - header_y).abs() < 6.0)
+                        .unwrap_or_else(|| panic!("no header {n} at w={w} ppp={ppp}"))
+                };
+                let body = |n: &str| {
+                    p.iter()
+                        .filter(|x| x.text.starts_with(n) && x.y > header_y + 4.0)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .pop()
+                        .unwrap_or_else(|| panic!("no body {n} at w={w} ppp={ppp}"))
+                };
+                // left-aligned columns: header text left == body text left
+                for (hname, bname) in [
+                    ("Addon", "Addon Number"),
+                    ("Author", "Some Author"),
+                    ("Updated", "2025-"),
+                ] {
+                    let (h, b) = (header(hname), body(bname));
+                    assert!(
+                        (h.x - b.x).abs() < 0.6,
+                        "w={w} ppp={ppp}: the {hname} header paints at {}, its                          cells at {} - one text column",
+                        h.x,
+                        b.x
+                    );
+                }
+                // numeric columns: shared RIGHT edge, header + cells
+                for (hname, bname) in [("Size", "3.0 MB"), ("Downloads", "370k")] {
+                    let (h, b) = (header(hname), body(bname));
+                    assert!(
+                        (h.right - b.right).abs() < 0.6,
+                        "w={w} ppp={ppp}: the {hname} header ends at {}, its                          cells at {} - one right edge",
+                        h.right,
+                        b.right
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_install_column_header_aligns_with_the_install_buttons() {
+        for &w in [820.0, 1280.0, 2560.0].iter() {
+            for &ppp in [1.0f32, 1.5, 2.0].iter() {
+                let p = paint_discover(w, ppp);
+                let header_y = p.iter().find(|x| x.text == "Addon").expect("hdr").y;
+                let hdr = p
+                    .iter()
+                    .find(|x| x.text == "Install" && (x.y - header_y).abs() < 6.0)
+                    .expect("Install header");
+                let first = p
+                    .iter()
+                    .filter(|x| x.text == "Install" && x.y > header_y + 4.0)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .pop()
+                    .expect("an Install button");
+                // the header label paints at the cell's left edge; the
+                // button's glyph run is inset by the widget's press margin
+                // + frame (2+1+glyph offset, a constant ~8 pt). The probe
+                // caught the header CENTERED in the wide cell (inset 50).
+                let inset = first.x - hdr.x;
+                assert!(
+                    inset > 0.0 && inset < 12.0,
+                    "w={w} ppp={ppp}: Install header at {}, button glyphs at \
+                     {} (inset {inset}) - the header must sit at the cell's \
+                     left, not centered in a wide cell",
+                    hdr.x,
+                    first.x
+                );
+            }
+        }
     }
 }

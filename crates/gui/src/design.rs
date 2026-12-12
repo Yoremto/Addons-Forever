@@ -87,8 +87,19 @@ pub mod row {
 /// Column constants: the Add-ons table's fill contract, in exact numbers
 /// (AF-UX3b spec 7 + the R-1 measurement pass - resize-matrix-pinned).
 pub mod col {
-    /// the fixed checkbox column
-    pub const AUTO: f32 = 58.0;
+    /// AF-PR3B (review round 2, item 1): the fixed checkbox column - a tight
+    /// slot for the row checkbox (`CHECK_W`, the icon+spacing widget width).
+    /// The old 58 left a 44 px dead strip after the checkmark, and with the
+    /// chip reservation in front of the name the checkbox-to-name gap read
+    /// as a tab (117 px). The column is now the checkbox's own width, and
+    /// the gap to the name is exactly `space::L` (probed at every width).
+    pub const AUTO: f32 = 22.0;
+    /// the row/header checkbox widget's laid-out width: the icon (14 =
+    /// `spacing.icon_width`) + the item spacing that separates it from the
+    /// label (an empty label is zero-width). The gap token arithmetic
+    /// (the checkbox-to-name probe, the C2 token test) reads it.
+    #[allow(dead_code)] // the gap-contract token (the probes pin it)
+    pub const CHECK_W: f32 = 21.0;
     /// the Actions column floor (six small buttons)
     pub const ACTIONS: f32 = 305.0;
     /// the row status badge slot (legacy glyph width, pinned by the C2
@@ -121,6 +132,15 @@ pub mod col {
     /// (the lane's measured chip budget; the reservation pattern is
     /// unchanged, the resize-matrix tests measure the result)
     pub const BADGE_CHIP: f32 = 62.0;
+    /// AF-PR3B (review round 2, item 4): the Discover toolbar's shared
+    /// label column - the provider combo and the "Install from URL" label
+    /// both occupy it, so the search field and the URL field share one
+    /// left x (the probe found them 64 pt apart).
+    pub const DISCOVER_LABEL_W: f32 = 160.0;
+    /// AF-PR3B (item 4): the Discover toolbar's shared action width -
+    /// Search and Install are one button column (left AND right edges
+    /// aligned; the old 84/74 pair was a jagged column)
+    pub const DISCOVER_ACTION_W: f32 = 84.0;
     /// AF-UI2-C3 (AFUI-18 / F-06): the 3 px progress rail in the existing
     /// enrichment cluster (no new reserved width: ENRICH_CLUSTER_W stays)
     pub const RAIL_H: f32 = 3.0;

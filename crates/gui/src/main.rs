@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod design;
+mod help;
 mod icon;
 mod rowstate;
 mod selfupdate;
@@ -280,6 +281,16 @@ fn setup_style(ctx: &egui::Context) {
     // light mode otherwise keeps egui's defaults (9 pt Small next to 13 pt Body).
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(design::space::ITEM_X, design::space::ITEM_Y);
+        // AF-PR3B (review round 2, item 2): the text-selection scope. The
+        // owner's model: ONLY the Log tab, the Changelog window, and the
+        // input fields carry selectable text - everywhere else a drag must
+        // not highlight a label (rows, Discover, Settings, Help, toasts,
+        // banners: labels are information, not content to copy). The
+        // surfaces that ARE selectable opt IN with
+        // `Label::selectable(true)` (grep-enforced: log_tab, the Changelog
+        // window, the trace dialog); links stay clickable (Buttons, not
+        // Labels). Inputs (TextEdit) are unaffected by this flag.
+        style.interaction.selectable_labels = false;
         style.text_styles.insert(
             egui::TextStyle::Body,
             egui::FontId::proportional(design::r#type::BODY_PT),
@@ -303,6 +314,30 @@ fn setup_style(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Light, |style| {
         theme::apply(style, false);
     });
+}
+
+// AF-PR3B (review round 2, item 2): the text-selection scope. The owner's
+// model: ONLY the Log tab, the Changelog window, and input fields carry
+// selectable text; everywhere else a drag must not highlight a label. The
+// global style default is the gate; the selectable surfaces opt in with
+// `Label::selectable(true)` (the string-scan tests in tabs.rs pin them).
+#[cfg(test)]
+mod af_pr3b_selection_scope_tests {
+    use super::setup_style;
+
+    #[test]
+    fn labels_are_not_selectable_by_default_in_either_theme() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            ctx.set_theme(theme);
+            let sel = ctx.global_style().interaction.selectable_labels;
+            assert!(
+                !sel,
+                "the {theme:?} theme must not make labels selectable by default"
+            );
+        }
+    }
 }
 
 /// Stderr-only logging: the app keeps no log files (the Log tab can export on
@@ -561,7 +596,15 @@ mod af_ui2c2_tokens_tests {
     fn tokens_match_the_measured_contract_numbers() {
         assert_eq!(control::HEIGHT, 30.0);
         assert_eq!(col::ACTIONS, 305.0);
-        assert_eq!(col::AUTO, 58.0);
+        // AF-PR3B (item 1): the checkbox column is the checkbox's own
+        // width; the checkmark-to-name gap is exactly the L spacing token
+        assert_eq!(col::AUTO, 22.0);
+        assert_eq!(col::CHECK_W, 21.0);
+        assert_eq!(
+            col::AUTO + space::ITEM_X - col::CHECK_W,
+            space::L,
+            "the checkbox and the name must read as one unit"
+        );
         assert_eq!(col::BADGE, 18.0);
         assert_eq!(col::MIN, [120.0, 64.0, 64.0, 48.0, 56.0, 305.0]);
         assert_eq!(col::BASE, [260.0, 78.0, 84.0, 64.0, 70.0, 305.0]);

@@ -176,10 +176,10 @@ pub enum DialogOutcome {
 }
 
 /// AF-P3-c spec 2: which text field an async clipboard read fills.
+/// AF-PR3B (review round 2, item 5): the Discover paste target retired
+/// with its button (URL pastes are native: Ctrl+V / right-click Paste).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardTarget {
-    /// The Discover "Install from URL" field.
-    DiscoverUrl,
     /// The Settings "AddOns folder" form field.
     SettingsDir,
 }
@@ -4588,11 +4588,11 @@ mod p3c_frame_budget {
         let mut rig = boot_with(1, None, Some(Arc::new(FakeClipboard))).await;
         rig.cmd_tx
             .send(Cmd::ClipboardRead {
-                target: ClipboardTarget::DiscoverUrl,
+                target: ClipboardTarget::SettingsDir,
             })
             .expect("send");
         let (target, result) = next_clip(&mut rig).await;
-        assert_eq!(target, ClipboardTarget::DiscoverUrl);
+        assert_eq!(target, ClipboardTarget::SettingsDir);
         assert_eq!(result.as_deref(), Ok("  https://github.com/a/b  "));
     }
 

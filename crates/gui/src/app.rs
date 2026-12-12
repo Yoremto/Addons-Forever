@@ -20,6 +20,10 @@ pub enum Tab {
     Discover,
     Settings,
     Log,
+    /// AF-PR3B (review round 2, item 6): in-app help - the app's own
+    /// documentation for a non-technical player (the keyboard shortcuts
+    /// moved out of Settings into here; the GitHub link lives here)
+    Help,
 }
 
 /// AF-P3-b spec 1: the accelerator modifier key named for the platform
@@ -35,8 +39,15 @@ pub const MOD_KEY: &str = if cfg!(target_os = "macos") {
 };
 
 impl Tab {
-    /// AF-P3-b spec 1: the tab order, for the Ctrl/Cmd+Tab cycle and `Alt+1..4`.
-    pub const ALL: [Tab; 4] = [Tab::Addons, Tab::Discover, Tab::Settings, Tab::Log];
+    /// AF-P3-b spec 1: the tab order, for the Ctrl/Cmd+Tab cycle and
+    /// `Alt+1..5` (Help joined the cycle last, after Log - AF-PR3B item 6).
+    pub const ALL: [Tab; 5] = [
+        Tab::Addons,
+        Tab::Discover,
+        Tab::Settings,
+        Tab::Log,
+        Tab::Help,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -44,6 +55,7 @@ impl Tab {
             Tab::Discover => "Discover",
             Tab::Settings => "Settings",
             Tab::Log => "Log",
+            Tab::Help => "Help",
         }
     }
 }
@@ -71,7 +83,7 @@ impl KeyMods {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccelKey {
-    /// the top-row digit 1..=4 (`Alt+1..4` = the tab bar)
+    /// the top-row digit 1..=5 (`Alt+1..5` = the tab bar)
     Num(u8),
     Tab,
     F5,
@@ -104,7 +116,7 @@ pub fn dispatch_accelerator(mods: KeyMods, key: AccelKey, modal_open: bool) -> O
     }
     match (key, mods) {
         (AccelKey::Num(n), m)
-            if m.alt && !m.command && !m.ctrl && !m.shift && (1..=4).contains(&n) =>
+            if m.alt && !m.command && !m.ctrl && !m.shift && (1..=5).contains(&n) =>
         {
             Some(Accel::Tab(Tab::ALL[n as usize - 1]))
         }
@@ -483,9 +495,13 @@ pub fn scan_tip(mod_key: &str) -> String {
 
 /// AF-UI2-C2 (AFUI-5): the About keyboard line (KEYBOARD.md is the full
 /// table; this is the in-app summary - kept in one place, tested).
+/// AF-PR3B (item 6): retired from the Settings About group with the Help
+/// tab (the tab ships the full table; this string stays for the docs test
+/// that pins the accelerator vocabulary).
+#[allow(dead_code)] // retired by AF-PR3B item 6; pinned by the keyboard docs test
 pub fn tabs_keyboard_help(mod_key: &str) -> String {
     format!(
-        "Keyboard: Alt+1..4 switch tabs, {mod_key}+Tab cycles, F5 / {mod_key}+R scan, \
+        "Keyboard: Alt+1..5 switch tabs, {mod_key}+Tab cycles, F5 / {mod_key}+R scan, \
          {mod_key}+U check updates, {mod_key}+Shift+U update all, {mod_key}+/- zoom, \
          \u{2191}/\u{2193} (+Home/End/PageUp/PageDown) move the row cursor, Space selects, \
          Enter opens the row Options, {mod_key}+F focuses the filter, Escape clears it \
@@ -683,6 +699,35 @@ pub fn compute_job_gates(
         check_enabled: !checking && !enrich_running && !applying,
         apply_enabled: updates > 0 && !applying,
         stop_visible: scanning || checking || enrich_running || applying,
+    }
+}
+
+/// AF-PR3B (review round 2, item 3): the toolbar scope table - which parts
+/// of the top bar live where. The owner's rule: the Scan / Check updates /
+/// Update all / filter row shows ONLY on the My Addons tab. The progress
+/// phase (AFUI-2) is NOT part of that row: it stays visible app-wide
+/// through the header indicator (and the Stop rides it), so scanning
+/// status is never lost on another tab. The flavor/offline cluster is the
+/// window's, not the tab's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopBarScope {
+    /// Scan / Check updates / Update all buttons
+    pub job_buttons: bool,
+    /// the filter field + its clear button
+    pub filter: bool,
+    /// the spinner + enrichment/apply cluster (visible whenever a job runs)
+    pub phase: bool,
+    /// the Stop button (with the phase)
+    pub stop: bool,
+}
+
+pub fn top_bar_scope(tab: Tab, job_active: bool) -> TopBarScope {
+    let on_addons = tab == Tab::Addons;
+    TopBarScope {
+        job_buttons: on_addons,
+        filter: on_addons,
+        phase: job_active,
+        stop: job_active,
     }
 }
 
@@ -1110,6 +1155,16 @@ pub struct AppGui {
     /// AF-P3-c spec 2: the field whose async clipboard read is in flight
     /// (Paste button busy state); cleared by `Ev::ClipboardText`.
     pub clipboard_busy: Option<crate::worker::ClipboardTarget>,
+    /// AF-PR3B (item 2): the CURRENT Label text-selection's text, mirrored
+    /// from egui's settled-selection output every frame (the copy shortcut
+    /// routes it through the clipboard seam; cleared with the selection).
+    pub label_selection_text: String,
+    /// AF-PR3B (item 2): the current value of every registered `TextEdit`
+    /// (id -> text), so Ctrl+C can slice the focused field's selection
+    /// without the widget exposing its buffer. Pruned to the rendered set
+    /// at the end of every frame.
+    pub field_text: std::collections::HashMap<egui::Id, String>,
+    pub field_text_used: Vec<egui::Id>,
     /// AF-P3-c spec 3: cached `autodetect_addons_dir` result for the Settings
     /// preview line (`Some(None)` = computed, found nothing). Recomputed at
     /// most on tab open / form flavor change / explicit rescan - never per
@@ -1196,6 +1251,11 @@ pub struct AppGui {
     pub addons_cols: Vec<f32>,
     /// Proportional column widths (base units) for the discover table.
     pub discover_cols: Vec<f32>,
+    /// AF-PR3B (item 9): the tables' first layout has been measured (the
+    /// base widths are display px, user-owned: content floors govern the
+    /// initial view only and never re-snap a resized column).
+    pub addons_fitted: bool,
+    pub discover_fitted: bool,
     /// last title string applied to the OS window (change-detect for badge text)
     window_title: String,
 
@@ -1263,6 +1323,9 @@ impl AppGui {
             paste_note: None,
             dialog_open: None,
             clipboard_busy: None,
+            label_selection_text: String::new(),
+            field_text: std::collections::HashMap::new(),
+            field_text_used: Vec::new(),
             settings_autodetect: None,
             autodetect_dirty: true,
             prev_tab: Tab::Addons,
@@ -1305,6 +1368,8 @@ impl AppGui {
             last_size_save: None,
             addons_cols: Vec::new(),
             discover_cols: Vec::new(),
+            addons_fitted: false,
+            discover_fitted: false,
             window_title: "Addons Forever".into(),
             tray: None,
             tray_ui: TrayUi::default(),
@@ -1384,6 +1449,9 @@ impl AppGui {
             paste_note: None,
             dialog_open: None,
             clipboard_busy: None,
+            label_selection_text: String::new(),
+            field_text: std::collections::HashMap::new(),
+            field_text_used: Vec::new(),
             settings_autodetect: None,
             autodetect_dirty: true,
             prev_tab: Tab::Addons,
@@ -1427,6 +1495,8 @@ impl AppGui {
             last_size_save: None,
             addons_cols: Vec::new(),
             discover_cols: Vec::new(),
+            addons_fitted: false,
+            discover_fitted: false,
             tray: None,
             tray_ui: TrayUi::default(),
             worker_alive: worker.alive,
@@ -1552,15 +1622,9 @@ impl AppGui {
         self.clipboard_busy = None;
         use crate::worker::ClipboardTarget as T;
         match (target, result) {
-            (T::DiscoverUrl, Ok(text)) => {
-                let text = text.trim().to_string();
-                if text.is_empty() {
-                    self.paste_note = Some("clipboard is empty".into());
-                } else {
-                    self.discover.url.push_str(&text);
-                    self.paste_note = None;
-                }
-            }
+            // AF-PR3B (item 5): the Discover paste target is gone with its
+            // button - pasting the URL is native (Ctrl+V, the text field's
+            // right-click Paste); the seam read serves the Settings field.
             (T::SettingsDir, Ok(text)) => {
                 let text = text.trim().to_string();
                 if text.is_empty() {
@@ -2270,43 +2334,53 @@ impl AppGui {
             // Check / Update-all, the install cluster carries Stop.
             let gates =
                 compute_job_gates(scanning, checking, enriching, applying, self.updates.len());
-            let scan_lbl = if scanning { "Scanning\u{2026}" } else { "Scan" };
-            if ui
-                .add_enabled(
-                    gates.scan_enabled,
-                    egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, ch)),
-                )
-                .on_hover_text(if enriching && !scanning {
-                    STARTUP_JOB_TIP.to_string()
+            // AF-PR3B (review round 2, item 3): the toolbar scope. The
+            // owner: the Scan / Check updates / Update all / filter row is
+            // the My Addons tab's toolbar - on Discover, Settings, Log and
+            // Help it is hidden. The progress phase is NOT a job control:
+            // the header phase indicator (AFUI-2) and its Stop stay
+            // app-wide, so a scan/check/update is never "lost" by
+            // switching tabs (the pure `top_bar_scope` owns the table).
+            let scope = top_bar_scope(self.tab, scanning || checking || enriching || applying);
+            if scope.job_buttons {
+                let scan_lbl = if scanning { "Scanning\u{2026}" } else { "Scan" };
+                if ui
+                    .add_enabled(
+                        gates.scan_enabled,
+                        egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, ch)),
+                    )
+                    .on_hover_text(if enriching && !scanning {
+                        STARTUP_JOB_TIP.to_string()
+                    } else {
+                        scan_tip(MOD_KEY)
+                    })
+                    .clicked()
+                {
+                    self.scanning = true;
+                    cmds.push(Cmd::Rescan);
+                }
+                let chk_lbl = if checking {
+                    "Checking\u{2026}"
                 } else {
-                    scan_tip(MOD_KEY)
-                })
-                .clicked()
-            {
-                self.scanning = true;
-                cmds.push(Cmd::Rescan);
+                    "Check updates"
+                };
+                if ui
+                    .add_enabled(
+                        gates.check_enabled,
+                        egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, ch)),
+                    )
+                    .on_hover_text(if enriching && !checking {
+                        STARTUP_JOB_TIP.to_string()
+                    } else {
+                        crate::design::tip("Check for addon updates", &format!("{MOD_KEY}+U"))
+                    })
+                    .clicked()
+                {
+                    self.checking = true;
+                    cmds.push(Cmd::Check);
+                }
             }
-            let chk_lbl = if checking {
-                "Checking\u{2026}"
-            } else {
-                "Check updates"
-            };
-            if ui
-                .add_enabled(
-                    gates.check_enabled,
-                    egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, ch)),
-                )
-                .on_hover_text(if enriching && !checking {
-                    STARTUP_JOB_TIP.to_string()
-                } else {
-                    crate::design::tip("Check for addon updates", &format!("{MOD_KEY}+U"))
-                })
-                .clicked()
-            {
-                self.checking = true;
-                cmds.push(Cmd::Check);
-            }
-            if scanning || checking || applying {
+            if scope.phase && (scanning || checking || applying) {
                 // AF-UI2-C3 (A-10): the top-bar spinner carries the job's
                 // phase as its accessible name (a bare spinner is a
                 // nameless ProgressIndicator node)
@@ -2327,7 +2401,7 @@ impl AppGui {
             }
             // AF-PERF Phase 3: the background enrichment is visible and
             // cancellable. Stop leaves the local list intact and settles rows.
-            if enriching {
+            if scope.phase && enriching {
                 let txt = self.enrich.header_text().unwrap_or_default();
                 let frac = self.enrich_frac;
                 // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
@@ -2369,7 +2443,7 @@ impl AppGui {
             // to be invisible to the top bar: no `Updating x/N`, no Stop, and
             // Scan/Check stayed live. Stop is cooperative: the worker checks
             // the per-job cancel flag BETWEEN addons (swaps are atomic).
-            if applying {
+            if scope.phase && applying {
                 let txt = self.applying.header_text().unwrap_or_default();
                 let hover = if self.applying.current.is_empty() {
                     "Installing updates".to_string()
@@ -2385,7 +2459,7 @@ impl AppGui {
                 )
                 .on_hover_text(hover);
             }
-            if gates.stop_visible {
+            if scope.stop && gates.stop_visible {
                 // AF-UI2-C3 (AFUI-8): the outlined warn Stop (F-02)
                 let stop = ui.add(tabs::stop_button(ch, ui.visuals().dark_mode));
                 // AF-UI2-C3 (AFUI-22 / INT-10): the emergency exit is not bare
@@ -2394,94 +2468,78 @@ impl AppGui {
                     cmds.push(Cmd::Stop);
                 }
             }
-            let n = self.updates.len();
-            let label = if n > 0 {
-                format!("Update all ({n})")
-            } else {
-                "Update all".into()
-            };
-            // AF-UI2-C3 (AFUI-8): the app's primary verb gets the tokenized
-            // accent fill + 1 px outline (F-02) - no longer pixel-identical
-            // to the gray secondary verbs beside it
-            if ui
-                .add_enabled(
-                    gates.apply_enabled,
-                    tabs::primary_button(label, ch, ui.visuals().dark_mode),
-                )
-                .on_hover_text(if applying {
-                    crate::design::tip(
-                        "An install batch is already running",
-                        "Stop finishes it, Update all resumes after",
-                    )
+            if scope.job_buttons {
+                let n = self.updates.len();
+                let label = if n > 0 {
+                    format!("Update all ({n})")
                 } else {
-                    crate::design::tip(
-                        "Install all available updates",
-                        &format!("{MOD_KEY}+Shift+U"),
+                    "Update all".into()
+                };
+                // AF-UI2-C3 (AFUI-8): the app's primary verb gets the tokenized
+                // accent fill + 1 px outline (F-02) - no longer pixel-identical
+                // to the gray secondary verbs beside it
+                if ui
+                    .add_enabled(
+                        gates.apply_enabled,
+                        tabs::primary_button(label, ch, ui.visuals().dark_mode),
                     )
-                })
-                .clicked()
-            {
-                // AF-UI2-C1 (AFUI-1a): arm the busy phase from the click;
-                // the worker events keep the counter honest from here on.
-                self.applying.start(n);
-                cmds.push(Cmd::ApplyAll);
+                    .on_hover_text(if applying {
+                        crate::design::tip(
+                            "An install batch is already running",
+                            "Stop finishes it, Update all resumes after",
+                        )
+                    } else {
+                        crate::design::tip(
+                            "Install all available updates",
+                            &format!("{MOD_KEY}+Shift+U"),
+                        )
+                    })
+                    .clicked()
+                {
+                    // AF-UI2-C1 (AFUI-1a): arm the busy phase from the click;
+                    // the worker events keep the counter honest from here on.
+                    self.applying.start(n);
+                    cmds.push(Cmd::ApplyAll);
+                }
             }
-
-            ui.add_space(crate::design::space::M);
-            // AF-UX3b spec 7: adaptive filter width (fixed 240 clipped at
-            // narrow window sizes). The top bar reserves a cluster slot per
-            // visible progress cluster (AF-UX3b spec 7 fill contract).
-            let clusters = (enriching as i32 + applying as i32) as f32 * tabs::ENRICH_CLUSTER_W;
-            let fw = tabs::filter_field_w(
-                ui.available_width() - crate::design::col::TOP_BAR_RIGHT_RESERVE - clusters,
-            );
-            // AF-UI2-P1 (P2-5): off the Add-ons tab the filter is INERT (it
-            // filters My Addons) - the field dims to 55 % alpha and names
-            // its target on hover (an always-live field on four tabs that
-            // are not the filter's tab is a standing affordance lie)
-            let filter_inert = self.tab != Tab::Addons;
-            // the filter moves out for the inert scope (the closure's
-            // borrow model: the field is local, the scope owns it)
-            let mut filter = std::mem::take(&mut self.filter);
-            let (field, filter) = if filter_inert {
-                let mut style = (*ui.ctx().global_style()).clone();
-                tabs::dim_visuals_to_inert(&mut style.visuals);
-                ui.scope(move |ui| {
-                    *ui.visuals_mut() = style.visuals;
-                    let r = ui.add_sized(
-                        [fw, ch],
-                        egui::TextEdit::singleline(&mut filter)
-                            .hint_text("filter addons\u{2026}")
-                            .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
-                    );
-                    (r, filter)
-                })
-                .inner
-            } else {
-                let r = ui.add_sized(
+            // AF-PR3B (item 3): the filter is the Addons tab's tool - it
+            // lives with its tab now (the owner's toolbar-scope rule
+            // retires the P2-5 inert-dim: a dimmed field on four tabs that
+            // are not its tab was a standing affordance lie)
+            if scope.filter {
+                ui.add_space(crate::design::space::M);
+                // AF-UX3b spec 7: adaptive filter width (fixed 240 clipped
+                // at narrow window sizes). The top bar reserves a cluster
+                // slot per visible progress cluster (fill contract).
+                let clusters = (enriching as i32 + applying as i32) as f32 * tabs::ENRICH_CLUSTER_W;
+                let fw = tabs::filter_field_w(
+                    ui.available_width() - crate::design::col::TOP_BAR_RIGHT_RESERVE - clusters,
+                );
+                let field = ui.add_sized(
                     [fw, ch],
-                    egui::TextEdit::singleline(&mut filter)
+                    egui::TextEdit::singleline(&mut self.filter)
                         .hint_text("filter addons\u{2026}")
                         .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
                 );
-                (r, filter)
-            };
-            self.filter = filter;
-            if filter_inert {
-                field.clone().on_hover_text(crate::design::tip(
-                    "Filters My Addons",
-                    "switch to that tab",
-                ));
-            }
-            // AF-UI2-C3 (AFUI-8 / A-12): the ✕ renders only when there is
-            // something to clear - no phantom tab stop at an empty filter
-            if show_filter_clear(&self.filter) {
-                let clear = ui.button("✕");
-                // AF-P3-b spec 3: glyph-only button -> explicit a11y name
-                tabs::set_a11y_label(&clear, egui::Role::Button, true, "Clear the filter".into());
-                clear.clone().on_hover_text(clear_filter_tip());
-                if clear.clicked() {
-                    self.filter.clear();
+                // AF-PR3B (item 2): the field's value for the copy shortcut
+                let filter_txt = self.filter.clone();
+                self.register_field_text(field.id, &filter_txt);
+                // AF-UI2-C3 (AFUI-8 / A-12): the ✕ renders only when there
+                // is something to clear - no phantom tab stop at an empty
+                // filter
+                if show_filter_clear(&self.filter) {
+                    let clear = ui.button("✕");
+                    // AF-P3-b spec 3: glyph-only button -> explicit a11y name
+                    tabs::set_a11y_label(
+                        &clear,
+                        egui::Role::Button,
+                        true,
+                        "Clear the filter".into(),
+                    );
+                    clear.clone().on_hover_text(clear_filter_tip());
+                    if clear.clicked() {
+                        self.filter.clear();
+                    }
                 }
             }
 
@@ -2573,7 +2631,7 @@ impl AppGui {
                             egui::RichText::new(txt.clone())
                                 .color(tabs::tone(ui, tabs::Tone::Warn)),
                         )
-                        .selectable(true),
+                        .selectable(false),
                     );
                     tabs::set_a11y_label(
                         &resp,
@@ -2683,7 +2741,7 @@ impl AppGui {
                             .color(tabs::tone(ui, tabs::Tone::Bad))
                             .strong(),
                     )
-                    .selectable(true),
+                    .selectable(false),
                 );
                 tabs::set_a11y_label(
                     &resp,
@@ -2817,6 +2875,9 @@ impl AppGui {
             }
             ui.selectable_value(&mut self.tab, Tab::Log, Tab::Log.label())
                 .on_hover_text(tip(Tab::Log.label(), 4));
+            // AF-PR3B (item 6): the Help tab, after Log
+            ui.selectable_value(&mut self.tab, Tab::Help, Tab::Help.label())
+                .on_hover_text(tip(Tab::Help.label(), 5));
         });
     }
 
@@ -2832,6 +2893,7 @@ impl AppGui {
             Tab::Discover => tabs::discover_tab(self, ui),
             Tab::Settings => tabs::settings_tab(self, ui),
             Tab::Log => tabs::log_tab(self, ui),
+            Tab::Help => tabs::help_tab(self, ui),
         }
     }
 
@@ -3283,6 +3345,12 @@ impl AppGui {
                         }
                     });
                     // store edited id back
+                    // AF-PR3B (item 2): the field's text for the copy
+                    // shortcut (direct write: `self` is mutably borrowed
+                    // by the editor this frame, not by `register_field_text`
+                    // call sites)
+                    self.field_text.insert(id_resp.id, id.clone());
+                    self.field_text_used.push(id_resp.id);
                     if let Some(e) = self.source_editor.as_mut() {
                         e.external_id = id;
                         e.provider = provider;
@@ -3321,7 +3389,13 @@ impl AppGui {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(egui::RichText::new(&cl.text).small());
+                        // AF-PR3B (item 2): the Changelog window IS a
+                        // selectable surface (the owner's model: the Log,
+                        // the Changelog, and inputs; global default off)
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&cl.text).small())
+                                .selectable(true),
+                        );
                     });
                 });
             cl.open = open;
@@ -3393,7 +3467,15 @@ impl AppGui {
                                 ui.weak("Nothing logged for this addon yet.");
                             }
                             for line in &lines {
-                                ui.label(egui::RichText::new(line.clone()).monospace().small());
+                                // AF-PR3B (item 2): trace lines are log
+                                // content - a selectable surface, like the
+                                // Log tab and the Changelog
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line.clone()).monospace().small(),
+                                    )
+                                    .selectable(true),
+                                );
                             }
                         });
                     if ui.button("Close").clicked() {
@@ -3639,7 +3721,7 @@ impl AppGui {
         // (required modifiers, egui key, accelerator key); consumed on a match
         // so a recognized accelerator never leaks to a focused text field.
         let cmd = egui::Modifiers::COMMAND;
-        let patterns: [(egui::Modifiers, egui::Key, KeyMods, AccelKey); 11] = [
+        let patterns: [(egui::Modifiers, egui::Key, KeyMods, AccelKey); 12] = [
             (
                 cmd | egui::Modifiers::SHIFT,
                 egui::Key::U,
@@ -3709,6 +3791,16 @@ impl AppGui {
                     ..KeyMods::NONE
                 },
                 AccelKey::Num(4),
+            ),
+            // AF-PR3B (item 6): the Help tab
+            (
+                egui::Modifiers::ALT,
+                egui::Key::Num5,
+                KeyMods {
+                    alt: true,
+                    ..KeyMods::NONE
+                },
+                AccelKey::Num(5),
             ),
             (
                 cmd,
@@ -3785,8 +3877,14 @@ impl AppGui {
                 }
             }
             // AFUI-5: focus the filter (the field is re-rendered every
-            // frame; the request is applied in `ui` after the panels)
-            Accel::FocusFilter => self.filter_focus_request = true,
+            // frame; the request is applied in `ui` after the panels).
+            // AF-PR3B (item 3): the filter lives on My Addons - the
+            // shortcut goes to its tab, it no longer lands on a field
+            // that is not rendered.
+            Accel::FocusFilter => {
+                self.tab = Tab::Addons;
+                self.filter_focus_request = true;
+            }
         }
     }
 
@@ -3819,6 +3917,96 @@ impl AppGui {
             scale: Some(c.ui.scale),
             ..Default::default()
         })));
+    }
+
+    /// AF-PR3B (item 2): the selected substring of a text field (pure:
+    /// the cursor range is egui's char-index range, the value is the
+    /// field's text). `None` = no selection (a caret copy is a no-op).
+    pub fn textedit_selection_text(
+        range: &egui::text_selection::CCursorRange,
+        value: &str,
+    ) -> Option<String> {
+        if range.is_empty() {
+            return None;
+        }
+        let text = range.slice_str(value).to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// AF-PR3B (item 2): register a `TextEdit`'s current value so the copy
+    /// shortcut can slice the focused field's selection (the widget keeps
+    /// its buffer private; the app owns the string it renders).
+    pub fn register_field_text(&mut self, id: egui::Id, text: &str) {
+        if self.field_text.get(&id).map(String::as_str) != Some(text) {
+            self.field_text.insert(id, text.to_string());
+        }
+        self.field_text_used.push(id);
+    }
+
+    /// AF-PR3B (review round 2, item 2): Ctrl/Cmd+C copies the ACTIVE text
+    /// selection. The intended model: selection copy works on the two
+    /// selectable surfaces (the Log tab, the Changelog window) and in every
+    /// text field. The native egui path (one persistent OS clipboard handle
+    /// in egui-winit) is the portable delivery; the worker's clipboard seam
+    /// (the ARC-99 fresh-handle driver with the retry budget) is the copy
+    /// that is guaranteed to land, and it REPORTS its outcome - the
+    /// confirmed toast on success, `clipboard unavailable: ...` on a
+    /// Windows failure. Never silent.
+    pub fn copy_shortcut(&mut self, ctx: &egui::Context) {
+        // PEEK, never consume: the native surfaces keep their own Copy
+        // handling (the Label selection plugin copies in the end pass, a
+        // focused TextEdit copies from the Copy event, the Log tab's
+        // hovered-line copy reads the raw key). The seam write is the
+        // guaranteed delivery path; a duplicate native copy of the SAME
+        // text is harmless (same bytes, last write wins).
+        let pressed = ctx.input(|i| {
+            (i.modifiers.command && i.key_pressed(egui::Key::C))
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut))
+        });
+        if !pressed {
+            return;
+        }
+        // (a) the focused text field's selection (fields exist on every
+        // tab; the top-bar filter is one of them)
+        let focused = ctx.memory(|m| m.focused());
+        let sel = focused.and_then(|id| {
+            ctx.data_mut(|d| {
+                d.get_persisted::<egui::widgets::text_edit::TextEditState>(id)
+                    .and_then(|st| {
+                        let range = st.cursor.char_range()?;
+                        let value = self.field_text.get(&id)?;
+                        Self::textedit_selection_text(&range, value)
+                    })
+            })
+        });
+        if let Some(text) = sel {
+            if !text.is_empty() {
+                // native first (portable), seam second (the Windows-guaranteed
+                // path; it confirms/fails via `on_clipboard_written`)
+                ctx.copy_text(text.clone());
+                self.send(Cmd::ClipboardWrite {
+                    text,
+                    feedback: crate::worker::CopyFeedback::Toast("copied to clipboard".into()),
+                });
+            }
+            return;
+        }
+        // (b) a selection in a selectable Label (the Log tab / Changelog /
+        // trace): the mirrored settled text. egui's own copy fires from the
+        // end pass on the winit Copy event (the portable path, untouched).
+        let label_sel = ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection();
+        if label_sel && !self.label_selection_text.is_empty() {
+            let text = self.label_selection_text.clone();
+            self.send(Cmd::ClipboardWrite {
+                text,
+                feedback: crate::worker::CopyFeedback::Toast("copied to clipboard".into()),
+            });
+        }
     }
 
     fn show_window(&self, ctx: &egui::Context) {
@@ -3976,6 +4164,10 @@ impl eframe::App for AppGui {
         self.zoom_shortcuts(&ui.ctx().clone());
         // AF-P3-b spec 1: global accelerators, once per frame like the zoom keys
         self.accelerators(&ui.ctx().clone());
+        // AF-PR3B (item 2): the copy shortcut runs UNLIKE the accelerators
+        // even with a modal open - the Changelog window IS one of the two
+        // selectable surfaces, and Ctrl+C is never a destructive action.
+        self.copy_shortcut(&ui.ctx().clone());
         self.worker_banner(ui);
         // AF-P3-b spec 8: "Update installed - Restart now / Later"
         self.update_ready_banner(ui);
@@ -4040,6 +4232,36 @@ impl eframe::App for AppGui {
             ctx.memory_mut(|m| m.request_focus(filter_field_id()));
             ctx.request_repaint();
         }
+
+        // AF-PR3B (item 2): mirror the settled Label text-selection (egui
+        // reports the selection text every time it changes; `copy_shortcut`
+        // routes the CURRENT selection through the clipboard seam). Only
+        // the settled-selection command is consumed - every other output
+        // command (copy/repaint/viewport) passes through to the shell.
+        ctx.output_mut(|o| {
+            o.commands.retain(|cmd| {
+                if let egui::OutputCommand::TextSelectionSettled(text) = cmd {
+                    self.label_selection_text = text.clone();
+                    false
+                } else {
+                    true
+                }
+            });
+        });
+        if !ctx
+            .plugin::<egui::text_selection::LabelSelectionState>()
+            .lock()
+            .has_selection()
+        {
+            // a cleared selection (click away, tab switch) clears the mirror
+            // so Ctrl+C can never resurrect stale text
+            self.label_selection_text.clear();
+        }
+        // the field-text registry is pruned to the fields that rendered
+        // this frame (per-row dialogs would otherwise grow it forever)
+        self.field_text
+            .retain(|k, _| self.field_text_used.contains(k));
+        self.field_text_used.clear();
 
         ctx.request_repaint_after(std::time::Duration::from_millis(if self.job.is_some() {
             120
@@ -4551,7 +4773,9 @@ mod accel_tests {
         assert_eq!(next_tab(Tab::Addons), Tab::Discover);
         assert_eq!(next_tab(Tab::Discover), Tab::Settings);
         assert_eq!(next_tab(Tab::Settings), Tab::Log);
-        assert_eq!(next_tab(Tab::Log), Tab::Addons, "the cycle wraps");
+        // AF-PR3B (item 6): Help joins the ring after Log
+        assert_eq!(next_tab(Tab::Log), Tab::Help);
+        assert_eq!(next_tab(Tab::Help), Tab::Addons, "the cycle wraps");
     }
 
     #[test]
@@ -5770,5 +5994,89 @@ mod af_pr3a_clipboard_tests {
         }
         let r = clipboard_write_with_retry(&Held, "x", 3, |_| {});
         assert_eq!(r, Err("clipboard occupied".into()));
+    }
+}
+
+// AF-PR3B (review round 2, items 2/3/6): the copy-shortcut slice, the
+// toolbar scope, and the Help tab's place in the tab ring.
+#[cfg(test)]
+mod af_pr3b_app_tests {
+    use super::{top_bar_scope, AppGui, Tab};
+
+    // the pure slice, through a module-visible seam (the method lives on
+    // AppGui; the test reads the same function through this alias)
+    #[test]
+    fn a_selection_slices_the_field_value() {
+        use egui::text::CCursor;
+        use egui::text_selection::CCursorRange;
+        let range = CCursorRange::two(CCursor::new(1usize), CCursor::new(4usize));
+        assert_eq!(
+            AppGui::textedit_selection_text(&range, "abcd").as_deref(),
+            Some("bcd")
+        );
+        let caret = CCursorRange::one(CCursor::new(2usize));
+        assert_eq!(AppGui::textedit_selection_text(&caret, "abcd"), None);
+        assert_eq!(AppGui::textedit_selection_text(&range, ""), None);
+    }
+
+    #[test]
+    fn the_toolbar_row_lives_only_on_my_addons() {
+        for (tab, want) in [
+            (Tab::Addons, true),
+            (Tab::Discover, false),
+            (Tab::Settings, false),
+            (Tab::Log, false),
+            (Tab::Help, false),
+        ] {
+            let s = top_bar_scope(tab, false);
+            assert_eq!(s.job_buttons, want, "job buttons at {tab:?}");
+            assert_eq!(s.filter, want, "filter at {tab:?}");
+            assert!(!s.phase, "idle: no phase at {tab:?}");
+            assert!(!s.stop, "idle: no Stop at {tab:?}");
+        }
+    }
+
+    #[test]
+    fn the_phase_indicator_never_leaves_the_header() {
+        // scanning status is never lost on another tab (the toolbar-scope
+        // change must not hide the AFUI-2 phase cluster)
+        for tab in [
+            Tab::Addons,
+            Tab::Discover,
+            Tab::Settings,
+            Tab::Log,
+            Tab::Help,
+        ] {
+            let s = top_bar_scope(tab, true);
+            assert!(s.phase, "a running job must show its phase at {tab:?}");
+            assert!(s.stop, "a running job must be stoppable at {tab:?}");
+        }
+    }
+
+    #[test]
+    fn the_help_tab_joins_the_tab_ring_after_log() {
+        assert_eq!(
+            Tab::ALL,
+            [
+                Tab::Addons,
+                Tab::Discover,
+                Tab::Settings,
+                Tab::Log,
+                Tab::Help
+            ]
+        );
+        assert_eq!(super::next_tab(Tab::Log), Tab::Help);
+        assert_eq!(super::next_tab(Tab::Help), Tab::Addons);
+        // Alt+5 lands on Help; the accelerator table covers 1..5
+        use super::{dispatch_accelerator, Accel, AccelKey, KeyMods};
+        let mods = KeyMods {
+            alt: true,
+            ..KeyMods::NONE
+        };
+        assert_eq!(
+            dispatch_accelerator(mods, AccelKey::Num(5), false),
+            Some(Accel::Tab(Tab::Help))
+        );
+        assert!(Tab::Help.label() == "Help");
     }
 }

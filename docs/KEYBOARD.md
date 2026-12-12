@@ -9,9 +9,9 @@ unit-tested headless.
 
 | Keys | Action |
 | --- | --- |
-| `Alt+1` .. `Alt+4` | My Addons / Discover / Settings / Log |
+| `Alt+1` .. `Alt+5` | My Addons / Discover / Settings / Log / Help |
 | `Ctrl+Tab` | cycle to the next tab (wraps) |
-| `Ctrl+F` | focus the filter field |
+| `Ctrl+F` | go to My Addons and focus the filter field |
 | `Esc` | clear an active filter; close the open dialog/window (Remove, Set source, Dependencies, Options, Changelog, Trace - topmost first) |
 
 ## Actions
@@ -23,7 +23,7 @@ unit-tested headless.
 | `Ctrl+U` | Check updates |
 | `Ctrl+Shift+U` | Update all (enabled exactly when the button is) |
 | `Ctrl++` / `Ctrl+-` | zoom (the pre-existing zoom keys) |
-| `Ctrl+C` | copy the hovered log line (Log tab) |
+| `Ctrl+C` | copy the selected text (Log tab, Changelog window, text fields); on the Log tab, the hovered line when nothing is selected |
 
 The accelerators respect the button enable/busy guards: Scan and Check do
 nothing while a scan/check/enrichment job runs, Update-all does nothing with
