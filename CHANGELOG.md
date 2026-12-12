@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The AF chain since v0.3.11 (AF-IMP-1, AF-IMP-2, AF-UX3, AF-PERF, AF-P3-a,
 AF-P3-b, AF-P3-c, AF-FIX, AF-IMP4, AF-PR2A-1), built and verified locally; the
-offline suite is 361 tests (180 core + 181 GUI) with 12 ignored live/profiling
+offline suite is 417 tests (182 core + 235 GUI) with 12 ignored live/profiling
 tests.
 
 ### Added
@@ -115,6 +115,55 @@ tests.
   Windows 125/150/200%), pixel art renders at native resolution with
   nearest sampling, and the min window is expressed in points (README
   documents the behavior).
+
+- AF-UI2-C3 P1-P2 sweep (AFUI-8/10/12/14/15/16/17/18/19/20/21/22): the
+  primary verb is the tokenized accent (fill + 1 px outline; "Update all (3)"
+  is no longer pixel-identical to Scan), Stop is the outlined warn control,
+  `widgets.active` gained the pressed step for the action buttons (22 px
+  floor) and the filter `✕` renders only when the filter is not empty;
+  verify-after-update: the batch banner is an action row
+  `[Update all: 38 updated, 2 failed] [Show 2 failed] [Dismiss]` feeding a
+  Failed-only filter chip (composes with the text filter and the
+  selection-prune rule), persistent badges became icon+word chips
+  (`⟳ phase` / `✓ Done` / `⚠ Failed`, 18 -> 62 px behind the AFUI-7 token,
+  resize-matrix measured), failed rows carry the reason as a sub-line
+  (`⚠ download timed out — open Trace`, keyboard/touch reachable) and the
+  row accessible name gained the Available version; the auto-update ini
+  migration gets a one-time consent banner (`[Open Settings] [Got it]`,
+  dismissal persisted in `[ui]` - it never flips the switch); tray moments:
+  the restore-time top banner + the live tray tooltip (`n updates
+  available · last check HH:MM`; `Auto-updated k addons` after a silent
+  apply - NO OS notification, the Owner's privacy line); the status bar
+  got the slot contract (pure `status_slots(w)`: one persistent banner by
+  priority worker > update-ready > apply, the 8 s toast slot, and a bounded
+  `Updating x/N` job slot at the 820 px floor); the bulk toolbar explains
+  its reserved band (inert zero-selection caption, shortened verbs - the
+  strip fits one row from a 430 px window, the reserve caps at 68 px - the
+  reserve mechanism is untouched - on the tinted L3 band); row density
+  variants (Comfortable 43 px measured + Compact 31 px: sub-line -> hover,
+  Actions 305 -> 220 via the `⋯` menu, funding the chips; window-derived,
+  persisted in `[ui]`); skeleton rows replace the pixel art during the
+  first local scan, unenriched cells show a dim `—`, and a 3 px progress
+  rail rides the enrichment cluster (no new reserved width); folders/zips
+  dropped on the window get the confirm overlay (scan-folder / install-zip,
+  latest-wins, ignored while a modal is open - local zips install through
+  the offline pipeline); "Later" on Restart-now is no longer one-way
+  (Settings (2) badge counts the ready swap, Settings row + tray item
+  "Restart to finish update", the re-arm rule intact); checkbox a11y: the
+  header tri-state is encoded in the name (none/some/all), the row name
+  states the selection; tooltip hygiene: one `"{what} — {detail}"` format,
+  hover text on Stop/✕/Clear/dismiss.
+- AF-UI2-C3 P3 sweep: striped rows on the visible token stripe (the dark
+  default was a 1.1:1 dead affordance), delimiter-aware middle-ellipsis
+  (`BlizzThreatPlates…1.4.9`, the budget rule falls back to the old cut
+  where there is no boundary), version DISPLAY normalization closing ARC-6
+  V7 (leading `v` stripped for display; tooltips and a11y keep raw),
+  tokenized settings form widths, the startup logs speak the §3 sentences
+  ("Listed N addons from disk" / "Identified sources: ..." / "Check
+  updates: ..."), every spinner is named, Discover's Install/Web buttons
+  name their target, the two "Dismiss" controls got distinct names, and
+  KEYBOARD.md documents the table's tab-cost depth (egui 0.37 limit; the
+  row-name mitigation ships).
 
 ### Changed
 
