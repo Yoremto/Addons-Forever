@@ -234,11 +234,45 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // borrow model: `rows` borrows the vec, `app` stays mutable for the
     // deferred-action pattern), and moves back at the end.
     let addons = std::mem::take(&mut app.addons);
-    let rows = crate::app::filter_addons(&addons, &app.filter, app.sort_col, app.sort_dir);
+    let mut rows = crate::app::filter_addons(&addons, &app.filter, app.sort_col, app.sort_dir);
     let addon_rows = &addons;
     // AF-P3-c spec 5: O(1) update lookup for the row loop (was: per-row
     // linear scan over the ordered Vec).
     let updates = app.updates_set.clone();
+    // AF-UI2-C3 (AFUI-10 / UX P1-1): the Failed-only filter chip set by
+    // the apply banner's `Show n failed`. It composes with the text filter
+    // above and with the selection-prune rule below (the VISIBLE set
+    // shrinks; the selection follows - the rule itself is unchanged).
+    let failed_filter_on = app.failed_filter;
+    if failed_filter_on {
+        let now = app.now_f();
+        rows.retain(|r| {
+            matches!(
+                app.rows.badge(&r.key, now),
+                Some(crate::rowstate::RowStatus::Failed {
+                    acknowledged: false,
+                    ..
+                })
+            )
+        });
+        let _ = ui.horizontal(|ui| {
+            ui.strong(format!("Showing: {} failed", rows.len()));
+            let x = ui.small_button("\u{2715}");
+            set_a11y_label(
+                &x,
+                egui::Role::Button,
+                true,
+                "Clear the failed-only filter".into(),
+            );
+            x.clone().on_hover_text(crate::design::tip(
+                "Clear the failed-only filter",
+                "the whole list returns",
+            ));
+            if x.clicked() {
+                app.failed_filter = false;
+            }
+        });
+    }
 
     // AF-UX3a spec 4: apply the selection-on-filter rule to the rows this
     // render shows (see [`AppGui::prune_selection`] for the exact semantics).
@@ -288,9 +322,11 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // The Auto column is a fixed-width control column.
     use crate::design::col::*;
     const AUTO_W: f32 = AUTO;
-    // AF-UX3b spec 5: width reserved in the Addon column for the row status
-    // badge (spinner / check / warning), measured on the small-bold glyph
-    const BADGE_W: f32 = BADGE;
+    // AF-UX3b spec 5: width reserved in the Addon column for the row
+    // status badge; AF-UI2-C3 (AFUI-10 / A-8, lead call D1): the glyph
+    // slot (18) became the icon+word CHIP slot (62) - same reservation
+    // pattern, the lane's measured chip budget, resize-matrix pinned
+    const BADGE_W: f32 = BADGE_CHIP;
     // floors (col 1..6): below these, labels start truncating
     const ADDONS_MIN: [f32; 6] = MIN;
     if app.addons_cols.is_empty() {
@@ -694,72 +730,104 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     // Running and Done ride in front of the name; a failure
                     // is a persistent icon (it does NOT self-dismiss, the
                     // trace window is where it is acknowledged).
-                    use crate::rowstate::RowStatus;
+                    use crate::rowstate::{chip_text, RowStatus};
+                    // AF-UI2-C3 (AFUI-10 / A-8, lead call D1): icon + WORD
+                    // chips in the reserved 62 px slot - all three states
+                    // read as text, rendered from the SAME badge state the
+                    // glyphs used (zero new state)
+                    let chip_w = crate::design::col::BADGE_CHIP;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = crate::design::space::S;
-                        match &badge {
-                            Some(RowStatus::Running { phase, .. }) => {
-                                let sp = ui.spinner();
-                                // spec 3: the spinner is an icon - mirror it
-                                set_a11y_label(
-                                    &sp,
-                                    egui::Role::Status,
-                                    true,
-                                    spinner_a11y_label(phase),
-                                );
-                            }
-                            Some(RowStatus::Done { text, .. }) => {
-                                let done = ui
-                                    .add(
-                                        egui::Label::new(
-                                            egui::RichText::new("\u{2713}")
-                                                .color(tone(ui, Tone::Good))
-                                                .strong(),
+                        let chip = badge.as_ref().map(|b| chip_text(b));
+                        match (&badge, &chip) {
+                            (Some(RowStatus::Running { phase, .. }), Some(label)) => {
+                                ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
+                                    let sp = ui.spinner();
+                                    // spec 3: the spinner is an icon - mirror it
+                                    set_a11y_label(
+                                        &sp,
+                                        egui::Role::Status,
+                                        true,
+                                        spinner_a11y_label(phase),
+                                    );
+                                    let chip = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.clone()).small(),
+                                            )
+                                            .truncate(),
                                         )
-                                        .selectable(false),
-                                    )
-                                    .on_hover_text(text.clone());
-                                // spec 3: the check glyph reads as its text
-                                set_a11y_label(
-                                    &done,
-                                    egui::Role::Status,
-                                    true,
-                                    format!("done: {text}"),
-                                );
+                                        .on_hover_text(phase.clone());
+                                    set_a11y_label(
+                                        &chip,
+                                        egui::Role::Status,
+                                        true,
+                                        spinner_a11y_label(phase),
+                                    );
+                                });
                             }
-                            Some(RowStatus::Failed { text, .. }) => {
-                                let warn = ui
-                                    .add(
-                                        egui::Label::new(
-                                            egui::RichText::new("\u{26a0}")
-                                                .color(tone(ui, Tone::Bad))
-                                                .strong(),
+                            (Some(RowStatus::Done { text, .. }), Some(label)) => {
+                                ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
+                                    let done = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.clone())
+                                                    .color(tone(ui, Tone::Good))
+                                                    .strong()
+                                                    .small(),
+                                            )
+                                            .truncate(),
                                         )
-                                        .selectable(false),
-                                    )
-                                    .on_hover_text(format!("{text}  -  open the trace"))
-                                    .interact(egui::Sense::click());
-                                // spec 3: a clickable icon is a button to a
-                                // screen reader - name it with the failure
-                                set_a11y_label(
-                                    &warn,
-                                    egui::Role::Button,
-                                    true,
-                                    format!("failed: {text} - open the trace"),
-                                );
-                                if warn.clicked() {
-                                    trace_req = Some((a.key.clone(), a.name.clone()));
-                                }
+                                        .on_hover_text(text.clone());
+                                    // spec 3: the check glyph reads as its text
+                                    set_a11y_label(
+                                        &done,
+                                        egui::Role::Status,
+                                        true,
+                                        format!("done: {text}"),
+                                    );
+                                });
                             }
-                            None => {
-                                // reserved glyph slot: the name never shifts
-                                // when a badge appears (no layout jump)
-                                ui.label(
-                                    egui::RichText::new("\u{00a0}")
-                                        .small()
-                                        .color(egui::Color32::TRANSPARENT),
+                            (Some(RowStatus::Failed { text, .. }), Some(label)) => {
+                                ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
+                                    let warn = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.clone())
+                                                    .color(tone(ui, Tone::Bad))
+                                                    .strong()
+                                                    .small(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!("{text} \u{2014} open the trace"))
+                                        .interact(egui::Sense::click());
+                                    // spec 3: a clickable icon is a button to a
+                                    // screen reader - name it with the failure
+                                    set_a11y_label(
+                                        &warn,
+                                        egui::Role::Button,
+                                        true,
+                                        format!("failed: {text} - open the trace"),
+                                    );
+                                    if warn.clicked() {
+                                        trace_req = Some((a.key.clone(), a.name.clone()));
+                                    }
+                                });
+                            }
+                            (None, _) => {
+                                // reserved chip slot: the name never shifts
+                                // when a chip appears (no layout jump)
+                                ui.add_sized(
+                                    [chip_w, 0.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("\u{00a0}")
+                                            .small()
+                                            .color(egui::Color32::TRANSPARENT),
+                                    ),
                                 );
                             }
+                            _ => {}
                         }
                         let mut txt = egui::RichText::new(a.name.clone()).strong();
                         if a.ignored {
@@ -771,14 +839,42 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     });
                     // AF-UX3b spec 6: drop folder names that just repeat the
                     // addon title (the dedupe rule; see [`sub_line`])
-                    let sub = sub_line(&a.folders, &a.name, a.manual);
+                    // AF-UI2-C3 (AFUI-10 / INT-6): an unacknowledged
+                    // failure REPLACES the sub-line with its reason - the
+                    // row is self-explanatory, keyboard/touch reachable
+                    let failure_reason = match &badge {
+                        Some(crate::rowstate::RowStatus::Failed {
+                            text,
+                            acknowledged: false,
+                            ..
+                        }) => Some(text.clone()),
+                        _ => None,
+                    };
+                    let sub = match &failure_reason {
+                        Some(reason) => crate::rowstate::failure_sub_line(reason),
+                        None => sub_line(&a.folders, &a.name, a.manual),
+                    };
                     if !sub.is_empty() {
                         let sub = cap_chars(&sub, 96);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(sub).small().weak())
-                                .truncate()
-                                .selectable(false),
-                        );
+                        let rich = egui::RichText::new(sub).small();
+                        let rich = if failure_reason.is_some() {
+                            rich.color(tone(ui, Tone::Bad))
+                        } else {
+                            rich.weak()
+                        };
+                        let lbl = ui.add(egui::Label::new(rich).truncate());
+                        if let Some(reason) = &failure_reason {
+                            set_a11y_label(
+                                &lbl,
+                                egui::Role::Button,
+                                true,
+                                format!("failed: {reason} - open the trace"),
+                            );
+                            lbl.clone().on_hover_text("Open the trace for this row");
+                            if lbl.interact(egui::Sense::click()).clicked() {
+                                trace_req = Some((a.key.clone(), a.name.clone()));
+                            }
+                        }
                     }
                 });
 

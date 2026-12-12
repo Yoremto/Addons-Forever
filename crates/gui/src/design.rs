@@ -100,6 +100,15 @@ pub mod col {
     pub const FILTER_MIN: f32 = 120.0;
     pub const FILTER_MAX: f32 = 240.0;
     pub const FILTER_HARD_MIN: f32 = 80.0;
+    /// AF-UI2-C3 (AFUI-10 / A-8, lead call D1): the row state chip slot -
+    /// the persistent badges become icon+word chips (`\u{27f3} phase` /
+    /// `\u{2713} Done` / `\u{26a0} Failed`); 18 -> 62 px behind this token
+    /// (the lane's measured chip budget; the reservation pattern is
+    /// unchanged, the resize-matrix tests measure the result)
+    pub const BADGE_CHIP: f32 = 62.0;
+    /// AF-UI2-C3 (AFUI-17): the Compact density's Actions floor - the
+    /// `\u{22ef}` menu funds the chip widening (F-04: 305 -> 220)
+    pub const ACTIONS_COMPACT: f32 = 220.0;
     /// AF-UI2-C3 (AFUI-15): the status bar switches from the bounded job
     /// slot (no free-text addon name, `last check` drops) to the full line
     /// above this window width (points, scale 1)

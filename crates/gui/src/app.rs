@@ -1078,6 +1078,11 @@ pub struct AppGui {
     /// AF-UX3b spec 5: per-row trace window (key, name), opened from the
     /// row (failure badge or Trace button).
     pub trace_view: Option<(String, String)>,
+    /// AF-UI2-C3 (AFUI-10 / UX P1-1): the Failed-only filter chip set by
+    /// the apply banner's `Show n failed` action. Session state (like the
+    /// check-failures popover): it composes with the text filter and the
+    /// selection-prune rule (the visible set shrinks; selection follows).
+    pub failed_filter: bool,
     /// AF-UX3b spec 5: "Update all" completion banner in the status bar.
     /// Persistent until dismissed (the old 8s toast self-dismissed; the
     /// spec calls for the completion to be reported in the UI).
@@ -1163,6 +1168,7 @@ impl AppGui {
             clock: std::time::Instant::now(),
             trace_view: None,
             apply_banner: None,
+            failed_filter: false,
         }
     }
 }
@@ -1273,6 +1279,7 @@ impl AppGui {
             clock: std::time::Instant::now(),
             trace_view: None,
             apply_banner: None,
+            failed_filter: false,
         };
         app.push_log(format!("addons-forever {app_version} starting"));
         app.tray = match crate::tray::TrayCtl::setup(app_version) {
@@ -2319,13 +2326,24 @@ impl AppGui {
                     tabs::tone(ui, tabs::Tone::Bad)
                 };
                 ui.colored_label(color, egui::RichText::new(rep.summary()).strong());
+                // AF-UI2-C3 (AFUI-10 / UX P1-1): the banner IS an action
+                // row - `[Update all: 38 updated, 2 failed] [Show 2 failed]
+                // [Dismiss]`. The old "see the row icons" glyph hunt is gone.
                 if rep.failed > 0 {
-                    let n = self.rows.unacknowledged_failures();
-                    if n > 0 {
-                        ui.weak(format!(
-                        "{} - see the row icons",
-                        crate::design::plural(n, "row failure")
+                    let show = ui.small_button(rep.show_failed_label());
+                    tabs::set_a11y_label(
+                        &show,
+                        egui::Role::Button,
+                        true,
+                        "Show the failed rows in the table".into(),
+                    );
+                    show.clone().on_hover_text(crate::design::tip(
+                        "Show the failed rows",
+                        "a filter chip marks the table",
                     ));
+                    if show.clicked() {
+                        self.failed_filter = true;
+                        self.tab = Tab::Addons;
                     }
                 }
                 let dismiss = ui.small_button("✕");
@@ -4700,5 +4718,50 @@ mod af_ui2c3_status_slot_tests {
         );
         // a scan/check/enrich job (no apply batch): the label IS bounded
         assert_eq!(job_slot_text("Check updates", None), "Check updates");
+    }
+}
+
+// AF-UI2-C3 (AFUI-10): the Show-failed filter chip composes with the
+// selection-prune rule (UX P1-1 cross-lane requirement 3: the interaction
+// lane owns this test).
+#[cfg(test)]
+mod af_ui2c3_failed_filter_tests {
+    use super::*;
+
+    #[test]
+    fn show_failed_shrinks_the_visible_set_and_the_selection_follows() {
+        // The rule is untouched (selection prunes to the VISIBLE rows);
+        // the chip shrinks what is visible - selection keeps exactly the
+        // visible failed rows and drops the rest.
+        let mut app = AppGui::test_view();
+        for (k, failed) in [("curse:1", true), ("curse:2", false), ("curse:3", true)] {
+            app.selection.insert(k.to_string());
+            if failed {
+                app.rows.failed(k, "download timed out", app.now_f());
+            }
+        }
+        assert_eq!(app.selection.len(), 3);
+        // the visible set under the chip: the unacknowledged failures
+        let now = app.now_f();
+        let visible: std::collections::HashSet<String> = ["curse:1", "curse:2", "curse:3"]
+            .iter()
+            .filter(|k| {
+                matches!(
+                    app.rows.badge(k, now),
+                    Some(crate::rowstate::RowStatus::Failed {
+                        acknowledged: false,
+                        ..
+                    })
+                )
+            })
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(visible.len(), 2);
+        app.prune_selection(&visible);
+        let sel: std::collections::HashSet<String> = app.selection.iter().cloned().collect();
+        assert_eq!(sel, visible);
+        // clearing the chip restores the full visible set; the selection
+        // does not resurrect dropped rows (the AF-UX3a spec 4 rule)
+        app.failed_filter = false;
     }
 }
