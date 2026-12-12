@@ -279,6 +279,72 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let visible: std::collections::HashSet<String> = rows.iter().map(|r| r.key.clone()).collect();
     app.prune_selection(&visible);
 
+    // AF-UI2-C3 (AFUI-18 / F-06): the FIRST local walk paints skeleton
+    // rows (header + 5 placeholder rows, stripe ink) - the pixel art is a
+    // TERMINAL empty state, never mid-scan
+    if show_skeletons(addon_rows.len(), app.scanning) {
+        const AUTO_W: f32 = crate::design::col::AUTO;
+        let stripe = ui.visuals().faint_bg_color;
+        let density = app.density();
+        let row_h = addon_row_height_for(density, app.cfg.ui.scale);
+        // the skeleton mirrors the table's proportional base widths
+        let avail = (ui.available_width() - AUTO_W).max(0.0);
+        let base_sum: f32 = crate::design::col::BASE.iter().sum();
+        let w: Vec<f32> = crate::design::col::BASE
+            .iter()
+            .map(|b| avail * b / base_sum)
+            .collect();
+        TableBuilder::new(ui)
+            .id_salt("addons-skeleton")
+            .column(Column::exact(AUTO_W))
+            .column(Column::exact(w[0]))
+            .column(Column::exact(w[1]))
+            .column(Column::exact(w[2]))
+            .column(Column::exact(w[3]))
+            .column(Column::exact(w[4]))
+            .column(Column::exact(w[5]))
+            .header(table_header_height(app.cfg.ui.scale), |mut h| {
+                for label in [
+                    "",
+                    "Addon",
+                    "Installed",
+                    "Available",
+                    "Size",
+                    "Source",
+                    "Actions",
+                ] {
+                    h.col(|ui| {
+                        ui.weak(label);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_h, SKELETON_ROWS, |mut row| {
+                    // capture the index BEFORE the col closures (the Row is
+                    // mutably borrowed by every col call)
+                    let idx = row.index() as f32;
+                    row.col(|_ui| {});
+                    row.col(|ui| {
+                        // the name bar: 40-70 % of the column, stripe ink
+                        let frac = (0.4 + 0.075 * idx).min(0.7);
+                        let _ = ui.add_sized(
+                            [(w[0] * frac).max(MIN_VIS), 10.0],
+                            egui::Label::new(egui::RichText::new("").color(stripe)),
+                        );
+                    });
+                    for _ in 0..4 {
+                        row.col(|ui| {
+                            let _ = ui.add_sized(
+                                [(64.0f32).min(MIN_VIS), 10.0],
+                                egui::Label::new(egui::RichText::new("").color(stripe)),
+                            );
+                        });
+                    }
+                });
+            });
+        return;
+    }
+
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(crate::design::space::EMPTY_TOP);
@@ -955,7 +1021,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                 .and_then(|m| m.files.first())
                                 .map(|f| f.version.clone())
                                 .unwrap_or_default();
-                            let shown = middle_ellipsis(&latest, VERSION_MAX_CHARS);
+                            // AF-UI2-C3 (AFUI-18 / F-06): unenriched = the
+                            // dim dash, never blank
+                            let shown = middle_ellipsis(cell_or_dash(&latest), VERSION_MAX_CHARS);
                             ui.add(
                                 egui::Label::new(egui::RichText::new(shown).weak().small())
                                     .truncate(),
@@ -1608,6 +1676,24 @@ fn fit_widths(
 /// AF-UX3b spec 7: every column keeps at least this many pixels - a
 /// critical control is never fully clipped, and a click target for the
 /// boundary drag survives.
+/// AF-UI2-C3 (AFUI-18 / F-06): skeleton rows for the local walk - an
+/// EMPTY store while a scan is in flight shows placeholders, not the
+/// terminal pixel-art empty state (art = idle, skeleton = in-flight).
+pub const SKELETON_ROWS: usize = 5;
+pub fn show_skeletons(n_addons: usize, scanning: bool) -> bool {
+    n_addons == 0 && scanning
+}
+
+/// AF-UI2-C3 (AFUI-18 / F-06): the unenriched cell affordance - a dim
+/// en-dash, never blank (a sparse table is not a loading state).
+pub fn cell_or_dash(v: &str) -> &str {
+    if v.is_empty() {
+        "\u{2014}"
+    } else {
+        v
+    }
+}
+
 pub const MIN_VIS: f32 = 24.0;
 
 /// Move a column boundary by a drag (px): the left column grows and the width
@@ -4483,5 +4569,40 @@ mod af_ui2c3_toolbar_tests {
             let needle = format!("{q}{long}{q}");
             assert!(!src.contains(&needle), "long verb {long} still rendered");
         }
+    }
+}
+
+// AF-UI2-C3 (AFUI-18 / F-06): the loading states. The first scan painted
+// the pixel-art empty state MID-SCAN (art = terminal empty, skeleton =
+// in-flight - the whole distinction); unenriched cells were blank; the
+// enrichment cluster had no progress meter. The gates below fail at C2.
+#[cfg(test)]
+mod af_ui2c3_skeleton_tests {
+    use super::*;
+
+    #[test]
+    fn skeletons_replace_the_art_mid_first_scan() {
+        // the F-06 rule: an EMPTY store + a scan in flight = skeleton rows;
+        // a settled empty store = the art (a terminal state, idle)
+        assert!(show_skeletons(0, true));
+        assert!(!show_skeletons(0, false));
+        assert!(!show_skeletons(12, true), "rows exist: the table renders");
+        assert_eq!(SKELETON_ROWS, 5);
+    }
+
+    #[test]
+    fn unenriched_cells_read_as_a_dim_dash() {
+        // F-06: unclaimed rows showed BLANK Available cells - a sparse
+        // table, not a loading state. The dash is the state; the value
+        // arrives when enrichment resolves.
+        assert_eq!(cell_or_dash(""), "\u{2014}");
+        assert_eq!(cell_or_dash("1.4.9"), "1.4.9");
+    }
+
+    #[test]
+    fn the_progress_rail_is_three_pixels_in_the_existing_cluster() {
+        // F-06: 3 px rail, no new reserved width (ENRICH_CLUSTER_W stays)
+        assert_eq!(crate::design::col::RAIL_H, 3.0);
+        assert_eq!(crate::design::col::ENRICH_CLUSTER_W, 210.0);
     }
 }

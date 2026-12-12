@@ -112,6 +112,9 @@ pub mod col {
     /// (the lane's measured chip budget; the reservation pattern is
     /// unchanged, the resize-matrix tests measure the result)
     pub const BADGE_CHIP: f32 = 62.0;
+    /// AF-UI2-C3 (AFUI-18 / F-06): the 3 px progress rail in the existing
+    /// enrichment cluster (no new reserved width: ENRICH_CLUSTER_W stays)
+    pub const RAIL_H: f32 = 3.0;
     /// AF-UI2-C3 (AFUI-17): the Compact density's Actions floor - the
     /// `\u{22ef}` menu funds the chip widening (F-04: 305 -> 220)
     pub const ACTIONS_COMPACT: f32 = 220.0;

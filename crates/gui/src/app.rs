@@ -2213,15 +2213,41 @@ impl AppGui {
             // cancellable. Stop leaves the local list intact and settles rows.
             if enriching {
                 let txt = self.enrich.header_text().unwrap_or_default();
+                let frac = self.enrich_frac;
                 // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
                 // the Stop button beside it never leaves the panel.
-                ui.add_sized(
+                let label = ui.add_sized(
                     [
                         tabs::ENRICH_CLUSTER_W - crate::design::col::CLUSTER_STOP_W,
                         ch,
                     ],
                     egui::Label::new(egui::RichText::new(txt).strong()),
                 );
+                // AF-UI2-C3 (AFUI-18 / F-06): the 3 px progress rail on the
+                // bottom edge of the cluster label - in the EXISTING
+                // reserved width (ENRICH_CLUSTER_W stays, no layout change)
+                let r = label.rect;
+                let rail_h = crate::design::col::RAIL_H;
+                let track = egui::Rect::from_min_size(
+                    egui::pos2(r.min.x, r.max.y - rail_h),
+                    egui::vec2(r.width(), rail_h),
+                );
+                let fill = ui.visuals().selection.bg_fill;
+                let _ = track;
+                let track_fill =
+                    egui::Color32::from_rgba_premultiplied(fill.r(), fill.g(), fill.b(), 60);
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(track.min, track.size()),
+                    1.0,
+                    track_fill,
+                );
+                if let Some(f) = frac {
+                    let done = egui::Rect::from_min_size(
+                        track.min,
+                        egui::vec2(track.width() * f.clamp(0.0, 1.0), rail_h),
+                    );
+                    ui.painter().rect_filled(done, 1.0, fill);
+                }
             }
             // AF-UI2-C1 (AFUI-1): the apply cluster. Downloads/installs used
             // to be invisible to the top bar: no `Updating x/N`, no Stop, and
