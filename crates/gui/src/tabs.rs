@@ -92,6 +92,59 @@ pub fn art(
 // `design::color::tone_color`). Text tones that pass in both themes stay.
 pub use crate::design::color::{tone, Tone};
 
+/// AF-UI2-C3 (AFUI-8, visual lane F-02): the pure widget-state spec behind
+/// the styled buttons (egui 0.37's `Button` fields are private - the spec
+/// is the testable surface, the builders below are the render sites).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonSpec {
+    pub fill: egui::Color32,
+    pub stroke: egui::Stroke,
+}
+
+/// AF-UI2-C3 (AFUI-8, visual lane F-02): the app's primary verb - tokenized
+/// accent fill + the 1 px outline AFUI-6's visible borders make the
+/// prerequisite for. Every top-bar button used to paint the same theme gray,
+/// so "Update all (3)" was pixel-identical to Scan.
+pub fn primary_spec(dark: bool) -> ButtonSpec {
+    ButtonSpec {
+        fill: crate::design::color::widget::primary_fill(dark),
+        stroke: egui::Stroke::new(1.0, crate::design::color::widget::primary_outline(dark)),
+    }
+}
+
+/// AF-UI2-C3 (AFUI-8, F-02): Stop = outlined, 1 px warn stroke - the
+/// emergency exit carries the warning's ink, not a filled-action square.
+pub fn stop_spec(dark: bool) -> ButtonSpec {
+    ButtonSpec {
+        fill: egui::Color32::TRANSPARENT,
+        stroke: egui::Stroke::new(1.0, crate::design::color::tone_color(dark, Tone::Warn)),
+    }
+}
+
+pub fn primary_button(
+    label: impl std::fmt::Display,
+    min_h: f32,
+    dark: bool,
+) -> egui::Button<'static> {
+    let spec = primary_spec(dark);
+    egui::Button::new(
+        egui::RichText::new(label.to_string())
+            .color(crate::design::color::widget::PRIMARY_LABEL)
+            .strong(),
+    )
+    .fill(spec.fill)
+    .stroke(spec.stroke)
+    .min_size(egui::vec2(0.0, min_h))
+}
+
+pub fn stop_button(min_h: f32, dark: bool) -> egui::Button<'static> {
+    let spec = stop_spec(dark);
+    egui::Button::new("Stop")
+        .fill(spec.fill)
+        .stroke(spec.stroke)
+        .min_size(egui::vec2(0.0, min_h))
+}
+
 enum Act {
     OpenMenu(String),
     ConfirmUninstall(String, String),
@@ -774,6 +827,9 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                         );
                         ui.spacing_mut().item_spacing =
                             egui::vec2(crate::design::space::CELL_X, crate::design::space::CELL_Y);
+                        // AF-UI2-C3 (INT-13): the 21 px action buttons get a
+                        // 22 px press floor - the pressed state reads as a press
+                        ui.spacing_mut().interact_size.y = crate::design::control::ACTION_MIN_H;
                         if has_update
                             && ui
                                 .small_button("Update")

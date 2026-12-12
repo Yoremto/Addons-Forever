@@ -46,6 +46,9 @@ pub mod control {
     pub const HEIGHT: f32 = 30.0;
     /// the status-bar job progress meter
     pub const PROGRESS_W: f32 = 140.0;
+    /// AF-UI2-C3 (INT-13): the small action buttons' press floor (the
+    /// 21 px button read inert: pressed feedback was a few px)
+    pub const ACTION_MIN_H: f32 = 22.0;
 }
 
 /// Row heights: the measured text budgets (AF-UI2-C1 R-1 is the single
@@ -113,6 +116,13 @@ pub mod r#type {
     /// AFUI-7: was 15.0 - a silent second body size; now the body value
     pub const BUTTON_PT: f32 = BODY_PT;
     pub const HEADING_PT: f32 = 19.0;
+}
+
+/// AF-UI2-C3 (AFUI-22 / INT-10): the ONE tooltip format - em-dash pattern
+/// the top bar already shipped ("Re-scan the AddOns folder - F5"). One
+/// format, applied: `"{what} — {detail}"`.
+pub fn tip(what: &str, detail: &str) -> String {
+    format!("{what} \u{2014} {detail}")
 }
 
 /// AF-UI2-C2 (AFUI-13): the real-plural grammar of the UX §3 map — the
@@ -191,6 +201,91 @@ pub mod color {
         /// the progress fill (egui 0.37: selection.bg_fill paints the bar)
         pub const FILL_PROGRESS_DARK: egui::Color32 = egui::Color32::from_rgb(90, 170, 255);
         pub const FILL_PROGRESS_LIGHT: egui::Color32 = LIGHT_HYPERLINK;
+        /// AF-UI2-C3 (F-08): the striped-row fill. `TableBuilder::striped(true)`
+        /// paints `extreme_bg_color`-adjacent row frames from `selection`-adjacent
+        /// chrome; on the dark panel egui's default stripe is ~1.1:1 (a dead
+        /// affordance - the visual lane's F-08). One token per theme, measured
+        /// visible-and-calm against the panel, with body text clearing 4.5:1.
+        pub const STRIPE_DARK: egui::Color32 = egui::Color32::from_rgb(0x21, 0x24, 0x2B);
+        pub const STRIPE_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xEE, 0xF1, 0xF5);
+    }
+
+    /// AF-UI2-C3 (AFUI-8 / visual lane F-02, interaction lane INT-13): the
+    /// primary verb and the widget-state steps. Before this, EVERY top-bar
+    /// button shared one gray fill: the app's primary verb ("Update all (3)")
+    /// was pixel-identical to Scan, Stop was an undifferentiated gray square,
+    /// and `widgets.active` (the pressed state of the 21 px action buttons)
+    /// was a few px of egui default. One module, two themes, blessed by the
+    /// AFUI-6 contrast gates (`af_ui2c3_primary_tests`).
+    pub mod widget {
+        /// the accent primary fill (visual lane token: #2C5F96)
+        pub const PRIMARY_FILL_DARK: egui::Color32 = egui::Color32::from_rgb(0x2C, 0x5F, 0x96);
+        #[cfg_attr(not(test), allow(dead_code))] // state ladder gated by the contrast tests; per-state paint needs egui's class API
+        pub const PRIMARY_FILL_HOVER_DARK: egui::Color32 =
+            egui::Color32::from_rgb(0x35, 0x67, 0x9F);
+        #[cfg_attr(not(test), allow(dead_code))] // state ladder gated by the contrast tests; per-state paint needs egui's class API
+        pub const PRIMARY_FILL_PRESS_DARK: egui::Color32 =
+            egui::Color32::from_rgb(0x23, 0x4A, 0x74);
+        /// the 1 px outline that carries the primary's boundary (7.8:1 on the
+        /// dark panel; AFUI-6 made visible borders the prerequisite for tone)
+        pub const PRIMARY_OUTLINE_DARK: egui::Color32 = egui::Color32::from_rgb(0x7F, 0xB2, 0xE5);
+        /// the primary's label ink (#F0F0F0 on #2C5F96 = 5.8:1, the lane's
+        /// measured weight ladder rung)
+        pub const PRIMARY_LABEL: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xF0, 0xF0);
+        /// the same accent on the light panel: the fill must clear 3:1 as a
+        /// component boundary AND keep the fixed label ink at 4.5:1
+        pub const PRIMARY_FILL_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x2C, 0x5F, 0x96);
+        #[cfg_attr(not(test), allow(dead_code))] // state ladder gated by the contrast tests; per-state paint needs egui's class API
+        pub const PRIMARY_FILL_HOVER_LIGHT: egui::Color32 =
+            egui::Color32::from_rgb(0x23, 0x4A, 0x74);
+        #[cfg_attr(not(test), allow(dead_code))] // state ladder gated by the contrast tests; per-state paint needs egui's class API
+        pub const PRIMARY_FILL_PRESS_LIGHT: egui::Color32 =
+            egui::Color32::from_rgb(0x1A, 0x3A, 0x5C);
+        /// the light outline: #7FB2E5 is 1.9:1 on white (invisible boundary),
+        /// so the light theme rides a darker step of the same accent
+        pub const PRIMARY_OUTLINE_LIGHT: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x43, 0x68);
+        /// `widgets.active` one contrast step (INT-13: the pressed state of the
+        /// small action buttons; dark fill gray 70, light a gray wash)
+        pub const ACTIVE_FILL_DARK: egui::Color32 = egui::Color32::from_gray(70);
+        pub const ACTIVE_FILL_LIGHT: egui::Color32 = egui::Color32::from_gray(200);
+
+        pub fn primary_fill(dark: bool) -> egui::Color32 {
+            if dark {
+                PRIMARY_FILL_DARK
+            } else {
+                PRIMARY_FILL_LIGHT
+            }
+        }
+        #[cfg_attr(not(test), allow(dead_code))] // see PRIMARY_FILL_HOVER_*
+        pub fn primary_fill_hover(dark: bool) -> egui::Color32 {
+            if dark {
+                PRIMARY_FILL_HOVER_DARK
+            } else {
+                PRIMARY_FILL_HOVER_LIGHT
+            }
+        }
+        #[cfg_attr(not(test), allow(dead_code))] // see PRIMARY_FILL_PRESS_*
+        pub fn primary_fill_press(dark: bool) -> egui::Color32 {
+            if dark {
+                PRIMARY_FILL_PRESS_DARK
+            } else {
+                PRIMARY_FILL_PRESS_LIGHT
+            }
+        }
+        pub fn primary_outline(dark: bool) -> egui::Color32 {
+            if dark {
+                PRIMARY_OUTLINE_DARK
+            } else {
+                PRIMARY_OUTLINE_LIGHT
+            }
+        }
+        pub fn active_fill(dark: bool) -> egui::Color32 {
+            if dark {
+                ACTIVE_FILL_DARK
+            } else {
+                ACTIVE_FILL_LIGHT
+            }
+        }
     }
 
     /// Apply the app's theme visuals for one theme to a style: the
@@ -235,6 +330,18 @@ pub mod color {
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, frame);
         style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, frame_hover);
         style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, frame_active);
+        // AF-UI2-C3 (INT-13 / AFUI-8): `widgets.active` one contrast step -
+        // egui painted the pressed state from the theme default (a few px
+        // of drift on the 21 px action buttons; the press read inert)
+        style.visuals.widgets.active.bg_fill = widget::active_fill(dark);
+        // AF-UI2-C3 (F-08): the striped-row fill - egui_extras paints odd
+        // row frames from `faint_bg_color`; the dark default was ~1.1:1
+        // (the stripe was a dead affordance on the panel)
+        style.visuals.faint_bg_color = if dark {
+            surface::STRIPE_DARK
+        } else {
+            surface::STRIPE_LIGHT
+        };
         style.visuals.window_stroke = egui::Stroke::new(1.0, frame);
         // AFUI-6 progress fill: egui 0.37 paints the bar fill from
         // `selection.bg_fill` (and the checked checkbox from the same

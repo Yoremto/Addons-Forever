@@ -671,3 +671,108 @@ mod af_ui2c2_dpi_tests {
         );
     }
 }
+
+// AF-UI2-C3 (AFUI-8 + F-08): the widget-state and stripe tokens pass the
+// same AFUI-6 contrast machinery as the C2 block (one measured standard).
+#[cfg(test)]
+mod af_ui2c3_widget_tests {
+    use super::contrast_ratio;
+    use super::theme;
+    use crate::design::color::widget;
+
+    fn style(dark: bool) -> egui::Style {
+        let mut st = egui::Style::default();
+        theme::apply(&mut st, dark);
+        st
+    }
+
+    #[test]
+    fn the_primary_verb_clears_the_contrast_bars_in_both_themes() {
+        // F-02 weight ladder: label-on-fill 4.5 (text), fill-on-panel 3.0
+        // (component boundary), outline-on-panel 3.0 (the border IS the
+        // affordance - AFUI-6's prerequisite)
+        for dark in [true, false] {
+            let st = style(dark);
+            let panel = st.visuals.panel_fill;
+            assert!(
+                contrast_ratio(widget::PRIMARY_LABEL, widget::primary_fill(dark)) >= 4.5,
+                "primary label on fill, dark={dark}: {}",
+                contrast_ratio(widget::PRIMARY_LABEL, widget::primary_fill(dark))
+            );
+            // the fill is NOT the boundary (the lane measured #2C5F96 on
+            // the dark panel at 2.6:1 - "FAIL as-is -> pair with the 1 px
+            // outline"): the OUTLINE carries the 3.0 component boundary
+            assert!(
+                contrast_ratio(widget::primary_outline(dark), panel) >= 3.0,
+                "primary outline on panel, dark={dark}: {}",
+                contrast_ratio(widget::primary_outline(dark), panel)
+            );
+            // on the light panel the accent fill itself clears 3:1
+            if !dark {
+                assert!(
+                    contrast_ratio(widget::primary_fill(dark), panel) >= 3.0,
+                    "light primary fill on panel: {}",
+                    contrast_ratio(widget::primary_fill(dark), panel)
+                );
+            }
+            // the hover/press steps keep the label readable
+            for f in [
+                widget::primary_fill_hover(dark),
+                widget::primary_fill_press(dark),
+            ] {
+                assert!(
+                    contrast_ratio(widget::PRIMARY_LABEL, f) >= 4.5,
+                    "primary label on state fill {f:?}, dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_active_press_step_is_visible_and_keeps_the_text_ink() {
+        // INT-13: widgets.active one contrast step - visible against the
+        // panel and against the inactive fill, with the theme fg readable
+        for dark in [true, false] {
+            let st = style(dark);
+            let active = widget::active_fill(dark);
+            assert_ne!(active, st.visuals.widgets.inactive.bg_fill);
+            let ink = st.visuals.widgets.active.fg_stroke.color;
+            assert!(
+                contrast_ratio(ink, active) >= 4.5,
+                "fg on active fill, dark={dark}: {}",
+                contrast_ratio(ink, active)
+            );
+        }
+    }
+
+    #[test]
+    fn the_stripe_is_visible_calm_and_keeps_the_text_ink() {
+        // F-08: the dark stripe was ~1.1:1 (dead). Token: visible against
+        // the panel (calm, > 1.05), body text over the stripe clears 4.5
+        for dark in [true, false] {
+            let st = style(dark);
+            let stripe = st.visuals.faint_bg_color;
+            let ratio = contrast_ratio(stripe, st.visuals.panel_fill);
+            assert!(
+                ratio > 1.05,
+                "stripe visible on panel, dark={dark}: {ratio}"
+            );
+            assert!(ratio < 1.6, "stripe stays calm, dark={dark}: {ratio}");
+            let ink = st.visuals.widgets.noninteractive.fg_stroke.color;
+            assert!(
+                contrast_ratio(ink, stripe) >= 4.5,
+                "text on stripe, dark={dark}: {}",
+                contrast_ratio(ink, stripe)
+            );
+        }
+    }
+
+    #[test]
+    fn the_tooltip_format_is_the_one_em_dash_pattern() {
+        // AFUI-22 (INT-10): `"{what} — {detail}"`, one format
+        assert_eq!(
+            crate::design::tip("Stop the background job", "rows keep what resolved"),
+            "Stop the background job \u{2014} rows keep what resolved"
+        );
+    }
+}

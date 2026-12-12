@@ -323,6 +323,13 @@ pub fn esc_clears_filter(filter: &str, modal_open: bool, windows_open: bool) -> 
     !filter.is_empty() && !modal_open && !windows_open
 }
 
+/// AF-UI2-C3 (AFUI-8 / A-12): the filter clear's RENDER gate. The ✕ used
+/// to be a permanent tab stop for a conditional action - at an empty
+/// filter a screen reader announced a named control that does nothing.
+pub fn show_filter_clear(filter: &str) -> bool {
+    !filter.is_empty()
+}
+
 /// AF-UI2-C2 (AFUI-5): the About keyboard line (KEYBOARD.md is the full
 /// table; this is the in-app summary - kept in one place, tested).
 pub fn tabs_keyboard_help(mod_key: &str) -> String {
@@ -489,8 +496,7 @@ pub fn check_incomplete_text(n: usize) -> String {
     )
 }
 
-/// AF-UI2-C1 (AFUI-3): flow-level failures have no row - `search`,
-/// `install-url`, the empty key. They get the persistent dismissible banner
+/// AF-UI2-C1 (AFUI-3): flow-level failures have no row - `search`,/// `install-url`, the empty key. They get the persistent dismissible banner
 /// (the ApplyDone pattern); row failures keep their persistent row badge.
 pub fn is_flow_failure(key: &str) -> bool {
     !row_state_key(key)
@@ -1920,8 +1926,17 @@ impl AppGui {
                 )
                 .on_hover_text(hover);
             }
-            if gates.stop_visible && ui.button("Stop").clicked() {
-                cmds.push(Cmd::Stop);
+            if gates.stop_visible {
+                // AF-UI2-C3 (AFUI-8): the outlined warn Stop (F-02)
+                let stop = ui.add(tabs::stop_button(ch, ui.visuals().dark_mode));
+                // AF-UI2-C3 (AFUI-22 / INT-10): the emergency exit is not bare
+                stop.clone().on_hover_text(crate::design::tip(
+                    "Stop the background job",
+                    "installs finish the current addon, rows keep what resolved",
+                ));
+                if stop.clicked() {
+                    cmds.push(Cmd::Stop);
+                }
             }
             let n = self.updates.len();
             let label = if n > 0 {
@@ -1929,10 +1944,13 @@ impl AppGui {
             } else {
                 "Update all".into()
             };
+            // AF-UI2-C3 (AFUI-8): the app's primary verb gets the tokenized
+            // accent fill + 1 px outline (F-02) - no longer pixel-identical
+            // to the gray secondary verbs beside it
             if ui
                 .add_enabled(
                     gates.apply_enabled,
-                    egui::Button::new(label).min_size(egui::vec2(0.0, ch)),
+                    tabs::primary_button(label, ch, ui.visuals().dark_mode),
                 )
                 .on_hover_text(if applying {
                     "An install batch is already running".to_string()
@@ -1961,11 +1979,15 @@ impl AppGui {
                     .hint_text("filter addons\u{2026}")
                     .margin(egui::Margin::symmetric(FIELD_PAD_I8, FIELD_PAD_I8)),
             );
-            let clear = ui.button("✕");
-            // AF-P3-b spec 3: glyph-only button -> explicit a11y name
-            tabs::set_a11y_label(&clear, egui::Role::Button, true, "Clear the filter".into());
-            if !self.filter.is_empty() && clear.clicked() {
-                self.filter.clear();
+            // AF-UI2-C3 (AFUI-8 / A-12): the ✕ renders only when there is
+            // something to clear - no phantom tab stop at an empty filter
+            if show_filter_clear(&self.filter) {
+                let clear = ui.button("✕");
+                // AF-P3-b spec 3: glyph-only button -> explicit a11y name
+                tabs::set_a11y_label(&clear, egui::Role::Button, true, "Clear the filter".into());
+                if clear.clicked() {
+                    self.filter.clear();
+                }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4330,5 +4352,78 @@ mod af_ui2c2_rownav_tests {
         let about = super::tabs_keyboard_help(crate::app::MOD_KEY);
         assert!(about.contains("Ctrl+F") || about.contains("Cmd+F"));
         assert!(about.contains('\u{2191}'), "About teaches the arrows");
+    }
+}
+
+// AF-UI2-C3 (AFUI-8): the primary verb + widget states. Before C3 every
+// top-bar button painted the same gray: "Update all (3)" was pixel-identical
+// to Scan (the visual lane's F-02), Stop was an undifferentiated square
+// (INT-13), the filter ✕ was a permanent focus stop for a conditional
+// action (A-12), and `widgets.active` had no step for the 21 px action
+// buttons. The gates below fail at the C2 tip.
+#[cfg(test)]
+mod af_ui2c3_primary_tests {
+    use super::*;
+    use crate::design::color::widget;
+    use crate::tabs;
+
+    #[test]
+    fn the_filter_clear_button_renders_only_when_the_filter_is_not_empty() {
+        // A-12: a named "Clear the filter" stop that does nothing at empty
+        // filter is a phantom tab stop - the render gate, not the click gate
+        assert!(!show_filter_clear(""));
+        assert!(show_filter_clear("bign"));
+        assert!(show_filter_clear(" "));
+    }
+
+    #[test]
+    fn update_all_is_the_accent_primary_not_another_gray_square() {
+        // F-02: tokenized accent primary - fill + 1 px outline (the spec
+        // is the testable surface; egui 0.37's Button fields are private)
+        for dark in [true, false] {
+            let s = tabs::primary_spec(dark);
+            assert_eq!(s.fill, widget::primary_fill(dark));
+            assert_eq!(s.stroke.width, 1.0, "primary outline is 1 px");
+            assert_eq!(s.stroke.color, widget::primary_outline(dark));
+            // a real fill, not the theme gray (PLACEHOLDER) every button
+            // used to share
+            assert_ne!(s.fill, egui::Color32::PLACEHOLDER);
+        }
+    }
+
+    #[test]
+    fn stop_is_the_outlined_warn_control() {
+        // F-02/INT-13: Stop = outlined, 1 px warn stroke - the emergency
+        // exit reads as the warning it is, not as a filled action
+        use crate::design::color::Tone;
+        for dark in [true, false] {
+            let s = tabs::stop_spec(dark);
+            assert_eq!(s.fill, egui::Color32::TRANSPARENT, "Stop is outlined");
+            assert_eq!(s.stroke.width, 1.0);
+            assert_eq!(
+                s.stroke.color,
+                crate::design::color::tone_color(dark, Tone::Warn)
+            );
+        }
+    }
+
+    #[test]
+    fn the_action_buttons_get_a_visible_pressed_step() {
+        // INT-13 / AFUI-8: widgets.active one contrast step; the 21 px
+        // action buttons get a 22 px floor so the press reads
+        for dark in [true, false] {
+            let mut style = egui::Style::default();
+            crate::design::color::apply_theme(&mut style, dark);
+            assert_ne!(
+                style.visuals.widgets.active.bg_fill, style.visuals.widgets.inactive.bg_fill,
+                "active is a visible step, dark={dark}"
+            );
+            assert_eq!(
+                style.visuals.widgets.active.bg_fill,
+                widget::active_fill(dark),
+                "the step is the token"
+            );
+        }
+        assert_eq!(crate::design::control::ACTION_MIN_H, 22.0);
     }
 }
