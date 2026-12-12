@@ -6336,7 +6336,7 @@ mod af_pr3b_app_tests {
 #[cfg(test)]
 mod af_pr3c_bridge_tests {
     use super::{AppGui, Tab};
-    use crate::worker::{ClipboardTarget, Cmd, Ev};
+    use crate::worker::{ClipboardTarget, Cmd};
 
     #[test]
     fn one_read_per_paste_gesture_never_stacks() {

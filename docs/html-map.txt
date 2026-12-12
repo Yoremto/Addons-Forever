@@ -1,8 +1,2 @@
-README.md	dist/payload/html/README.html
-CHANGELOG.md	dist/payload/html/CHANGELOG.html
-PRIVACY.md	dist/payload/html/PRIVACY.html
-THIRD-PARTY-NOTICES.md	dist/payload/html/THIRD-PARTY-NOTICES.html
-docs/HELP.md	dist/payload/html/HELP.html
-docs/KEYBOARD.md	dist/payload/html/KEYBOARD.html
-docs/SPEC-ENGINE.md	dist/payload/html/SPEC-ENGINE.html
-docs/SPEC-PROVIDERS.md	dist/payload/html/SPEC-PROVIDERS.html
+README.md	dist/payload/README.html
+PRIVACY.md	dist/payload/PRIVACY.html

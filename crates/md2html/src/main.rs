@@ -1,8 +1,10 @@
-//! AF-PR3B (review round 2, item 7): the release pipeline's Markdown ->
-//! HTML renderer. The shipped markdown (README, CHANGELOG, PRIVACY,
-//! THIRD-PARTY-NOTICES, docs/HELP, docs/KEYBOARD, the specs) renders to
-//! HTML as part of building a release, and the HTML ships in the release
-//! artifacts next to the binaries.
+//! AF-PR3B (review round 2, item 7) + AF-PR3C (item 5 scope): the release
+//! pipeline's Markdown -> HTML renderer. The owner's scope: EXACTLY the
+//! README and the PRIVACY document render to HTML, and the payload ships
+//! the HTML files INSTEAD of the markdown variants (the round-2 8-page
+//! html/ tree is retired; CHANGELOG, HELP, the specs and KEYBOARD stay
+//! markdown in the repo, not in the payload). Pages render in a DARK MODE
+//! stylesheet (self-contained CSS, offline renderer).
 //!
 //! Deterministic and offline (the matrix legs have no doc-toolchain
 //! guarantee, and the output must byte-stabilize for the CI assertion):
@@ -12,8 +14,11 @@
 //!
 //! CLI:
 //!   md2html render <mapfile>   one `src.md<TAB>out.html` pair per line
-//!   md2html check  <mapfile>   every out exists and its <h1..h6> sequence
-//!                              matches the source's ATX headings exactly
+//!   md2html check  <mapfile>   the map is exactly README + PRIVACY (the
+//!                              scope gate), every out exists, its
+//!                              <h1..h6> sequence matches the source's ATX
+//!                              headings exactly, and it carries the dark
+//!                              CSS
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -32,6 +37,22 @@ fn main() -> ExitCode {
         }
     };
     let mut failed = false;
+    // AF-PR3C (item 5): the SCOPE gate. The owner's round-2 note was the
+    // scope ("with the render to html I meant only the readme and privacy
+    // docs") - `check` fails if the map renders anything else, so the
+    // 8-page tree can never come back.
+    let scope_ok = pairs.len() == 2
+        && pairs.iter().all(|(src, out)| {
+            (src == "README.md" || src == "PRIVACY.md")
+                && (out.ends_with("README.html") || out.ends_with("PRIVACY.html"))
+        });
+    if mode == "check" && !scope_ok {
+        eprintln!(
+            "md2html check: the map must render EXACTLY README.md and PRIVACY.md, \
+             got {pairs:?}"
+        );
+        return ExitCode::from(1);
+    }
     for (src, out) in pairs {
         let md = match std::fs::read_to_string(&src) {
             Ok(t) => t,
@@ -86,6 +107,13 @@ fn main() -> ExitCode {
                         "md2html check: {out} headings match {src} ({} of them)",
                         want.len()
                     );
+                }
+                // AF-PR3C (item 5): every shipped page carries the dark CSS
+                for marker in DARK_CSS_MARKERS {
+                    if !on_disk.contains(marker) {
+                        eprintln!("md2html check: {out} is missing the dark CSS marker {marker:?}");
+                        failed = true;
+                    }
                 }
             }
             m => {
@@ -224,23 +252,34 @@ pub fn render_page(title: &str, md: &str) -> String {
     out
 }
 
+/// AF-PR3C (item 5): the DARK MODE stylesheet (the owner's round-3 ask:
+/// "render them in dark mode"). Dark background, light text, readable
+/// code/quote/table tokens; self-contained (no network fonts, no external
+/// CSS - the renderer is offline and the payload stands alone).
 const STYLE: &str = "<style>\
-body{font:16px/1.6 system-ui,sans-serif;margin:0;background:#fff;color:#1c1e21}\
+:root{color-scheme:dark}\
+body{font:16px/1.6 system-ui,sans-serif;margin:0;background:#14161a;color:#e6e8eb}\
 main{max-width:46rem;margin:0 auto;padding:2rem 1.25rem 4rem}\
-h1,h2,h3,h4{line-height:1.25;margin:1.6em 0 .5em}\
-h1{font-size:1.9rem;border-bottom:1px solid #d8dbe0;padding-bottom:.3em}\
+h1,h2,h3,h4{line-height:1.25;margin:1.6em 0 .5em;color:#f2f4f7}\
+h1{font-size:1.9rem;border-bottom:1px solid #2c313a;padding-bottom:.3em}\
 h2{font-size:1.45rem}\
 h3{font-size:1.15rem}\
-code{font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#f2f3f5;padding:.1em .3em;border-radius:3px}\
-pre{background:#f2f3f5;padding:.8rem 1rem;border-radius:6px;overflow:auto}\
+code{font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#22262e;padding:.1em .3em;border-radius:3px;color:#e6e8eb}\
+pre{background:#1d2128;padding:.8rem 1rem;border-radius:6px;overflow:auto;border:1px solid #2c313a}\
 pre code{background:none;padding:0}\
-a{color:#0b5cad}\
+a{color:#7ab8ff}\
+a:visited{color:#b48ce8}\
 table{border-collapse:collapse;margin:1em 0}\
-th,td{border:1px solid #d8dbe0;padding:.35em .7em;text-align:left}\
-th{background:#f2f3f5}\
-blockquote{margin:1em 0;padding-left:1em;border-left:3px solid #d8dbe0;color:#444}\
-hr{border:none;border-top:1px solid #d8dbe0;margin:2em 0}\
+th,td{border:1px solid #2c313a;padding:.35em .7em;text-align:left}\
+th{background:#1d2128;color:#f2f4f7}\
+blockquote{margin:1em 0;padding-left:1em;border-left:3px solid #3a4150;color:#b8bec8}\
+hr{border:none;border-top:1px solid #2c313a;margin:2em 0}\
+img{max-width:100%;height:auto}\
 </style>\n";
+
+/// The dark-mode contract, asserted by `check` (AF-PR3C item 5 gate):
+/// every rendered page carries the dark stylesheet.
+const DARK_CSS_MARKERS: [&str; 3] = ["color-scheme:dark", "background:#14161a", "color:#e6e8eb"];
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -610,5 +649,61 @@ mod tests {
             std::fs::read_to_string(format!("{}/../../docs/HELP.md", env!("CARGO_MANIFEST_DIR")))
                 .unwrap_or_else(|_| "# Help\n\nhelp\n".to_string());
         assert_eq!(render_page("HELP.md", &md), render_page("HELP.md", &md));
+    }
+
+    /// AF-PR3C (item 5) gate: the shipped pages render in DARK MODE - dark
+    /// background, light text, the readable code/quote tokens - self-contained
+    /// (no network resources), asserted through the public marker contract.
+    #[test]
+    fn the_pages_ship_dark_mode_self_contained_css() {
+        let html = render_page("README.md", "# Dark\n\ntext\n");
+        for marker in DARK_CSS_MARKERS {
+            assert!(html.contains(marker), "the dark CSS marker {marker:?}");
+        }
+        // readable code + quote tokens on the dark surface
+        assert!(html.contains("background:#22262e"), "inline code surface");
+        assert!(html.contains("border-left:3px solid #3a4150"), "quote rule");
+        // self-contained: no network resources
+        assert!(!html.contains("http:"), "no plain-http resources");
+        assert!(
+            !html.contains("<link"),
+            "no external stylesheets (offline renderer)"
+        );
+        // the light-mode tokens are gone
+        assert!(!html.contains("background:#fff"), "no light background");
+    }
+
+    /// AF-PR3C (item 5) gate: the map scope - EXACTLY README + PRIVACY
+    /// (the owner: "with the render to html I meant only the readme and
+    /// privacy docs"), HTML at the payload root (not an html/ tree).
+    #[test]
+    fn the_map_scopes_to_readme_and_privacy_html() {
+        let path = format!("{}/../../docs/html-map.txt", env!("CARGO_MANIFEST_DIR"));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return; // cross-target builds without the docs tree
+        };
+        let pairs: Vec<(String, String)> = text
+            .lines()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (a, b) = l.split_once('\t').expect("tab pair");
+                (a.trim().to_string(), b.trim().to_string())
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "README.md".to_string(),
+                    "dist/payload/README.html".to_string()
+                ),
+                (
+                    "PRIVACY.md".to_string(),
+                    "dist/payload/PRIVACY.html".to_string()
+                ),
+            ],
+            "the map must render exactly the two shipped HTML pages"
+        );
     }
 }

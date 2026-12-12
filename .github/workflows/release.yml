@@ -51,6 +51,11 @@ jobs:
       # crate (crates/md2html): deterministic, offline, no doc toolchain on
       # the runner. `check` is the CI gate: every .html exists and its
       # heading sequence matches its markdown source exactly.
+      # AF-PR3C (item 5): the scope is EXACTLY README + PRIVACY, rendered
+      # to DARK MODE HTML that ships INSTEAD of the markdown variants (the
+      # round-2 8-page html/ tree is retired; CHANGELOG/HELP/SPEC stay
+      # markdown in the repo, not in the payload). `check` gates the scope,
+      # the heading fidelity and the dark CSS.
       - name: render docs (markdown -> HTML)
         run: |
           cargo build --release -p md2html
@@ -70,20 +75,29 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/payload | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/addons-forever.exe" dist/payload/
-          Copy-Item README.md, PRIVACY.md dist/payload/
+          # AF-PR3C (item 5): README.html + PRIVACY.html ride the payload
+          # INSTEAD of the markdown variants (the md2html step rendered them
+          # into dist/payload/); a missing page fails the build.
+          if (-not (Test-Path dist/payload/README.html)) { exit 1 }
+          if (-not (Test-Path dist/payload/PRIVACY.html)) { exit 1 }
           Get-ChildItem -Recurse dist/payload | ForEach-Object { $_.FullName }
       - name: stage payload (linux)
         if: matrix.os == 'ubuntu-latest'
         run: |
           mkdir -p dist/payload
-          cp target/${{ matrix.target }}/release/addons-forever README.md PRIVACY.md dist/payload/
-          chmod +x dist/payload/addons-forever
+          # AF-PR3C (item 5): exe + README.html + PRIVACY.html (rendered
+          # by the md2html step into dist/payload/) - no markdown in the
+          # payload
+          cp target/${{ matrix.target }}/release/addons-forever dist/payload/
+          test -f dist/payload/README.html && test -f dist/payload/PRIVACY.html
           find dist/payload -type f | sort
       - name: stage payload (macos)
         if: runner.os == 'macOS'
         run: |
           bash scripts/macos-bundle.sh ${{ matrix.target }} payload
-          cp README.md PRIVACY.md dist/payload/
+          # AF-PR3C (item 5): the HTML pair (rendered into dist/payload/
+          # by the md2html step) replaces the markdown variants
+          test -f dist/payload/README.html && test -f dist/payload/PRIVACY.html
           find dist/payload -maxdepth 2 | sort
       - uses: actions/upload-artifact@v7
         with:

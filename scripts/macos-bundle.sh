@@ -95,7 +95,11 @@ fi
 out="dist/addons-forever-$VERSION-$T-macos.zip"
 rm -f "$out"
 ( cd "$base" && zip -qryX "$OLDPWD/$out" AddonsForever.app Launch.command MACOS-INSTALL.txt )
-[ -f README.md ] && ( cd dist && zip -q "$out" ../README.md ) 2>/dev/null || true
+# AF-PR3C (item 5): the payload docs are the rendered HTML pair (the
+# markdown variants are not shipped in the payload)
+for doc in dist/payload/README.html dist/payload/PRIVACY.html; do
+  [ -f "$doc" ] && ( cd dist/payload && zip -q "$OLDPWD/$out" "$(basename "$doc")" ) 2>/dev/null || true
+done
 tar -C "$base" -czf "dist/addons-forever-$VERSION-$T-macos.tar.gz" AddonsForever.app Launch.command MACOS-INSTALL.txt
 rm -rf "$base"
 ls -la "$out"

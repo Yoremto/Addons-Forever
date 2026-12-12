@@ -4642,7 +4642,8 @@ mod p3c_frame_budget {
 
     /// AF-PR3A (review point 4): the write retry budget, clock-free (the read
     /// gate's sibling): a transiently locked clipboard recovers within the
-    /// budget; an exhausted budget reports the LAST error (never swallowed).    #[test]
+    /// budget; an exhausted budget reports the LAST error (never swallowed).
+    #[test]
     fn clipboard_write_retry_budget_recovers_and_reports() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering::SeqCst;

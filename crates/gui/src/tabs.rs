@@ -1741,9 +1741,9 @@ pub const TOOLBAR_H: f32 = crate::design::row::TOOLBAR_H;
 /// against is the window minus this twice).
 const PANEL_SIDE_MARGIN: f32 = 8.0;
 
-/// AF-UI2-C3 (AFUI-16 / INT-2) caption retired (AF-PR3C item 6): the
-/// zero-selection helper text the owner asked deleted — the band's tint is
-/// the layer, the verbs (selection 1+) are the explanation.
+// AF-UI2-C3 (AFUI-16 / INT-2) caption retired (AF-PR3C item 6): the
+// zero-selection helper text the owner asked deleted — the band's tint is
+// the layer, the verbs (selection 1+) are the explanation.
 
 /// AF-UI2-C3 (AFUI-16 / UX P2-3): the shortened verb labels - copy-level
 /// fix (lead call D7: the reserve mechanism stays), counts stay where they
