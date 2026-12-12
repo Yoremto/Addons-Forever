@@ -3,11 +3,16 @@
 # ad-hoc sign it. Run on macOS (uses the system codesign) or with rcodesign
 # installed (Linux cross builds).
 #
-# Usage: scripts/macos-bundle.sh <target-triple>   (e.g. aarch64-apple-darwin)
+# Usage: scripts/macos-bundle.sh <target-triple> [payload]
+#   payload: AF-PR3B (item 8) - stage the release PAYLOAD directory
+#   (dist/payload/) instead of building archives: the CI pipeline zips the
+#   payload exactly once (the release job), so a download is ONE extraction
+#   to the executable and its files (the double-zip fix). The default mode
+#   (archives in dist/) stays for the local build-release.sh flow.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-T="${1:?usage: macos-bundle.sh <target-triple>}"
+T="${1:?usage: macos-bundle.sh <target-triple> [payload]}"
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
 BIN="target/$T/release/addons-forever"
 [ -x "$BIN" ] || { echo "missing $BIN (build it first)"; exit 1; }
@@ -75,6 +80,16 @@ elif command -v rcodesign >/dev/null 2>&1; then
   echo "signed with rcodesign"
 else
   echo "WARNING: no signing tool; the .app will not launch on Apple Silicon"
+fi
+
+if [ "${2:-}" = "payload" ]; then
+  # the CI leg: stage only (the release job produces the archives)
+  payload="dist/payload"
+  rm -rf "$payload"
+  mkdir -p "$payload"
+  mv "$base/AddonsForever.app" "$base/Launch.command" "$base/MACOS-INSTALL.txt" "$payload/"
+  echo "payload staged in $payload"
+  exit 0
 fi
 
 out="dist/addons-forever-$VERSION-$T-macos.zip"

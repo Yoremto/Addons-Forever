@@ -21,6 +21,12 @@ NPROC=$(nproc)
 
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
 mkdir -p dist
+# AF-PR3B (item 7): render the shipped docs to HTML (the same offline
+# renderer the release pipeline uses); the HTML rides in every archive.
+cargo build --release -p md2html
+sed 's#dist/payload/html#dist/html#' docs/html-map.txt > dist/html-map-local.txt
+cargo run --release -p md2html -- render dist/html-map-local.txt
+cargo run --release -p md2html -- check dist/html-map-local.txt
 # Only clean artifacts for the targets we are (re)building, so a partial
 # invocation does not wipe the other targets' archives.
 for t in "$@"; do rm -f "dist/addons-forever-$VERSION-$t-macos.zip" "dist/addons-forever-$VERSION-$t-macos.tar.gz" "dist/addons-forever-$VERSION-$t.zip" "dist/addons-forever-$VERSION-$t.tar.gz"; done
@@ -165,6 +171,8 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for doc in ("README.md", "PRIVACY.md"):
         if os.path.exists(doc):
             z.write(doc, doc)
+    for name in sorted(os.listdir("dist/html")) if os.path.isdir("dist/html") else []:
+        z.write(os.path.join("dist/html", name), f"html/{name}")
 with zipfile.ZipFile(out) as z:
     bad = z.testzip()
     assert bad is None, f"corrupt zip entry: {bad}"
@@ -173,7 +181,7 @@ print("  +", out, f"{os.path.getsize(out)/1e6:.1f} MB")
 # AddonsForever.app on expand (no zip-name renaming).
 targz = f"dist/addons-forever-{v}-{t}-macos.tar.gz"
 PY2
-      tar -C "dist/.bundle-$t" -czf "dist/addons-forever-$VERSION-$t-macos.tar.gz" AddonsForever.app Launch.command MACOS-INSTALL.txt
+      tar -C "dist/.bundle-$t" -czf "dist/addons-forever-$VERSION-$t-macos.tar.gz" AddonsForever.app Launch.command MACOS-INSTALL.txt -C "$PWD" README.md PRIVACY.md -C "$PWD/dist" html
       echo "  + dist/addons-forever-$VERSION-$t-macos.tar.gz"
       rm -rf "dist/.bundle-$t"
       ;;
@@ -190,12 +198,14 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for doc in ("README.md", "PRIVACY.md"):
         if os.path.exists(doc):
             z.write(doc, doc)
+    for name in sorted(os.listdir("dist/html")) if os.path.isdir("dist/html") else []:
+        z.write(os.path.join("dist/html", name), f"html/{name}")
 print("  +", out, f"{os.path.getsize(out)/1e6:.1f} MB")
 PY
       ;;
     *)
       local out="dist/addons-forever-$VERSION-$t.tar.gz"
-      tar -czf "$out" -C "$dir" addons-forever -C "$PWD" README.md PRIVACY.md
+      tar -czf "$out" -C "$dir" addons-forever -C "$PWD" README.md PRIVACY.md -C "$PWD/dist" html
       echo "  + $out"
       ;;
   esac
