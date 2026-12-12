@@ -3354,10 +3354,11 @@ mod af_ux3b_resize_matrix_tests {
         assert_eq!(toolbar_wrap_rows(2000.0), 1);
         // and gains rows as it narrows
         assert_eq!(toolbar_wrap_rows(640.0), 1);
-        assert_eq!(toolbar_wrap_rows(430.0), 1);
-        assert_eq!(toolbar_wrap_rows(429.0), 2);
+        assert_eq!(toolbar_wrap_rows(430.0 - 2.0 * PANEL_MARGIN), 1);
+        assert_eq!(toolbar_wrap_rows(429.0 - 2.0 * PANEL_MARGIN), 2);
         assert_eq!(toolbar_wrap_rows(320.0), 2);
-        assert_eq!(toolbar_wrap_rows(200.0), 3);
+        // the two-row cap: three rows never needed with the short verbs
+        assert_eq!(toolbar_wrap_rows(200.0), 2);
     }
     #[test]
     fn resize_matrix_top_bar_filter_stays_inside_the_panel() {
