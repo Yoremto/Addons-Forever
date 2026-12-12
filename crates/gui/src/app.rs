@@ -330,6 +330,10 @@ pub fn show_filter_clear(filter: &str) -> bool {
     !filter.is_empty()
 }
 
+/// AF-UI2-C3 (AFUI-20): one phrase for the ready restart on both quiet
+/// surfaces (the Settings row and the tray item).
+pub const RESTART_READY_TEXT: &str = "Restart to finish update";
+
 /// AF-UI2-C3 (AFUI-15 / INT-11): the persistent-banner identity of the
 /// status strip. All three banners share ONE slot by priority - the strip
 /// used to pack worker + update-ready + apply + toast + job and egui
@@ -2098,7 +2102,7 @@ impl AppGui {
     /// LockFile::acquire clears it), never while this process still owns it.
     /// Spawning before the close request would hit "already running" and the
     /// restart would silently no-op.
-    fn restart_app(&mut self, ctx: egui::Context) {
+    pub(crate) fn restart_app(&mut self, ctx: egui::Context) {
         // the existing quit path (same as the tray Quit)
         self.quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2570,12 +2574,23 @@ impl AppGui {
         self.rows.sweep(now);
     }
 
+    /// AF-UI2-C3 (AFUI-20 / INT-15): the Settings badge counts every
+    /// pending reason: an app update available AND a ready swap
+    /// (the "Later" door is no longer one-way).
+    pub fn settings_badge(self_update_available: bool, restart_ready: bool) -> String {
+        match (self_update_available as u8) + (restart_ready as u8) {
+            0 => "Settings".to_string(),
+            1 => "Settings (1)".to_string(),
+            n => format!("Settings ({n})"),
+        }
+    }
+
     pub fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let badge = if self.self_update_available.is_some() {
-            "Settings (1)"
-        } else {
-            "Settings"
-        };
+        let badge = Self::settings_badge(
+            self.self_update_available.is_some(),
+            self.update_ready.ready_version().is_some(),
+        );
+
         // AF-P3-b spec 1 + 3: every tab button names its accelerator (tooltip)
         // and its text label is the accessible name egui emits to the platform
         // screen-reader layer (a SENSIBLE MINIMUM: labeled widgets, not a full
@@ -2586,8 +2601,18 @@ impl AppGui {
                 .on_hover_text(tip(Tab::Addons.label(), 1));
             ui.selectable_value(&mut self.tab, Tab::Discover, Tab::Discover.label())
                 .on_hover_text(tip(Tab::Discover.label(), 2));
-            ui.selectable_value(&mut self.tab, Tab::Settings, badge)
-                .on_hover_text(tip(Tab::Settings.label(), 3));
+            {
+                // AF-UI2-C3 (AFUI-22): one format; the badge reason rides
+                // the accelerator tip only when a badge is shown
+                let base = tip(Tab::Settings.label(), 3);
+                let settings_tip = if badge == "Settings" {
+                    base
+                } else {
+                    crate::design::tip(&base, "app update / restart-pending notes live here")
+                };
+                ui.selectable_value(&mut self.tab, Tab::Settings, badge)
+                    .on_hover_text(settings_tip);
+            }
             ui.selectable_value(&mut self.tab, Tab::Log, Tab::Log.label())
                 .on_hover_text(tip(Tab::Log.label(), 4));
         });
@@ -3556,8 +3581,18 @@ impl eframe::App for AppGui {
                     self.quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                // AF-UI2-C3 (AFUI-20): the tray's quiet restart path reuses
+                // the banner's restart (close-request-before-relaunch, the
+                // ordering guard included)
+                crate::tray::TrayAction::Restart => {
+                    self.restart_app(ctx.clone());
+                }
                 crate::tray::TrayAction::None => {}
             }
+        }
+        // AF-UI2-C3 (AFUI-20): the tray item rides the ready-swap state
+        if let Some(tray) = &self.tray {
+            tray.set_restart_enabled(self.update_ready.ready_version().is_some());
         }
 
         // close button -> hide to tray (when configured)
@@ -5228,5 +5263,40 @@ mod af_ui2c3_tray_tests {
         assert!(t.contains("2 updates available"), "{t}");
         // nothing to say after a checkless idle tray stint is NOT a banner
         assert_eq!(tray_restore_text(0, None), None);
+    }
+}
+
+// AF-UI2-C3 (AFUI-20 / INT-15): "Later" on Restart-now was a one-way door
+// - the reminder only returned at the NEXT swap. Quiet paths: the Settings
+// tab badge counts the ready restart, Settings carries a "Restart to
+// finish update" row, the tray menu grows the same item (enabled while a
+// swap is ready). The re-arm rule (a new swap re-shows the banner) ships.
+#[cfg(test)]
+mod af_ui2c3_restart_paths_tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_badge_counts_every_pending_reason() {
+        // the tab_bar badge slot counted only self_update_available
+        assert_eq!(AppGui::settings_badge(false, false), "Settings");
+        assert_eq!(AppGui::settings_badge(true, false), "Settings (1)");
+        assert_eq!(AppGui::settings_badge(false, true), "Settings (1)");
+        assert_eq!(AppGui::settings_badge(true, true), "Settings (2)");
+    }
+
+    #[test]
+    fn the_ready_restart_row_and_tray_item_share_one_phrase() {
+        // the same words in both quiet surfaces (AFUI-13 vocabulary)
+        assert_eq!(RESTART_READY_TEXT, "Restart to finish update");
+        let mut b = SelfUpdateBanner::default();
+        b.on_self_update_done("Updated to 0.4.0. The new version starts on the next launch.");
+        assert!(b.visible());
+        b.on_later();
+        assert!(!b.visible(), "Later dismisses the banner...");
+        // ...and the swap stays ready: the quiet paths stay alive
+        assert!(b.ready_version().is_some());
+        // the re-arm rule: a new swap re-shows the banner
+        b.on_self_update_done("Updated to 0.5.0. The new version starts on the next launch.");
+        assert!(b.visible(), "the re-arm rule keeps shipping");
     }
 }

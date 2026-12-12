@@ -2620,6 +2620,26 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             if let Some(info) = &self_update_info {
                 ui.label(egui::RichText::new(info).small());
             }
+            // AF-UI2-C3 (AFUI-20 / INT-15): "Later" on the Restart-now
+            // banner is not a one-way door - the Settings row reports the
+            // completed swap and reuses the banner's restart (the ordering
+            // guard comes with it)
+            if let Some(v) = app.update_ready.ready_version().map(|v| v.to_string()) {
+                ui.horizontal(|ui| {
+                    let ready = ui.label(
+                        egui::RichText::new(format!(
+                            "\u{26bb} {} (v{v})",
+                            crate::app::RESTART_READY_TEXT
+                        ))
+                        .strong(),
+                    );
+                    let _ = ready;
+                    if ui.button("Restart now").clicked() {
+                        let ctx = ui.ctx().clone();
+                        app.restart_app(ctx);
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 if ui.button("Open data folder").clicked() {
                     let _ = open::that(&data_dir);
