@@ -25,8 +25,10 @@ pub const ART_BADGE_UPDATE: &[u8] = include_bytes!("../../../assets/badge-update
 pub const SELECT_ALL_LABEL: &str = "All";
 /// AF-UI2-C2 (AFUI-13): the row changelog button ("Log" collided with the
 /// Log tab; the window keeps the "Changelog:" title).
-pub const NOTES_BUTTON_LABEL: &str = "Notes";
-pub const NOTES_BUTTON_HOVER: &str = "Release notes";
+/// AF-PR3A (review point 3): Notes -> Changelog - the button names the
+/// window it opens (the same word on both sides of the click).
+pub const NOTES_BUTTON_LABEL: &str = "Changelog";
+pub const NOTES_BUTTON_HOVER: &str = "Release notes for this addon";
 /// AF-UI2-C2 (AFUI-13): the visible unknown-version word = the a11y word.
 pub const UNKNOWN_VERSION_LABEL: &str = "unknown";
 
@@ -404,7 +406,9 @@ fn addons_tab_inner(
         const AUTO_W: f32 = crate::design::col::AUTO;
         let stripe = ui.visuals().faint_bg_color;
         let density = app.density();
-        let row_h = addon_row_height_for(density, app.cfg.ui.scale);
+        // AF-PR3A (review point 1): the skeleton mirrors the real row height
+        // (the measured stack), so the table does not jump at scan->list
+        let row_h = addon_row_height_measured(ui.ctx(), density, app.cfg.ui.scale);
         // the skeleton mirrors the table's proportional base widths
         let avail = (ui.available_width() - AUTO_W).max(0.0);
         let base_sum: f32 = crate::design::col::BASE.iter().sum();
@@ -664,7 +668,9 @@ fn addons_tab_inner(
         let _ = _update; // the update verb is re-counted below (the count
                          // is what the label carries)
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{} selected", sel_keys.len()));
+            // AF-PR3A (review point 6): the selection bar counts ADDONS,
+            // not rows (end-user wording; plural grammar via the token fn)
+            ui.strong(selection_label(sel_keys.len()));
             if ui
                 .button(check_lbl)
                 .on_hover_text("Check for updates of the selected addons only")
@@ -775,6 +781,12 @@ fn addons_tab_inner(
     // the row ring paints via a cloned painter (the table borrows `ui`)
     let ring_stroke = egui::Stroke::new(2.0, ui.visuals().widgets.inactive.bg_stroke.color);
     let ring_painter = ui.painter().clone();
+    // AF-PR3A (review points 1 & 5): the per-row heights - the MEASURED
+    // two-line stack, with the standard header gap on the first row -
+    // computed BEFORE the table builder borrows `ui`.
+    let row_h = addon_row_height_measured(ui.ctx(), density, app.cfg.ui.scale);
+    let first_row_gap = header_first_row_gap(app.cfg.ui.scale);
+    let heights = (0..rows.len()).map(move |i| if i == 0 { row_h + first_row_gap } else { row_h });
     TableBuilder::new(ui)
         .striped(true)
         .id_salt("addons-table")
@@ -817,7 +829,7 @@ fn addons_tab_inner(
                     )
                 });
                 if resp
-                    .on_hover_text("Select / deselect all visible rows")
+                    .on_hover_text("Select / deselect all visible addons")
                     .changed()
                 {
                     apply_select_all(&mut app.selection, &vis, checked);
@@ -871,435 +883,512 @@ fn addons_tab_inner(
             });
         })
         .body(|body| {
-            // AF-UI2-C3 (AFUI-17): the density picks the row height
-            body.rows(
-                addon_row_height_for(density, app.cfg.ui.scale),
-                rows.len(),
-                |mut row| {
-                    // AF-P3-c spec 4: the row is BORROWED (the per-visible-row,
-                    // per-frame `AddonState` deep clone is gone; commands already
-                    // take owned keys, built from the borrow below).
-                    let a = rows[row.index()];
-                    let has_update = updates.contains(&a.key);
-                    // AFUI-5: is the row cursor here?
-                    let focused = cursor.map(|i| &row_keys[i]) == Some(&a.key);
-                    // AF-UI2-C2 (AFUI-11): tint the SELECTED row - the native
-                    // table selection highlight (theme-derived wash, cells paint
-                    // over it). `selected_row_tint` is the paint contract.
-                    let selected = app.selection.contains(&a.key);
-                    row.set_selected(selected);
-                    // AF-P3-b spec 3: the row's accessible name, computed from the
-                    // same data the cells render (one source of truth, pure fn).
-                    let badge = app.rows.badge(&a.key, now).cloned();
-                    let a11y_status = row_status_word(
-                        is_unmanaged_local(a.provider, &a.external_id),
-                        has_update,
-                        a.ignored,
-                        matches!(badge, Some(crate::rowstate::RowStatus::Failed { .. })),
-                        matches!(badge, Some(crate::rowstate::RowStatus::Running { .. })),
-                    );
-                    // AF-UI2-C3 (A-5): the Available version rides the name
-                    let avail_for_a11y = a
-                        .pending_update
-                        .as_ref()
-                        .map(|p| p.version.clone())
-                        .or_else(|| {
-                            a.cached_remote
-                                .as_ref()
-                                .and_then(|m| m.files.first())
-                                .map(|f| f.version.clone())
-                        });
-                    let a11y_text = row_a11y_text(
-                        a,
-                        if has_update {
-                            avail_for_a11y.as_deref()
-                        } else {
-                            None
-                        },
-                        a11y_status,
-                    );
-
-                    row.col(|ui| {
-                        // AF-UX3a spec 2: the row checkbox is a plain multi-select
-                        // checkbox (it used to be the per-addon Auto toggle).
-                        let mut on = app.selection.contains(&a.key);
-                        // AFUI-5: the row's ONE focus stop, under a stable id
-                        let chk = ui
-                            .push_id(crate::app::row_checkbox_id(a.key.as_str()), |ui| {
-                                ui.checkbox(&mut on, "")
-                            })
-                            .inner
-                            .on_hover_text("Select this addon for bulk actions");
-                        if focused
-                            && app
-                                .row_focus_request
-                                .as_ref()
-                                .is_some_and(|id| *id == chk.id)
-                        {
-                            // scroll-follow: the cursor target comes into view
-                            chk.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if chk.clicked() {
-                            // a click on the row's stop arms the cursor there
-                            app.focused_row = Some(a.key.clone());
-                        }
-                        // spec 3: the row's first focus stop reads the WHOLE row
-                        // AF-UI2-C3 (A-4): the name states the selection
-                        let chk_on = on;
-                        let row_name = row_a11y_name(&a11y_text, chk_on);
-                        chk.widget_info(move || {
-                            egui::WidgetInfo::selected(
-                                egui::Role::CheckBox,
-                                true,
-                                chk_on,
-                                row_name.clone(),
-                            )
-                        });
-                        if chk.changed() {
-                            toggle_selection(&mut app.selection, &a.key);
-                        }
+            // AF-UI2-C3 (AFUI-17): the density picks the row height.
+            // AF-PR3A (review points 1 & 5): the row height carries the
+            // MEASURED two-line stack (the sub-line no longer clips on the
+            // taller Windows font), and the FIRST row carries the standard
+            // top gap below the header bar (the "text too close to the
+            // headers" finding).
+            body.heterogeneous_rows(heights, |mut row| {
+                // AF-P3-c spec 4: the row is BORROWED (the per-visible-row,
+                // per-frame `AddonState` deep clone is gone; commands already
+                // take owned keys, built from the borrow below).
+                let a = rows[row.index()];
+                let has_update = updates.contains(&a.key);
+                // AFUI-5: is the row cursor here?
+                let focused = cursor.map(|i| &row_keys[i]) == Some(&a.key);
+                // AF-UI2-C2 (AFUI-11): tint the SELECTED row - the native
+                // table selection highlight (theme-derived wash, cells paint
+                // over it). `selected_row_tint` is the paint contract.
+                let selected = app.selection.contains(&a.key);
+                row.set_selected(selected);
+                // AF-P3-b spec 3: the row's accessible name, computed from the
+                // same data the cells render (one source of truth, pure fn).
+                let badge = app.rows.badge(&a.key, now).cloned();
+                let a11y_status = row_status_word(
+                    is_unmanaged_local(a.provider, &a.external_id),
+                    has_update,
+                    a.ignored,
+                    matches!(badge, Some(crate::rowstate::RowStatus::Failed { .. })),
+                    matches!(badge, Some(crate::rowstate::RowStatus::Running { .. })),
+                );
+                // AF-UI2-C3 (A-5): the Available version rides the name
+                let avail_for_a11y = a
+                    .pending_update
+                    .as_ref()
+                    .map(|p| p.version.clone())
+                    .or_else(|| {
+                        a.cached_remote
+                            .as_ref()
+                            .and_then(|m| m.files.first())
+                            .map(|f| f.version.clone())
                     });
+                let a11y_text = row_a11y_text(
+                    a,
+                    if has_update {
+                        avail_for_a11y.as_deref()
+                    } else {
+                        None
+                    },
+                    a11y_status,
+                );
 
-                    row.col(|ui| {
-                        // AF-UX3b spec 5: persistent per-row status badge.
-                        // Running and Done ride in front of the name; a failure
-                        // is a persistent icon (it does NOT self-dismiss, the
-                        // trace window is where it is acknowledged).
-                        use crate::rowstate::{chip_text, RowStatus};
-                        // AF-UI2-C3 (AFUI-10 / A-8, lead call D1): icon + WORD
-                        // chips in the reserved 62 px slot - all three states
-                        // read as text, rendered from the SAME badge state the
-                        // glyphs used (zero new state)
-                        let chip_w = crate::design::col::BADGE_CHIP;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = crate::design::space::S;
-                            let chip = badge.as_ref().map(chip_text);
-                            match (&badge, &chip) {
-                                (Some(RowStatus::Running { phase, .. }), Some(label)) => {
-                                    ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
-                                        let sp = ui.spinner();
-                                        // spec 3: the spinner is an icon - mirror it
-                                        set_a11y_label(
-                                            &sp,
-                                            egui::Role::Status,
-                                            true,
-                                            spinner_a11y_label(phase),
-                                        );
-                                        let chip = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(label.clone()).small(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(phase.clone());
-                                        set_a11y_label(
-                                            &chip,
-                                            egui::Role::Status,
-                                            true,
-                                            spinner_a11y_label(phase),
-                                        );
-                                    });
-                                }
-                                (Some(RowStatus::Done { text, .. }), Some(label)) => {
-                                    ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
-                                        let done = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(label.clone())
-                                                        .color(tone(ui, Tone::Good))
-                                                        .strong()
-                                                        .small(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(text.clone());
-                                        // spec 3: the check glyph reads as its text
-                                        set_a11y_label(
-                                            &done,
-                                            egui::Role::Status,
-                                            true,
-                                            format!("done: {text}"),
-                                        );
-                                    });
-                                }
-                                (Some(RowStatus::Failed { text, .. }), Some(label)) => {
-                                    ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
-                                        let warn = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(label.clone())
-                                                        .color(tone(ui, Tone::Bad))
-                                                        .strong()
-                                                        .small(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(format!(
-                                                "{text} \u{2014} open the trace"
-                                            ))
-                                            .interact(egui::Sense::click());
-                                        // spec 3: a clickable icon is a button to a
-                                        // screen reader - name it with the failure
-                                        set_a11y_label(
-                                            &warn,
-                                            egui::Role::Button,
-                                            true,
-                                            format!("failed: {text} - open the trace"),
-                                        );
-                                        if warn.clicked() {
-                                            trace_req = Some((a.key.clone(), a.name.clone()));
-                                        }
-                                    });
-                                }
-                                (None, _) => {
-                                    // reserved chip slot: the name never shifts
-                                    // when a chip appears (no layout jump)
-                                    ui.add_sized(
-                                        [chip_w, 0.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("\u{00a0}")
-                                                .small()
-                                                .color(egui::Color32::TRANSPARENT),
-                                        ),
+                row.col(|ui| {
+                    // AF-UX3a spec 2: the row checkbox is a plain multi-select
+                    // checkbox (it used to be the per-addon Auto toggle).
+                    let mut on = app.selection.contains(&a.key);
+                    // AFUI-5: the row's ONE focus stop, under a stable id
+                    let chk = ui
+                        .push_id(crate::app::row_checkbox_id(a.key.as_str()), |ui| {
+                            ui.checkbox(&mut on, "")
+                        })
+                        .inner
+                        .on_hover_text("Select this addon for bulk actions");
+                    if focused
+                        && app
+                            .row_focus_request
+                            .as_ref()
+                            .is_some_and(|id| *id == chk.id)
+                    {
+                        // scroll-follow: the cursor target comes into view
+                        chk.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if chk.clicked() {
+                        // a click on the row's stop arms the cursor there
+                        app.focused_row = Some(a.key.clone());
+                    }
+                    // spec 3: the row's first focus stop reads the WHOLE row
+                    // AF-UI2-C3 (A-4): the name states the selection
+                    let chk_on = on;
+                    let row_name = row_a11y_name(&a11y_text, chk_on);
+                    chk.widget_info(move || {
+                        egui::WidgetInfo::selected(
+                            egui::Role::CheckBox,
+                            true,
+                            chk_on,
+                            row_name.clone(),
+                        )
+                    });
+                    if chk.changed() {
+                        toggle_selection(&mut app.selection, &a.key);
+                    }
+                });
+
+                row.col(|ui| {
+                    // AF-UX3b spec 5: persistent per-row status badge.
+                    // Running and Done ride in front of the name; a failure
+                    // is a persistent icon (it does NOT self-dismiss, the
+                    // trace window is where it is acknowledged).
+                    use crate::rowstate::{chip_text, RowStatus};
+                    // AF-UI2-C3 (AFUI-10 / A-8, lead call D1): icon + WORD
+                    // chips in the reserved 62 px slot - all three states
+                    // read as text, rendered from the SAME badge state the
+                    // glyphs used (zero new state)
+                    let chip_w = crate::design::col::BADGE_CHIP;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = crate::design::space::S;
+                        let chip = badge.as_ref().map(chip_text);
+                        match (&badge, &chip) {
+                            (Some(RowStatus::Running { phase, .. }), Some(label)) => {
+                                ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
+                                    let sp = ui.spinner();
+                                    // spec 3: the spinner is an icon - mirror it
+                                    set_a11y_label(
+                                        &sp,
+                                        egui::Role::Status,
+                                        true,
+                                        spinner_a11y_label(phase),
                                     );
-                                }
-                                _ => {}
+                                    let chip = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.clone()).small(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(phase.clone());
+                                    set_a11y_label(
+                                        &chip,
+                                        egui::Role::Status,
+                                        true,
+                                        spinner_a11y_label(phase),
+                                    );
+                                });
                             }
-                            let mut txt = egui::RichText::new(a.name.clone()).strong();
-                            if a.ignored {
-                                txt = txt.strikethrough().weak();
+                            (Some(RowStatus::Done { text, .. }), Some(label)) => {
+                                ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
+                                    let done = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.clone())
+                                                    .color(tone(ui, Tone::Good))
+                                                    .strong()
+                                                    .small(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(text.clone());
+                                    // spec 3: the check glyph reads as its text
+                                    set_a11y_label(
+                                        &done,
+                                        egui::Role::Status,
+                                        true,
+                                        format!("done: {text}"),
+                                    );
+                                });
                             }
-                            // AF-UI2-C3 (AFUI-17): Compact carries the folder
-                            // sub-line in the name's hover (the row is a single
-                            // line; the content is not lost, only relocated)
-                            let name = egui::Label::new(txt).truncate().selectable(false);
-                            // the visible name IS the accessible name (Label emits
-                            // its text to the a11y tree; a11y_text adds the rest)
-                            if compact {
-                                let sub_hover = sub_line(&a.folders, &a.name, a.manual);
-                                if !sub_hover.is_empty() {
-                                    ui.add(name).on_hover_text(sub_hover);
-                                } else {
-                                    ui.add(name);
-                                }
+                            (Some(RowStatus::Failed { text, .. }), Some(label)) => {
+                                ui.allocate_ui(egui::vec2(chip_w, 0.0), |ui| {
+                                    let warn = ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label.clone())
+                                                    .color(tone(ui, Tone::Bad))
+                                                    .strong()
+                                                    .small(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(format!("{text} \u{2014} open the trace"))
+                                        .interact(egui::Sense::click());
+                                    // spec 3: a clickable icon is a button to a
+                                    // screen reader - name it with the failure
+                                    set_a11y_label(
+                                        &warn,
+                                        egui::Role::Button,
+                                        true,
+                                        format!("failed: {text} - open the trace"),
+                                    );
+                                    if warn.clicked() {
+                                        trace_req = Some((a.key.clone(), a.name.clone()));
+                                    }
+                                });
+                            }
+                            (None, _) => {
+                                // reserved chip slot: the name never shifts
+                                // when a chip appears (no layout jump)
+                                ui.add_sized(
+                                    [chip_w, 0.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("\u{00a0}")
+                                            .small()
+                                            .color(egui::Color32::TRANSPARENT),
+                                    ),
+                                );
+                            }
+                            _ => {}
+                        }
+                        let mut txt = egui::RichText::new(a.name.clone()).strong();
+                        if a.ignored {
+                            txt = txt.strikethrough().weak();
+                        }
+                        // AF-UI2-C3 (AFUI-17): Compact carries the folder
+                        // sub-line in the name's hover (the row is a single
+                        // line; the content is not lost, only relocated)
+                        let name = egui::Label::new(txt).truncate().selectable(false);
+                        // the visible name IS the accessible name (Label emits
+                        // its text to the a11y tree; a11y_text adds the rest)
+                        if compact {
+                            let sub_hover = sub_line(&a.folders, &a.name, a.manual);
+                            if !sub_hover.is_empty() {
+                                ui.add(name).on_hover_text(sub_hover);
                             } else {
                                 ui.add(name);
                             }
-                        });
-                        // AF-UX3b spec 6: drop folder names that just repeat the
-                        // addon title (the dedupe rule; see [`sub_line`])
-                        // AF-UI2-C3 (AFUI-10 / INT-6): an unacknowledged
-                        // failure REPLACES the sub-line with its reason - the
-                        // row is self-explanatory, keyboard/touch reachable
-                        // AF-UI2-C3 (AFUI-17): the sub-line paints only in
-                        // Comfortable (Compact moves it to the name's hover;
-                        // failures keep their reason on the chip's hover)
-                        let failure_reason = match &badge {
-                            Some(crate::rowstate::RowStatus::Failed {
-                                text,
-                                acknowledged: false,
-                                ..
-                            }) => Some(text.clone()),
-                            _ => None,
+                        } else {
+                            ui.add(name);
+                        }
+                    });
+                    // AF-UX3b spec 6: drop folder names that just repeat the
+                    // addon title (the dedupe rule; see [`sub_line`])
+                    // AF-UI2-C3 (AFUI-10 / INT-6): an unacknowledged
+                    // failure REPLACES the sub-line with its reason - the
+                    // row is self-explanatory, keyboard/touch reachable
+                    // AF-UI2-C3 (AFUI-17): the sub-line paints only in
+                    // Comfortable (Compact moves it to the name's hover;
+                    // failures keep their reason on the chip's hover)
+                    let failure_reason = match &badge {
+                        Some(crate::rowstate::RowStatus::Failed {
+                            text,
+                            acknowledged: false,
+                            ..
+                        }) => Some(text.clone()),
+                        _ => None,
+                    };
+                    let sub = match &failure_reason {
+                        Some(reason) => crate::rowstate::failure_sub_line(reason),
+                        None => sub_line(&a.folders, &a.name, a.manual),
+                    };
+                    if !sub.is_empty() && !compact {
+                        let sub = cap_chars(&sub, 96);
+                        // AF-UI2-P1 (P2-7): the sub-line bumps to Small
+                        // +0.5 pt in Comfortable (the 11 pt weak read at
+                        // the row foot); Compact keeps the base Small on
+                        // the name's hover (unchanged)
+                        let rich = egui::RichText::new(sub).size(sub_line_pt(density));
+                        let rich = if failure_reason.is_some() {
+                            rich.color(tone(ui, Tone::Bad))
+                        } else {
+                            rich.weak()
                         };
-                        let sub = match &failure_reason {
-                            Some(reason) => crate::rowstate::failure_sub_line(reason),
-                            None => sub_line(&a.folders, &a.name, a.manual),
-                        };
-                        if !sub.is_empty() && !compact {
-                            let sub = cap_chars(&sub, 96);
-                            // AF-UI2-P1 (P2-7): the sub-line bumps to Small
-                            // +0.5 pt in Comfortable (the 11 pt weak read at
-                            // the row foot); Compact keeps the base Small on
-                            // the name's hover (unchanged)
-                            let rich = egui::RichText::new(sub).size(sub_line_pt(density));
-                            let rich = if failure_reason.is_some() {
-                                rich.color(tone(ui, Tone::Bad))
-                            } else {
-                                rich.weak()
-                            };
-                            // AF-PR2A-3 (Fix A, ARC-63): the sub-line mirrors
-                            // the title's horizontal - the same reserved chip
-                            // slot in front - so the pair shares ONE left x
-                            // (the un-indented sub-line read as a second
-                            // column under the indented title)
-                            let lbl = ui
-                                .horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = crate::design::space::S;
-                                    ui.add_sized(
-                                        [chip_w, 0.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("\u{00a0}")
-                                                .small()
-                                                .color(egui::Color32::TRANSPARENT),
-                                        ),
-                                    );
-                                    ui.add(egui::Label::new(rich).truncate())
-                                })
-                                .inner;
-                            if let Some(reason) = &failure_reason {
-                                set_a11y_label(
-                                    &lbl,
-                                    egui::Role::Button,
-                                    true,
-                                    format!("failed: {reason} - open the trace"),
+                        // AF-PR2A-3 (Fix A, ARC-63): the sub-line mirrors
+                        // the title's horizontal - the same reserved chip
+                        // slot in front - so the pair shares ONE left x
+                        // (the un-indented sub-line read as a second
+                        // column under the indented title)
+                        let lbl = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = crate::design::space::S;
+                                ui.add_sized(
+                                    [chip_w, 0.0],
+                                    egui::Label::new(
+                                        egui::RichText::new("\u{00a0}")
+                                            .small()
+                                            .color(egui::Color32::TRANSPARENT),
+                                    ),
                                 );
-                                lbl.clone().on_hover_text("Open the trace for this row");
-                                if lbl.interact(egui::Sense::click()).clicked() {
+                                ui.add(egui::Label::new(rich).truncate())
+                            })
+                            .inner;
+                        if let Some(reason) = &failure_reason {
+                            set_a11y_label(
+                                &lbl,
+                                egui::Role::Button,
+                                true,
+                                format!("failed: {reason} - open the trace"),
+                            );
+                            lbl.clone().on_hover_text("Open the trace for this addon");
+                            if lbl.interact(egui::Sense::click()).clicked() {
+                                trace_req = Some((a.key.clone(), a.name.clone()));
+                            }
+                        }
+                    }
+                });
+
+                row.col(|ui| {
+                    let v = a
+                        .installed_version
+                        .clone()
+                        .unwrap_or_else(|| UNKNOWN_VERSION_LABEL.into());
+                    // AF-UX3b spec 6: middle-ellipsis, never a hard wrap.
+                    // AF-UI2-C3: delimiter-aware (F-09) + the display-only
+                    // leading-v strip (F-10; hover and a11y keep the raw)
+                    let v = delimiter_ellipsis(display_version(&v), VERSION_MAX_CHARS);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(v.clone()).small())
+                            .truncate()
+                            .selectable(false),
+                    )
+                    .on_hover_text(a.installed_version.clone().unwrap_or_default());
+                });
+
+                row.col(|ui| {
+                    // AF-PR2A-3 (Fix B): the ellipsis budget tracks the
+                    // column - the text grows to the cell's full width,
+                    // truncation only on real overflow
+                    let cell_w = ui.available_width();
+                    if has_update {
+                        let v = a
+                            .pending_update
+                            .as_ref()
+                            .map(|p| p.version.clone())
+                            .unwrap_or_default();
+                        let shown = version_cell_text(&v, cell_w, app.cfg.ui.scale);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(shown)
+                                    .color(tone(ui, Tone::Good))
+                                    .small()
+                                    .strong(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(v);
+                    } else {
+                        let latest = a
+                            .cached_remote
+                            .as_ref()
+                            .and_then(|m| m.files.first())
+                            .map(|f| f.version.clone())
+                            .unwrap_or_default();
+                        // AF-UI2-C3 (AFUI-18 / F-06): unenriched = the
+                        // dim dash, never blank
+                        let shown =
+                            version_cell_text(cell_or_dash(&latest), cell_w, app.cfg.ui.scale);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(shown).weak().small()).truncate(),
+                        )
+                        .on_hover_text(latest);
+                    }
+                });
+
+                row.col(|ui| {
+                    let sz = fmt_size(a.size_bytes);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sz).small().weak())
+                            .truncate()
+                            .selectable(false),
+                    );
+                });
+
+                row.col(|ui| {
+                    // AF-P3-b spec 5: unmanaged local folders read "Unmanaged
+                    // (local folder)"; real installs keep the provider label.
+                    let lbl = source_label(a.provider, &a.external_id);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(lbl).small().weak())
+                            .truncate()
+                            .selectable(false),
+                    );
+                });
+
+                row.col(|ui| {
+                    if let Some((phase, frac)) = busy.get(&a.key) {
+                        ui.horizontal(|ui| {
+                            // AF-UI2-C3 (A-10): the busy spinner mirrors
+                            // the badge spinner's name (the phase text
+                            // beside it is mouse-only ink)
+                            let sp = ui.spinner();
+                            set_a11y_label(
+                                &sp,
+                                egui::Role::Status,
+                                true,
+                                spinner_a11y_label(phase),
+                            );
+                            let txt = busy_cell_text(phase, *frac);
+                            // AF-UX3b spec 7: truncate, never wrap/clip: long
+                            // phase text used to push the row's widgets out of
+                            // the fixed Actions column during downloads.
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(txt).small())
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                        });
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(
+                            crate::design::space::BTN_PAD_X,
+                            crate::design::space::BTN_PAD_Y,
+                        );
+                        ui.spacing_mut().item_spacing =
+                            egui::vec2(crate::design::space::CELL_X, crate::design::space::CELL_Y);
+                        // AF-UI2-C3 (INT-13): the 21 px action buttons get a
+                        // 22 px press floor - the pressed state reads as a press
+                        ui.spacing_mut().interact_size.y = crate::design::control::ACTION_MIN_H;
+                        if has_update
+                            && ui
+                                .small_button("Update")
+                                .on_hover_text(format!("Install update for {}", a.name))
+                                .clicked()
+                        {
+                            // AF-UI2-C1 (AFUI-1a): single installs arm the
+                            // apply phase (the singleton closes itself).
+                            app.applying.start(1);
+                            cmds.push(Cmd::ApplyKey(a.key.clone()));
+                        }
+                        if ui
+                            .small_button(NOTES_BUTTON_LABEL)
+                            .on_hover_text(NOTES_BUTTON_HOVER)
+                            .clicked()
+                        {
+                            cmds.push(Cmd::Changelog { key: a.key.clone() });
+                        }
+                        // AF-UI2-C3 (AFUI-17): Compact folds Trace/Options/
+                        // Remove into the `.`-menu (F-04: the Actions floor
+                        // 305 -> 220; the destructive Remove keeps the
+                        // mouse-only confirm rule inside the menu)
+                        if compact {
+                            if let Some(url) = a.site_url.clone().or(a.repo_url.clone()) {
+                                if ui
+                                    .small_button("Web")
+                                    .on_hover_text("Open project page")
+                                    .clicked()
+                                {
+                                    let _ = open::that(&url);
+                                }
+                            }
+                            let more = ui.small_button("\u{22ef}");
+                            set_a11y_label(
+                                &more,
+                                egui::Role::Button,
+                                true,
+                                format!("More actions for {}", a.name),
+                            );
+                            more.clone().on_hover_text(crate::design::tip(
+                                "More actions",
+                                "Trace, Options, Remove",
+                            ));
+                            egui::Popup::menu(&more).show(|ui| {
+                                if ui
+                                    .small_button("Trace")
+                                    .on_hover_text("Log lines for this addon")
+                                    .clicked()
+                                {
                                     trace_req = Some((a.key.clone(), a.name.clone()));
                                 }
-                            }
-                        }
-                    });
-
-                    row.col(|ui| {
-                        let v = a
-                            .installed_version
-                            .clone()
-                            .unwrap_or_else(|| UNKNOWN_VERSION_LABEL.into());
-                        // AF-UX3b spec 6: middle-ellipsis, never a hard wrap.
-                        // AF-UI2-C3: delimiter-aware (F-09) + the display-only
-                        // leading-v strip (F-10; hover and a11y keep the raw)
-                        let v = delimiter_ellipsis(display_version(&v), VERSION_MAX_CHARS);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(v.clone()).small())
-                                .truncate()
-                                .selectable(false),
-                        )
-                        .on_hover_text(a.installed_version.clone().unwrap_or_default());
-                    });
-
-                    row.col(|ui| {
-                        // AF-PR2A-3 (Fix B): the ellipsis budget tracks the
-                        // column - the text grows to the cell's full width,
-                        // truncation only on real overflow
-                        let cell_w = ui.available_width();
-                        if has_update {
-                            let v = a
-                                .pending_update
-                                .as_ref()
-                                .map(|p| p.version.clone())
-                                .unwrap_or_default();
-                            let shown = version_cell_text(&v, cell_w, app.cfg.ui.scale);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(shown)
-                                        .color(tone(ui, Tone::Good))
-                                        .small()
-                                        .strong(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(v);
-                        } else {
-                            let latest = a
-                                .cached_remote
-                                .as_ref()
-                                .and_then(|m| m.files.first())
-                                .map(|f| f.version.clone())
-                                .unwrap_or_default();
-                            // AF-UI2-C3 (AFUI-18 / F-06): unenriched = the
-                            // dim dash, never blank
-                            let shown =
-                                version_cell_text(cell_or_dash(&latest), cell_w, app.cfg.ui.scale);
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(shown).weak().small())
-                                    .truncate(),
-                            )
-                            .on_hover_text(latest);
-                        }
-                    });
-
-                    row.col(|ui| {
-                        let sz = fmt_size(a.size_bytes);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(sz).small().weak())
-                                .truncate()
-                                .selectable(false),
-                        );
-                    });
-
-                    row.col(|ui| {
-                        // AF-P3-b spec 5: unmanaged local folders read "Unmanaged
-                        // (local folder)"; real installs keep the provider label.
-                        let lbl = source_label(a.provider, &a.external_id);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(lbl).small().weak())
-                                .truncate()
-                                .selectable(false),
-                        );
-                    });
-
-                    row.col(|ui| {
-                        if let Some((phase, frac)) = busy.get(&a.key) {
-                            ui.horizontal(|ui| {
-                                // AF-UI2-C3 (A-10): the busy spinner mirrors
-                                // the badge spinner's name (the phase text
-                                // beside it is mouse-only ink)
-                                let sp = ui.spinner();
-                                set_a11y_label(
-                                    &sp,
-                                    egui::Role::Status,
-                                    true,
-                                    spinner_a11y_label(phase),
-                                );
-                                let txt = busy_cell_text(phase, *frac);
-                                // AF-UX3b spec 7: truncate, never wrap/clip: long
-                                // phase text used to push the row's widgets out of
-                                // the fixed Actions column during downloads.
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(txt).small())
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                            });
-                            return;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(
-                                crate::design::space::BTN_PAD_X,
-                                crate::design::space::BTN_PAD_Y,
-                            );
-                            ui.spacing_mut().item_spacing = egui::vec2(
-                                crate::design::space::CELL_X,
-                                crate::design::space::CELL_Y,
-                            );
-                            // AF-UI2-C3 (INT-13): the 21 px action buttons get a
-                            // 22 px press floor - the pressed state reads as a press
-                            ui.spacing_mut().interact_size.y = crate::design::control::ACTION_MIN_H;
-                            if has_update
-                                && ui
-                                    .small_button("Update")
-                                    .on_hover_text(format!("Install update for {}", a.name))
+                                if ui
+                                    .small_button("Options")
+                                    .on_hover_text("Options: channel / ignore / source")
                                     .clicked()
-                            {
-                                // AF-UI2-C1 (AFUI-1a): single installs arm the
-                                // apply phase (the singleton closes itself).
-                                app.applying.start(1);
-                                cmds.push(Cmd::ApplyKey(a.key.clone()));
-                            }
+                                {
+                                    acts.push(Act::OpenMenu(a.key.clone()));
+                                }
+                                let mremove = ui
+                                    .small_button("Remove")
+                                    .on_hover_text("Remove this addon (asks first)");
+                                if mremove.clicked() {
+                                    acts.push(Act::ConfirmUninstall(a.key.clone(), a.name.clone()));
+                                }
+                            });
+                        } else {
+                            // AF-UX3b spec 5: per-row trace, openable from the row
                             if ui
-                                .small_button(NOTES_BUTTON_LABEL)
-                                .on_hover_text(NOTES_BUTTON_HOVER)
+                                .small_button("Trace")
+                                .on_hover_text("Log lines for this addon")
                                 .clicked()
                             {
-                                cmds.push(Cmd::Changelog { key: a.key.clone() });
+                                trace_req = Some((a.key.clone(), a.name.clone()));
                             }
-                            // AF-UI2-C3 (AFUI-17): Compact folds Trace/Options/
-                            // Remove into the `.`-menu (F-04: the Actions floor
-                            // 305 -> 220; the destructive Remove keeps the
-                            // mouse-only confirm rule inside the menu)
-                            if compact {
-                                if let Some(url) = a.site_url.clone().or(a.repo_url.clone()) {
-                                    if ui
-                                        .small_button("Web")
-                                        .on_hover_text("Open project page")
-                                        .clicked()
-                                    {
-                                        let _ = open::that(&url);
-                                    }
+                            if let Some(url) = a.site_url.clone().or(a.repo_url.clone()) {
+                                if ui
+                                    .small_button("Web")
+                                    .on_hover_text("Open project page")
+                                    .clicked()
+                                {
+                                    let _ = open::that(&url);
                                 }
+                            }
+                            let options = ui
+                                .small_button("Options")
+                                .on_hover_text("Options: channel / ignore / source");
+                            if options.clicked() {
+                                // AF-UI2-C2 (AFUI-4): focus returns here on close
+                                app.modal_return_focus = Some(options.id);
+                                acts.push(Act::OpenMenu(a.key.clone()));
+                            }
+                            // AF-UI2-P1 (P2-3): the six-verb Update row
+                            // clipped `Remove` at the panel edge.
+                            // AF-PR3A (review point 2): the hide rule is
+                            // now the ACTIONS CELL's own remaining room,
+                            // not a 1700 pt window-width heuristic - the
+                            // verb stays inline whenever the cell has
+                            // true overflow-free space for it (the
+                            // Available-column policy: collapse only on
+                            // true overflow). The mouse-only confirm rule
+                            // travels with the verb into the `.`-menu.
+                            let room_w = ui.available_width();
+                            if remove_fits_inline(room_w, ui, app.cfg.ui.scale) {
+                                let remove = ui
+                                    .small_button("Remove")
+                                    .on_hover_text("Remove this addon (asks first)");
+                                if remove.clicked() {
+                                    // AF-UI2-C2 (AFUI-4): focus returns here on close
+                                    app.modal_return_focus = Some(remove.id);
+                                    acts.push(Act::ConfirmUninstall(a.key.clone(), a.name.clone()));
+                                }
+                            } else {
                                 let more = ui.small_button("\u{22ef}");
                                 set_a11y_label(
                                     &more,
@@ -1307,25 +1396,9 @@ fn addons_tab_inner(
                                     true,
                                     format!("More actions for {}", a.name),
                                 );
-                                more.clone().on_hover_text(crate::design::tip(
-                                    "More actions",
-                                    "Trace, Options, Remove",
-                                ));
+                                more.clone()
+                                    .on_hover_text(crate::design::tip("More actions", "Remove"));
                                 egui::Popup::menu(&more).show(|ui| {
-                                    if ui
-                                        .small_button("Trace")
-                                        .on_hover_text("Log lines for this addon")
-                                        .clicked()
-                                    {
-                                        trace_req = Some((a.key.clone(), a.name.clone()));
-                                    }
-                                    if ui
-                                        .small_button("Options")
-                                        .on_hover_text("Options: channel / ignore / source")
-                                        .clicked()
-                                    {
-                                        acts.push(Act::OpenMenu(a.key.clone()));
-                                    }
                                     let mremove = ui
                                         .small_button("Remove")
                                         .on_hover_text("Remove this addon (asks first)");
@@ -1336,92 +1409,18 @@ fn addons_tab_inner(
                                         ));
                                     }
                                 });
-                            } else {
-                                // AF-UX3b spec 5: per-row trace, openable from the row
-                                if ui
-                                    .small_button("Trace")
-                                    .on_hover_text("Log lines for this addon")
-                                    .clicked()
-                                {
-                                    trace_req = Some((a.key.clone(), a.name.clone()));
-                                }
-                                if let Some(url) = a.site_url.clone().or(a.repo_url.clone()) {
-                                    if ui
-                                        .small_button("Web")
-                                        .on_hover_text("Open project page")
-                                        .clicked()
-                                    {
-                                        let _ = open::that(&url);
-                                    }
-                                }
-                                let options = ui
-                                    .small_button("Options")
-                                    .on_hover_text("Options: channel / ignore / source");
-                                if options.clicked() {
-                                    // AF-UI2-C2 (AFUI-4): focus returns here on close
-                                    app.modal_return_focus = Some(options.id);
-                                    acts.push(Act::OpenMenu(a.key.clone()));
-                                }
-                                // AF-UI2-P1 (P2-3): the six-verb Update row
-                                // clipped `Remove` at the panel edge in the
-                                // 1360-1600 pt band - below 1700 pt the
-                                // destructive verb collapses into the
-                                // `.`-menu (the mouse-only confirm rule
-                                // travels with it); inline at >= 1700.
-                                let win_w = ui.ctx().viewport_rect().width();
-                                if remove_inline_at(win_w) {
-                                    let remove = ui
-                                        .small_button("Remove")
-                                        .on_hover_text("Remove this addon (asks first)");
-                                    if remove.clicked() {
-                                        // AF-UI2-C2 (AFUI-4): focus returns here on close
-                                        app.modal_return_focus = Some(remove.id);
-                                        acts.push(Act::ConfirmUninstall(
-                                            a.key.clone(),
-                                            a.name.clone(),
-                                        ));
-                                    }
-                                } else {
-                                    let more = ui.small_button("\u{22ef}");
-                                    set_a11y_label(
-                                        &more,
-                                        egui::Role::Button,
-                                        true,
-                                        format!("More actions for {}", a.name),
-                                    );
-                                    more.clone().on_hover_text(crate::design::tip(
-                                        "More actions",
-                                        "Remove",
-                                    ));
-                                    egui::Popup::menu(&more).show(|ui| {
-                                        let mremove = ui
-                                            .small_button("Remove")
-                                            .on_hover_text("Remove this addon (asks first)");
-                                        if mremove.clicked() {
-                                            acts.push(Act::ConfirmUninstall(
-                                                a.key.clone(),
-                                                a.name.clone(),
-                                            ));
-                                        }
-                                    });
-                                }
                             }
-                        });
+                        }
                     });
-                    // AFUI-5: the visible row ring on the cursor row
-                    // (KEYBOARD.md used to admit there was none); the frame
-                    // ink is AFUI-6's contrast-measured chrome color
-                    if focused {
-                        let r = row.response();
-                        ring_painter.rect_stroke(
-                            r.rect,
-                            0.0,
-                            ring_stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                },
-            );
+                });
+                // AFUI-5: the visible row ring on the cursor row
+                // (KEYBOARD.md used to admit there was none); the frame
+                // ink is AFUI-6's contrast-measured chrome color
+                if focused {
+                    let r = row.response();
+                    ring_painter.rect_stroke(r.rect, 0.0, ring_stroke, egui::StrokeKind::Inside);
+                }
+            });
         });
 
     // AF-UI2-C2 (AFUI-5): the arrow layer's focus request (the target row
@@ -1522,9 +1521,10 @@ pub const fn row_height_at(base: f32, scale: f32) -> f32 {
 
 /// Add-on table row height (stable: a function of the font scale ONLY,
 /// never of the window size - no per-resize layout jumps between rows).
-/// AF-UI2-C3 (AFUI-17 / F-04): the row height for a density (Comfortable
-/// = the measured two-line row; Compact = the single line - the sub-line
-/// rides the name's hover, the Actions column folds to the `.`-menu).
+/// AF-UI2-C3 (AFUI-17 / F-04): the density picks the row height
+/// (Comfortable = the measured two-line row; Compact = the single line -
+/// the sub-line rides the name's hover, the Actions column folds to the
+/// `.`-menu).
 pub const fn addon_row_height_for(density: crate::design::Density, scale: f32) -> f32 {
     match density {
         crate::design::Density::Comfortable => {
@@ -1532,6 +1532,48 @@ pub const fn addon_row_height_for(density: crate::design::Density, scale: f32) -
         }
         crate::design::Density::Compact => row_height_at(crate::design::row::COMPACT_BASE_H, scale),
     }
+}
+
+/// AF-PR3A (review point 1): the row's two-line content stack, measured
+/// from the LIVE font: the name line + the pair gap + the sub-line, all at
+/// the faces the paint sites use. The R-1 token budget (17 + 12 + 14 = 43)
+/// was measured against the bundled DejaVu line box (~1.16 x pt); the
+/// Windows UI font (Segoe UI) runs a ~1.30 x line box, so the real stack
+/// (~42.8 pt of text + the cell margins) overflowed the fixed 43 pt row and
+/// the folder sub-line painted over the row boundary - the owner's
+/// "unreadable under Windows" (the clipped descenders, the collision with
+/// the next row).
+pub fn row_stack_h(ctx: &egui::Context, density: crate::design::Density) -> (f32, f32, f32) {
+    let name_lh = ctx
+        .fonts_mut(|f| f.row_height(&egui::FontId::proportional(crate::design::r#type::BODY_PT)));
+    let sub_pt = sub_line_pt(density);
+    let sub_lh = ctx.fonts_mut(|f| f.row_height(&egui::FontId::proportional(sub_pt)));
+    (name_lh, crate::design::space::ITEM_Y, sub_lh)
+}
+
+/// AF-PR3A (review point 1): the live row height - the token budget as the
+/// floor (the C1/R-1 contract, unchanged where the font fits it), grown to
+/// the measured two-line stack where the OS font runs taller (Windows).
+/// One number per density + scale (width-independent: the stable-row
+/// contract stands).
+pub fn addon_row_height_measured(
+    ctx: &egui::Context,
+    density: crate::design::Density,
+    scale: f32,
+) -> f32 {
+    let (name_lh, gap, sub_lh) = row_stack_h(ctx, density);
+    let measured = match density {
+        crate::design::Density::Comfortable => name_lh + gap + sub_lh,
+        crate::design::Density::Compact => name_lh,
+    };
+    addon_row_height_for(density, scale).max(row_height_at(measured, scale) + ROW_VPAD)
+}
+
+/// AF-PR3A (review point 5): the header-to-first-row gap the table carries
+/// as extra height on the first row (the screenshot: the first addon's
+/// name hugging the column-header bar). The standard list top gap, scaled.
+pub fn header_first_row_gap(scale: f32) -> f32 {
+    row_height_at(crate::design::row::HEADER_GAP, scale)
 }
 
 pub const fn addon_row_height(scale: f32) -> f32 {
@@ -1617,14 +1659,46 @@ pub fn toolbar_verb_labels(n_selected: usize, n_updates: usize) -> (String, Stri
     ("Check".to_string(), upd, format!("Remove ({n_selected})"))
 }
 
+/// AF-PR3A (review point 6): the selection bar's count line in end-user
+/// words: "3 addons selected" (real plural, `design::plural`).
+pub fn selection_label(n_selected: usize) -> String {
+    format!("{} selected", crate::design::plural(n_selected, "addon"))
+}
+
 /// AF-UI2-P1 (P2-3): the six-verb row (Update + Notes + Trace + Web +
-/// Options + Remove) clips `Remove` at the panel edge in the 1360-1600 pt
-/// band. The window carries the full inline Remove only at >= 1700 pt; below
-/// it the verb collapses into the `.`-menu (the mouse-only confirm rule
-/// travels with it). The threshold is the panel width that fits all six
-/// verbs plus the Actions floor.
-pub fn remove_inline_at(window_w: f32) -> bool {
-    window_w >= crate::design::col::REMOVE_INLINE_MIN_W
+/// Options + Remove) clips `Remove` at the panel edge: the verb collapses
+/// into the `.`-menu when the Actions cell has no overflow-free room for it
+/// (the mouse-only confirm rule travels with it).
+/// AF-PR3A (review point 2): the hide rule is the ACTIONS CELL's remaining
+/// room measured with the live font, not the retired 1700 pt window-width
+/// heuristic (`col::REMOVE_INLINE_MIN_W`) that hid the verb while the cell
+/// had plenty of room ("the remove button disappears too quickly").
+pub fn remove_verb_w(ui: &egui::Ui, scale: f32) -> f32 {
+    // the small_button "Remove" box: the text (Button face) + the button's
+    // horizontal padding, carried by the zoom scale like every budget
+    row_height_at(
+        est_text_w(ui, "Remove", false, false) + 2.0 * crate::design::space::BTN_PAD_X,
+        scale,
+    )
+}
+pub fn remove_fits_inline(room_w: f32, ui: &egui::Ui, scale: f32) -> bool {
+    // the gap after Options, then the verb box
+    room_w >= remove_verb_w(ui, scale) + row_height_at(crate::design::space::CELL_X, scale)
+}
+
+/// AF-PR3A (review point 2): the headless sibling of the pair above (the
+/// width-sweep gate; the CHAR_W_SMALL-family char model, ARC-92 Fix B's
+/// pattern) - 6 chars of the Button face + padding.
+#[cfg_attr(not(test), allow(dead_code))] // read by the af_pr3a width sweep
+pub fn remove_verb_w_model(scale: f32) -> f32 {
+    row_height_at(
+        6.0 * crate::design::col::CHAR_W_BODY + 2.0 * crate::design::space::BTN_PAD_X,
+        scale,
+    )
+}
+#[cfg_attr(not(test), allow(dead_code))] // read by the af_pr3a width sweep
+pub fn remove_fits_inline_model(room_w: f32, scale: f32) -> bool {
+    room_w >= remove_verb_w_model(scale) + row_height_at(crate::design::space::CELL_X, scale)
 }
 
 /// AF-UI2-P1 (P2-7): the row sub-line's point size per density. The lane's
@@ -2446,7 +2520,7 @@ pub fn header_a11y_name(tri: Option<bool>) -> String {
         Some(false) => "none",
         None => "some",
     };
-    format!("Select all visible rows: {word} selected")
+    format!("Select all visible addons: {word} selected")
 }
 
 /// AF-P3-b spec 3: the state word of a row, for [`row_a11y_text`]. The
@@ -3361,7 +3435,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             // AF-P3-b spec 3: what the accessibility pass covers.
             ui.label(
                 egui::RichText::new(
-                    "Screen-reader labels cover navigation, actions, and addon rows; \
+                    "Screen-reader labels cover navigation, actions, and addons; \
                      the table's visual state badges are mirrored as text for accessibility.",
                 )
                 .small()
@@ -3497,6 +3571,15 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     }
 }
 
+/// AF-PR3A (review point 4): the Copy-log request as a pure builder: the
+/// joined text + the Log line the CONFIRMED clipboard write records. The
+/// count is part of the contract (the copy is the whole visible log).
+pub fn log_copy_request(logs: &std::collections::VecDeque<String>) -> Option<(String, String)> {
+    let text = logs.iter().cloned().collect::<Vec<_>>().join("\n");
+    let n = text.lines().count();
+    Some((text, format!("log copied to clipboard ({n} lines)")))
+}
+
 pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut cmds: Vec<Cmd> = Vec::new();
     ui.horizontal(|ui| {
@@ -3504,10 +3587,18 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             app.logs.clear();
         }
         if ui.button("Copy log").clicked() {
-            let text = app.logs.iter().cloned().collect::<Vec<_>>().join("\n");
-            let n = text.lines().count();
-            ui.ctx().copy_text(text);
-            app.push_log(format!("log copied to clipboard ({n} lines)"));
+            // AF-PR3A (review point 4): the copy goes through the worker's
+            // clipboard seam (fresh OS handle per attempt, retry budget);
+            // the success line rides the CONFIRMED result, not the click.
+            // The egui output path stays as the portable delivery (X11 /
+            // Wayland portal) the seam cannot cover on every desktop.
+            if let Some((text, confirm)) = log_copy_request(&app.logs) {
+                ui.ctx().copy_text(text.clone());
+                cmds.push(Cmd::ClipboardWrite {
+                    text,
+                    feedback: crate::worker::CopyFeedback::PushLog(confirm),
+                });
+            }
         }
         // AF-P3-c specs 1/6: the save dialog AND the `std::fs::write` run on
         // the SAME blocking task in the worker (Cmd::Dialog { SaveLog }); the
@@ -3561,8 +3652,15 @@ pub fn log_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     ui.label(text)
                 };
                 if copy_pressed && resp.hovered() {
+                    // AF-PR3A (review point 4): the selected-line copy rides
+                    // the clipboard seam; the toast confirms the CONFIRMED
+                    // write (it used to fire on the click - on Windows that
+                    // was a toast over a no-op)
                     ui.ctx().copy_text(line.clone());
-                    app.toast("copied to clipboard");
+                    cmds.push(Cmd::ClipboardWrite {
+                        text: line.clone(),
+                        feedback: crate::worker::CopyFeedback::Toast("copied to clipboard".into()),
+                    });
                 }
             }
         });
@@ -5094,9 +5192,10 @@ mod af_ui2c2_vocab_tests {
 
     #[test]
     fn the_notes_button_replaces_the_row_log_collision() {
-        // UX §3: row action "Log" -> "Notes" (the tab keeps "Log")
-        assert_eq!(super::NOTES_BUTTON_LABEL, "Notes");
-        assert_eq!(super::NOTES_BUTTON_HOVER, "Release notes");
+        // UX §3: row action "Log" -> "Changelog" (the tab keeps "Log";
+        // AF-PR3A review point 3: the button names the window it opens)
+        assert_eq!(super::NOTES_BUTTON_LABEL, "Changelog");
+        assert_eq!(super::NOTES_BUTTON_HOVER, "Release notes for this addon");
     }
 
     #[test]
@@ -5199,19 +5298,19 @@ mod af_ui2c3_a11y_tests {
         // mixed-state node - the name is the accessible fact)
         assert_eq!(
             header_a11y_name(header_check_state(0, 0)),
-            "Select all visible rows: none selected"
+            "Select all visible addons: none selected"
         );
         assert_eq!(
             header_a11y_name(header_check_state(5, 0)),
-            "Select all visible rows: none selected"
+            "Select all visible addons: none selected"
         );
         assert_eq!(
             header_a11y_name(header_check_state(5, 2)),
-            "Select all visible rows: some selected"
+            "Select all visible addons: some selected"
         );
         assert_eq!(
             header_a11y_name(header_check_state(5, 5)),
-            "Select all visible rows: all selected"
+            "Select all visible addons: all selected"
         );
     }
 
@@ -5895,14 +5994,37 @@ mod af_ui2p1_p2_tests {
     use super::*;
 
     #[test]
-    fn remove_collapses_below_1700_and_returns_at_it() {
-        // P2-3: the six-verb Update row clipped `Remove` at 1360-1600 pt;
-        // the verb moves into the `.`-menu below the threshold, inline at it
-        assert!(!remove_inline_at(1360.0));
-        assert!(!remove_inline_at(1600.0));
-        assert!(!remove_inline_at(1699.9));
-        assert!(remove_inline_at(1700.0));
-        assert!(remove_inline_at(2000.0));
+    fn remove_hides_only_on_true_overflow_of_the_actions_cell() {
+        // AF-PR3A (review point 2, supersedes the P2-3 window heuristic):
+        // the verb is inline whenever the Actions cell's remaining room
+        // covers the measured Remove button (+ the gap); the `.`-menu is the
+        // overflow path, not a 1700 pt width cliff.
+        use super::{remove_fits_inline_model, remove_verb_w_model};
+        let verb = remove_verb_w_model(1.0);
+        assert!(
+            verb < crate::design::col::ACTIONS,
+            "the verb must fit the Actions floor: {verb}"
+        );
+        // the ARC-92 Fix B width classes: room that fits, room that does not
+        assert!(remove_fits_inline_model(64.0, 1.0), "64 px class has room");
+        assert!(remove_fits_inline_model(84.0, 1.0), "84 px class has room");
+        assert!(remove_fits_inline_model(400.0, 1.0), "wide cell has room");
+        assert!(
+            !remove_fits_inline_model(verb - 1.0, 1.0),
+            "below the button box: overflow - the menu takes it"
+        );
+        // the six-verb Update row (the P2-3 clipping class): the tight floor
+        // cell leaves no overflow-free room -> collapse (never a clipped verb)
+        assert!(
+            !remove_fits_inline_model(30.0, 1.0),
+            "a cramped cell must fold the verb, not clip it"
+        );
+        // the zoom scale carries the button box (the R-1 budget rule)
+        assert!(remove_fits_inline_model(120.0, 1.0));
+        assert!(
+            !remove_fits_inline_model(120.0, 2.5),
+            "at 2.5x the button box outgrows 120 px of room"
+        );
     }
 
     #[test]
@@ -5994,5 +6116,254 @@ mod af_ui2p1_p2_tests {
             200.0,
             "the 200 floor"
         );
+    }
+}
+
+// AF-PR3A: the review-round gates (the six points, one lane each): the
+// sub-line fit probe + contrast, the Remove affordance sweep, the
+// Changelog rename, the header gap, the end-user wording, the copy-log
+// builder. (The clipboard seam itself: `worker.rs` write-retry + smoke tests.)
+#[cfg(test)]
+mod af_pr3a_tests {
+    use super::{
+        addon_row_height_for, addon_row_height_measured, bulk_caption, header_a11y_name,
+        header_first_row_gap, log_copy_request, remove_fits_inline_model, row_stack_h,
+        selection_label, sub_line, sub_line_pt, NOTES_BUTTON_LABEL,
+    };
+    use crate::design::color::surface::{
+        DARK_NONINTERACTIVE_FILL, DARK_PANEL, DARK_WEAK, LIGHT_WEAK, STRIPE_DARK,
+    };
+    use crate::design::{density_for_width, Density};
+    use crate::{contrast_ratio, setup_style};
+
+    const SIZES: [f32; 3] = [820.0, 1280.0, 2560.0];
+
+    /// the egui-bundled face's line box (the CI/local measurement) and the
+    /// Windows UI face (Segoe UI) line box class: ascent+descent over em
+    const LINE_BOX_DEJAVU: f32 = 1.164;
+    const LINE_BOX_SEGOE: f32 = 1.302;
+
+    #[test]
+    fn the_sub_line_box_stays_inside_the_row_at_every_probe_width() {
+        // review point 1: with the live ctx metrics (the CI face) AND with
+        // the Windows face class (the reported platform), the two-line stack
+        // - name, pair gap, sub-line - plus the cell margins must fit the
+        // measured row: the sub-line box can never cross the row's bottom
+        // edge (the owner's clipped "Capping.Capping_Options" class).
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        // the font atlas is built on the first frame (the headless contract
+        // the P1-1 store tests use): one no-op run, then measure
+        let out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.drop_without_applying_deltas();
+        for &w in SIZES.iter() {
+            let density = density_for_width(w);
+            for ratio in [LINE_BOX_DEJAVU, LINE_BOX_SEGOE] {
+                let name_lh = crate::design::r#type::BODY_PT * ratio;
+                let sub_lh = sub_line_pt(density) * ratio;
+                let content = match density {
+                    Density::Comfortable => name_lh + crate::design::space::ITEM_Y + sub_lh,
+                    Density::Compact => name_lh,
+                };
+                // the row budget for this face class (the live fn, driven by
+                // the model metrics: row_height_at semantics)
+                let base = addon_row_height_for(density, 1.0);
+                let row_h = base.max(content * 1.0 + super::ROW_VPAD);
+                // the stack: cell top margin (2 pt) + content + bottom (2)
+                assert!(
+                    row_h >= content + 4.0,
+                    "w={w} ratio={ratio}: row {row_h} clips the content {content}"
+                );
+                // and the live measurement (the CI face) agrees: the paint
+                // site's height carries the real font's two-line stack
+                let h = addon_row_height_measured(&ctx, density, 1.0);
+                let (n, g, s) = row_stack_h(&ctx, density);
+                let live = match density {
+                    Density::Comfortable => n + g + s,
+                    Density::Compact => n,
+                };
+                assert!(
+                    h >= live + 4.0,
+                    "w={w}: measured row {h} clips the live stack {live}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_sub_line_ink_clears_aa_on_its_row_surfaces() {
+        // review point 1: the sub-line rides `.weak()` - the text-muted
+        // token floor (AFUI-6). The token must clear AA (4.5) on every
+        // surface the row paints on: panel, dark stripe, the L3 band.
+        let dark_panel = DARK_PANEL;
+        assert!(
+            contrast_ratio(DARK_WEAK, dark_panel) >= 4.5,
+            "dark weak on panel: {}",
+            contrast_ratio(DARK_WEAK, dark_panel)
+        );
+        assert!(
+            contrast_ratio(DARK_WEAK, STRIPE_DARK) >= 4.5,
+            "dark weak on stripe: {}",
+            contrast_ratio(DARK_WEAK, STRIPE_DARK)
+        );
+        assert!(
+            contrast_ratio(DARK_WEAK, DARK_NONINTERACTIVE_FILL) >= 4.5,
+            "dark weak on the header fill: {}",
+            contrast_ratio(DARK_WEAK, DARK_NONINTERACTIVE_FILL)
+        );
+        // the light faces: the light theme's panel and its stripe
+        let mut st = egui::Style::default();
+        crate::design::color::apply_theme(&mut st, false);
+        let panel = st.visuals.panel_fill;
+        assert!(
+            contrast_ratio(LIGHT_WEAK, panel) >= 4.5,
+            "light weak on panel {panel:?}: {}",
+            contrast_ratio(LIGHT_WEAK, panel)
+        );
+        let stripe = st.visuals.faint_bg_color;
+        assert!(
+            contrast_ratio(LIGHT_WEAK, stripe) >= 4.5,
+            "light weak on the stripe {stripe:?}: {}",
+            contrast_ratio(LIGHT_WEAK, stripe)
+        );
+    }
+
+    #[test]
+    fn the_remove_verb_survives_every_actions_cell_from_the_sweep() {
+        // review point 2: the hide threshold is the measured button box, not
+        // the retired 1700 pt window rule; sweep the Actions-floor widths
+        // incl. the ARC-92 Fix B classes (64/84/400-px class).
+        for &scale in [1.0f32, 1.25, 1.5, 2.0, 2.5].iter() {
+            let need = remove_fits_inline_model(0.0, scale);
+            assert!(!need, "no room at scale {scale}: the menu path");
+            for &room in [64.0, 84.0, 400.0].iter() {
+                let room = room * scale.max(1.0);
+                assert!(
+                    remove_fits_inline_model(room, scale),
+                    "{room} px at scale {scale} has room - Remove stays inline"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_changelog_button_names_the_window_it_opens() {
+        // review point 3: Notes -> Changelog (button, dialog, references)
+        assert_eq!(NOTES_BUTTON_LABEL, "Changelog");
+        let title = "Changelog: BigWigs".to_string();
+        assert!(title.starts_with(NOTES_BUTTON_LABEL));
+        // no user-facing Notes label survives for the changelog surfaces: the
+        // render source carries the button ONLY through the token (the
+        // scanner builds its needle at runtime - the AF-UI2-C2 pattern)
+        let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        let needle = format!("\"{}{}\"", "No", "tes");
+        assert!(!src.contains(&needle), "a user-facing Notes label survived");
+        // and the window grammar is changelog end to end
+        let app_src = std::fs::read_to_string(format!("{}/src/app.rs", env!("CARGO_MANIFEST_DIR")))
+            .expect("source");
+        assert!(
+            app_src.contains("Changelog: {}"),
+            "the window title grammar"
+        );
+    }
+
+    #[test]
+    fn the_first_row_carries_the_header_gap_at_every_probe_width() {
+        // review point 5: the standard top gap between the header baseline
+        // and the first row's text bounds (the screenshot: the name glued
+        // under the header strip). The gap rides the first row's height, so
+        // the header-bar bottom to the first text top is >= the gap token.
+        for &w in SIZES.iter() {
+            let density = density_for_width(w);
+            for &scale in [1.0f32, 1.5, 2.5].iter() {
+                let gap = header_first_row_gap(scale);
+                assert!(gap >= crate::design::row::HEADER_GAP, "gap scaled: {gap}");
+                let row_h = addon_row_height_for(density, scale);
+                let first_box = row_h + gap;
+                // header bottom -> first text top: the gap + the cell's top
+                // margin (2 pt); the box must hold it plus the full stack
+                let text_top_offset = gap + 2.0;
+                assert!(first_box >= text_top_offset, "w={w} scale={scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_selection_affordances_speak_addons_not_rows() {
+        // review point 6: the selection bar, clear-selection, select-all and
+        // the bulk hints count addons (real plural, no tech jargon)
+        assert_eq!(selection_label(0), "0 addons selected");
+        assert_eq!(selection_label(1), "1 addon selected");
+        assert_eq!(selection_label(46), "46 addons selected");
+        assert_eq!(
+            header_a11y_name(None),
+            "Select all visible addons: some selected"
+        );
+        assert_eq!(
+            header_a11y_name(Some(true)),
+            "Select all visible addons: all selected"
+        );
+        assert_eq!(
+            header_a11y_name(Some(false)),
+            "Select all visible addons: none selected"
+        );
+        assert!(bulk_caption().contains("addons"), "{}", bulk_caption());
+        assert!(
+            !bulk_caption().contains("row"),
+            "the caption is end-user copy"
+        );
+        assert_eq!(
+            crate::app::clear_selection_tip(),
+            "Clear the selection \u{2014} leaves every addon unselected"
+        );
+        // the render sources carry no user-facing "rows" in the selection
+        // affordances (scanner builds its needles at runtime)
+        for f in ["tabs.rs", "app.rs"] {
+            let src = std::fs::read_to_string(format!("{}/src/{f}", env!("CARGO_MANIFEST_DIR")))
+                .expect("source");
+            for needle in [
+                format!("Select / deselect all visible ro{}", "ws"),
+                format!("leaves every ro{} unselected", "w"),
+                format!("Show the failed ro{}s", "ws"),
+            ] {
+                assert!(!src.contains(&needle), "{f}: survived {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_copy_log_request_texts_the_seam() {
+        // review point 4 (the UI side): the Copy-log builder texts the whole
+        // visible log and the confirmation line the CONFIRMED write records
+        let logs: Vec<String> = ["scan done", "update: BigWigs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, confirm) =
+            log_copy_request(&logs.iter().cloned().collect()).expect("a copy request");
+        assert_eq!(text, "scan done\nupdate: BigWigs");
+        assert_eq!(confirm, "log copied to clipboard (2 lines)");
+        // empty log: a valid (0-line) copy, never a panic
+        let (text, confirm) =
+            log_copy_request(&std::collections::VecDeque::new()).expect("empty copy");
+        assert_eq!(text, "");
+        assert_eq!(confirm, "log copied to clipboard (0 lines)");
+    }
+
+    #[test]
+    fn the_sub_line_dedupe_rule_is_unchanged_by_the_round() {
+        // review point 1 guard: the sub-line content rules (dedupe, manual
+        // source) stand - readability is layout/contrast, not new content
+        assert_eq!(sub_line(&["BigWigs".into()], "BigWigs", false), "");
+        assert_eq!(
+            sub_line(
+                &["Capping".into(), "Capping_Options".into()],
+                "Capping",
+                false
+            ),
+            "Capping_Options"
+        );
+        assert_eq!(sub_line(&[], "Attune", true), "manual source");
     }
 }

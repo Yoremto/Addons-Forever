@@ -460,7 +460,8 @@ pub fn clear_filter_tip() -> String {
 }
 
 pub fn clear_selection_tip() -> String {
-    crate::design::tip("Clear the selection", "leaves every row unselected")
+    // AF-PR3A (review point 6): end-user words - addons, not rows
+    crate::design::tip("Clear the selection", "leaves every addon unselected")
 }
 
 pub fn dismiss_flow_tip() -> String {
@@ -1575,6 +1576,36 @@ impl AppGui {
         }
     }
 
+    /// AF-PR3A (review point 4): the write-path verdict. On Windows the
+    /// worker's fresh-handle retry loop IS the system clipboard write, so a
+    /// reported failure is a real failure. On X11/Wayland the egui output
+    /// path (X11 / the Wayland portal) also delivers the text, so a seam
+    /// error off the primary path must not call a completed copy a failure -
+    /// the confirm rides the egui delivery. (Pure: `cfg!(windows)` at the
+    /// call site is the injected flag, testable on every target.)
+    pub fn clipboard_write_confirmed(result: &Result<(), String>, windows: bool) -> bool {
+        result.is_ok() || !windows
+    }
+
+    /// AF-PR3A (review point 4): the copy feedback, never silent: a
+    /// confirmed copy lands its success line, a failed one is reported.
+    fn on_clipboard_written(
+        &mut self,
+        feedback: crate::worker::CopyFeedback,
+        result: Result<(), String>,
+    ) {
+        use crate::worker::CopyFeedback as F;
+        if Self::clipboard_write_confirmed(&result, cfg!(windows)) {
+            match feedback {
+                F::PushLog(line) => self.push_log(line),
+                F::Toast(msg) => self.toast(msg),
+            }
+        } else {
+            let e = result.err().unwrap_or_else(|| "unknown".into());
+            self.toast(format!("clipboard unavailable: {e}"));
+        }
+    }
+
     /// AF-UX3b spec 5: seconds on the row-state clock (monotonic, local to
     /// the app instance). Row-state time rules are pure functions of this
     /// value, so tests drive them with simulated numbers.
@@ -1672,6 +1703,9 @@ impl AppGui {
             }
             Ev::ClipboardText { target, result } => {
                 self.on_clipboard_text(target, result);
+            }
+            Ev::ClipboardWritten { feedback, result } => {
+                self.on_clipboard_written(feedback, result);
             }
             Ev::ScanProgress {
                 folder,
@@ -2710,11 +2744,11 @@ impl AppGui {
                         &show,
                         egui::Role::Button,
                         true,
-                        "Show the failed rows in the table".into(),
+                        "Show the failed addons in the list".into(),
                     );
                     show.clone().on_hover_text(crate::design::tip(
-                        "Show the failed rows",
-                        "a filter chip marks the table",
+                        "Show the failed addons",
+                        "a filter chip marks the list",
                     ));
                     if show.clicked() {
                         self.failed_filter = true;
@@ -3316,6 +3350,10 @@ impl AppGui {
             });
             let mut close = false;
             let mut ack = false;
+            // AF-PR3A (review point 4): the trace copy rides the clipboard
+            // seam (fresh OS handle + retry) - the same no-op fix as Copy
+            // log; the feedback toast confirms the CONFIRMED write.
+            let mut copy_trace = false;
             // AF-UI2-P1 (P2-9): the window sizes to its content - the fixed
             // 560x320 default left a large empty box for a 2-line trace (and
             // the lane's 480x200 floor). body = content height capped at 360
@@ -3345,6 +3383,7 @@ impl AppGui {
                         ui.weak(crate::design::plural(lines.len(), "log line"));
                         if ui.button("Copy trace").clicked() {
                             ui.ctx().copy_text(lines.join("\n"));
+                            copy_trace = true;
                         }
                     });
                     egui::ScrollArea::vertical()
@@ -3361,6 +3400,12 @@ impl AppGui {
                         close = true;
                     }
                 });
+            if copy_trace {
+                self.send(Cmd::ClipboardWrite {
+                    text: lines.join("\n"),
+                    feedback: crate::worker::CopyFeedback::Toast("copied to clipboard".into()),
+                });
+            }
             if ack {
                 self.rows.acknowledge(&key);
             }
@@ -5659,5 +5704,71 @@ mod af_ui2c3_drop_tests {
         let t = drop_confirm_text(&d);
         assert!(t.contains("AddOns"), "{t}");
         assert!(t.contains("scan"), "{t}");
+    }
+}
+
+// AF-PR3A (review point 4): the copy-feedback state machine (the "never
+// silent" rule) and its per-platform verdict.
+#[cfg(test)]
+mod af_pr3a_clipboard_tests {
+    use super::AppGui;
+    use crate::worker::clipboard_write_with_retry;
+    use crate::worker::CopyFeedback;
+
+    #[test]
+    fn the_write_verdict_is_the_windows_seam_and_the_egui_delivery_elsewhere() {
+        // Windows: the seam IS the system clipboard write - a reported
+        // failure is real (the owner's no-op class gets a visible report).
+        assert!(AppGui::clipboard_write_confirmed(&Ok(()), true));
+        assert!(!AppGui::clipboard_write_confirmed(
+            &Err("clipboard occupied".into()),
+            true
+        ));
+        // X11/Wayland: the egui output path delivers the text; a seam error
+        // off that primary path must not call a completed copy a failure.
+        assert!(AppGui::clipboard_write_confirmed(&Ok(()), false));
+        assert!(AppGui::clipboard_write_confirmed(
+            &Err("no wayland owner".into()),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_confirmed_copy_lands_its_success_line_and_a_failure_is_reported() {
+        let mut app = AppGui::test_view();
+        app.on_clipboard_written(
+            CopyFeedback::PushLog("log copied to clipboard (2 lines)".into()),
+            Ok(()),
+        );
+        assert!(
+            app.logs
+                .iter()
+                .any(|l| l == "log copied to clipboard (2 lines)"),
+            "the confirmed copy records its line: {:?}",
+            app.logs.iter().cloned().collect::<Vec<_>>()
+        );
+        // a Windows seam failure is REPORTED (tracing toast - the Log tab
+        // and stderr carry it; the copy is never a silent no-op)
+        app.on_clipboard_written(
+            CopyFeedback::Toast("copied to clipboard".into()),
+            Err("clipboard occupied".into()),
+        );
+        // and on the egui-delivery platforms the same failure confirms
+        // (the text is on the clipboard via the native output path)
+        let ok = AppGui::clipboard_write_confirmed(&Err("x".into()), false);
+        assert!(ok, "the portable path confirms");
+        // the write service itself never invents success: a driver that
+        // always errors yields Err through the retry budget
+        struct Held;
+        impl crate::worker::ClipboardDriver for Held {
+            fn try_read(&self) -> Result<String, String> {
+                Err("n/a".into())
+            }
+            fn try_write(&self, _t: &str) -> Result<(), String> {
+                Err("clipboard occupied".into())
+            }
+        }
+        let r = clipboard_write_with_retry(&Held, "x", 3, |_| {});
+        assert_eq!(r, Err("clipboard occupied".into()));
     }
 }

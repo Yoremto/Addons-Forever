@@ -122,6 +122,29 @@ pub enum Cmd {
     ClipboardRead {
         target: ClipboardTarget,
     },
+    /// AF-PR3A (review point 4): write text to the system clipboard on a
+    /// blocking thread with the same retry budget as reads. The egui
+    /// `copy_text` output path initializes `arboard` ONCE at window creation;
+    /// a Windows clipboard that is momentarily locked at startup leaves it
+    /// permanently disabled, and every later Copy is a silent no-op (the
+    /// owner's Windows test-drive: "copying to clipboard ... doesn't work").
+    /// This command opens the clipboard FRESH on every attempt, and the
+    /// result surfaces through `Ev::ClipboardWritten` - a failed copy is
+    /// reported, never swallowed.
+    ClipboardWrite {
+        text: String,
+        feedback: CopyFeedback,
+    },
+}
+
+/// AF-PR3A (review point 4): what the UI does with a clipboard-write result
+/// (the "never silent" rule: success confirms, failure reports).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CopyFeedback {
+    /// Copy log: on success record this Log-tab line.
+    PushLog(String),
+    /// Copy line / Copy trace: on success show this toast.
+    Toast(String),
 }
 
 /// AF-P3-c spec 1/6: which native dialog to open, and what to do with the
@@ -224,6 +247,10 @@ pub trait ClipboardDriver: Send + Sync + 'static {
     /// One read attempt: `Ok(text)` (possibly empty), `Err(msg)` when the
     /// clipboard is held by another process.
     fn try_read(&self) -> Result<String, String>;
+    /// AF-PR3A (review point 4): one write attempt: `Ok(())` on success,
+    /// `Err(msg)` when the clipboard is held (the Windows "momentarily
+    /// occupied" case the retry budget exists for).
+    fn try_write(&self, text: &str) -> Result<(), String>;
 }
 
 /// AF-P3-c spec 2: the production clipboard driver (`arboard`). The
@@ -235,6 +262,16 @@ impl ClipboardDriver for ArboardClipboard {
     fn try_read(&self) -> Result<String, String> {
         arboard::Clipboard::new()
             .and_then(|mut cb| cb.get_text())
+            .map_err(|e| e.to_string())
+    }
+
+    /// AF-PR3A (review point 4): the per-attempt open+write handshake. A
+    /// fresh `Clipboard::new()` per attempt (not a cached handle) is the
+    /// point - it recovers from a transiently locked clipboard, which the
+    /// egui-internal one-shot `arboard` init cannot.
+    fn try_write(&self, text: &str) -> Result<(), String> {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text.to_owned()))
             .map_err(|e| e.to_string())
     }
 }
@@ -257,6 +294,32 @@ pub fn clipboard_read_with_retry(
     for i in 0..attempts.max(1) {
         match driver.try_read() {
             Ok(text) => return Ok(text),
+            Err(e) => last = e,
+        }
+        if i + 1 < attempts {
+            pause(std::time::Duration::from_millis(CLIPBOARD_RETRY_MS));
+        }
+    }
+    Err(last)
+}
+
+/// AF-PR3A (review point 4): the write sibling of
+/// [`clipboard_read_with_retry`] - a clock-free pure function. The copy
+/// buttons on Windows were silent no-ops because the egui output path opens
+/// the clipboard once at window creation; a transient lock there poisons every
+/// later copy. This opens the clipboard per attempt with the same retry budget,
+/// so a momentary lock recovers and a real failure returns the last error to
+/// be surfaced (never swallowed).
+pub fn clipboard_write_with_retry(
+    driver: &dyn ClipboardDriver,
+    text: &str,
+    attempts: usize,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<(), String> {
+    let mut last = String::from("no clipboard access");
+    for i in 0..attempts.max(1) {
+        match driver.try_write(text) {
+            Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
         if i + 1 < attempts {
@@ -299,6 +362,14 @@ pub enum Ev {
     ClipboardText {
         target: ClipboardTarget,
         result: Result<String, String>,
+    },
+    /// AF-PR3A (review point 4): result of an off-thread clipboard write
+    /// (`Cmd::ClipboardWrite`). `Ok` = the text is on the system clipboard;
+    /// `Err` = every attempt hit the OS clipboard handshake failure (the UI
+    /// reports it, the copy is never a silent no-op).
+    ClipboardWritten {
+        feedback: CopyFeedback,
+        result: Result<(), String>,
     },
     ScanProgress {
         folder: String,
@@ -2709,6 +2780,26 @@ async fn dispatch(
                 let _ = ev.send(Ev::ClipboardText { target, result });
             });
         }
+        Cmd::ClipboardWrite { text, feedback } => {
+            // AF-PR3A (review point 4): the copy half of the clipboard seam,
+            // same blocking-task discipline as the read (the UI thread never
+            // touches arboard). Every attempt opens the clipboard fresh -
+            // the recovery the one-shot egui output path never gets.
+            let driver = w.clipboard.clone();
+            let ev = w.ev.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = clipboard_write_with_retry(
+                    driver.as_ref(),
+                    &text,
+                    CLIPBOARD_ATTEMPTS,
+                    std::thread::sleep,
+                );
+                if result.is_err() {
+                    tracing::warn!("clipboard write failed: {result:?}");
+                }
+                let _ = ev.send(Ev::ClipboardWritten { feedback, result });
+            });
+        }
     }
     d
 }
@@ -4101,8 +4192,8 @@ mod p3c_frame_budget {
     use addons_forever_core::store::AddonState;
 
     use super::{
-        clipboard_read_with_retry, run_inner, ClipboardDriver, Cmd, DialogDriver, DialogOutcome,
-        DialogPurpose, Ev, CLIPBOARD_ATTEMPTS, CLIPBOARD_RETRY_MS,
+        clipboard_read_with_retry, clipboard_write_with_retry, run_inner, ClipboardDriver, Cmd,
+        DialogDriver, DialogOutcome, DialogPurpose, Ev, CLIPBOARD_ATTEMPTS, CLIPBOARD_RETRY_MS,
     };
     use crate::app::{apply_state_patch, filter_addons, AppGui};
 
@@ -4443,6 +4534,9 @@ mod p3c_frame_budget {
                     Ok("text".into())
                 }
             }
+            fn try_write(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
         }
         // fails 3x, succeeds on the 4th try
         let d = Flaky {
@@ -4487,6 +4581,9 @@ mod p3c_frame_budget {
             fn try_read(&self) -> Result<String, String> {
                 Ok("  https://github.com/a/b  ".into())
             }
+            fn try_write(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
         }
         let mut rig = boot_with(1, None, Some(Arc::new(FakeClipboard))).await;
         rig.cmd_tx
@@ -4497,6 +4594,158 @@ mod p3c_frame_budget {
         let (target, result) = next_clip(&mut rig).await;
         assert_eq!(target, ClipboardTarget::DiscoverUrl);
         assert_eq!(result.as_deref(), Ok("  https://github.com/a/b  "));
+    }
+
+    /// AF-PR3A (review point 4): the write retry budget, clock-free (the read
+    /// gate's sibling): a transiently locked clipboard recovers within the
+    /// budget; an exhausted budget reports the LAST error (never swallowed).
+    #[test]
+    fn clipboard_write_retry_budget_recovers_and_reports() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::SeqCst;
+        struct FlakyWrite {
+            fails: usize,
+            writes: AtomicUsize,
+            seen: std::sync::Mutex<Vec<String>>,
+        }
+        impl ClipboardDriver for FlakyWrite {
+            fn try_read(&self) -> Result<String, String> {
+                Err("not used".into())
+            }
+            fn try_write(&self, text: &str) -> Result<(), String> {
+                let n = self.writes.fetch_add(1, SeqCst);
+                self.seen.lock().unwrap().push(text.to_string());
+                if n < self.fails {
+                    Err(format!("held #{n}"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        // fails 3x, succeeds on the 4th try (the Windows "momentarily
+        // occupied" recovery - the silent-no-op class)
+        let d = FlakyWrite {
+            fails: 3,
+            writes: AtomicUsize::new(0),
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut pauses: Vec<Duration> = Vec::new();
+        let r = clipboard_write_with_retry(&d, "log lines", CLIPBOARD_ATTEMPTS, |p| pauses.push(p));
+        assert_eq!(r, Ok(()));
+        assert_eq!(d.writes.load(SeqCst), 4, "3 retries + the success");
+        assert_eq!(pauses.len(), 3, "a pause between the failed attempts");
+        assert!(pauses
+            .iter()
+            .all(|p| *p == Duration::from_millis(CLIPBOARD_RETRY_MS)));
+        assert_eq!(
+            *d.seen.lock().unwrap(),
+            vec!["log lines"; 4],
+            "every attempt carries the full text"
+        );
+        // exhausted budget: the LAST error is returned for the UI to surface
+        let d = FlakyWrite {
+            fails: 99,
+            writes: AtomicUsize::new(0),
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut pauses: Vec<Duration> = Vec::new();
+        let r = clipboard_write_with_retry(&d, "x", CLIPBOARD_ATTEMPTS, |p| pauses.push(p));
+        assert_eq!(r, Err("held #11".into()));
+        assert_eq!(d.writes.load(SeqCst), CLIPBOARD_ATTEMPTS);
+        assert_eq!(
+            pauses.len(),
+            CLIPBOARD_ATTEMPTS - 1,
+            "no sleep after the last try"
+        );
+    }
+
+    /// AF-PR3A (review point 4): the copy-log smoke - a `Cmd::ClipboardWrite`
+    /// round-trips through the REAL command loop (fake driver): the text
+    /// reaches the clipboard seam and the feedback rides the result back to
+    /// the UI. On Windows this is the path that replaces the silent no-op.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_log_smoke_writes_through_the_command_loop() {
+        use super::CopyFeedback;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::SeqCst;
+        struct RecordingClipboard {
+            writes: AtomicUsize,
+            last: std::sync::Mutex<String>,
+        }
+        impl ClipboardDriver for RecordingClipboard {
+            fn try_read(&self) -> Result<String, String> {
+                Err("not used".into())
+            }
+            fn try_write(&self, text: &str) -> Result<(), String> {
+                self.writes.fetch_add(1, SeqCst);
+                *self.last.lock().unwrap() = text.to_string();
+                Ok(())
+            }
+        }
+        let clip = Arc::new(RecordingClipboard {
+            writes: AtomicUsize::new(0),
+            last: std::sync::Mutex::new(String::new()),
+        });
+        let mut rig = boot_with(1, None, Some(clip.clone())).await;
+        let text = "scan done (1 addons)\nlog copied test line".to_string();
+        rig.cmd_tx
+            .send(Cmd::ClipboardWrite {
+                text: text.clone(),
+                feedback: CopyFeedback::PushLog("log copied to clipboard (2 lines)".into()),
+            })
+            .expect("send");
+        let (feedback, result) = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ev::ClipboardWritten { feedback, result } =
+                    rig.ev_rx.recv().await.expect("worker alive")
+                {
+                    return (feedback, result);
+                }
+            }
+        })
+        .await
+        .expect("clipboard write result");
+        assert_eq!(result, Ok(()), "the copy must not be a silent no-op");
+        assert_eq!(
+            feedback,
+            CopyFeedback::PushLog("log copied to clipboard (2 lines)".into())
+        );
+        assert_eq!(clip.writes.load(SeqCst), 1);
+        assert_eq!(*clip.last.lock().unwrap(), text, "the full text arrives");
+        // and a failing clipboard reports (never swallows) through the loop
+        struct Held;
+        impl ClipboardDriver for Held {
+            fn try_read(&self) -> Result<String, String> {
+                Err("n/a".into())
+            }
+            fn try_write(&self, _text: &str) -> Result<(), String> {
+                Err("clipboard occupied".into())
+            }
+        }
+        let mut rig2 = boot_with(1, None, Some(Arc::new(Held))).await;
+        rig2.cmd_tx
+            .send(Cmd::ClipboardWrite {
+                text: "trace".into(),
+                feedback: CopyFeedback::Toast("copied to clipboard".into()),
+            })
+            .expect("send");
+        let (feedback, result) = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Ev::ClipboardWritten { feedback, result } =
+                    rig2.ev_rx.recv().await.expect("worker alive")
+                {
+                    return (feedback, result);
+                }
+            }
+        })
+        .await
+        .expect("clipboard write result");
+        assert_eq!(
+            result,
+            Err("clipboard occupied".into()),
+            "surfaced, not swallowed"
+        );
+        assert_eq!(feedback, CopyFeedback::Toast("copied to clipboard".into()));
     }
 
     /// The BASELINE event emission (chain tip worker.rs:425-431): the FULL

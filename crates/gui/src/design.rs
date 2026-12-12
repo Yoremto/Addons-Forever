@@ -73,6 +73,11 @@ pub mod row {
     pub const COMPACT_BASE_H: f32 = LINE_H + VPAD;
     /// the table header row
     pub const HEADER_BASE_H: f32 = 22.0;
+    /// AF-PR3A (review point 5): the standard top gap the FIRST addon row
+    /// gets below the column-header bar (the screenshot: the first row's
+    /// name painted directly against the header strip). It rides the row's
+    /// height budget (no per-row special casing of the striped rhythm).
+    pub const HEADER_GAP: f32 = 6.0;
     /// the Discover row (name + description + padding)
     pub const DISCOVER_BASE_H: f32 = 44.0;
     /// the reserved bulk-toolbar band (the anti-jump contract)
@@ -134,7 +139,11 @@ pub mod col {
     /// AF-UI2-P1 (P2-3): the window width at/above which the six-verb row
     /// keeps the inline `Remove` (below it the verb collapses into the
     /// `.`-menu so it never clips at the panel edge - the 1360-1600 pt band
-    /// finding)
+    /// finding). AF-PR3A (review point 2): retired as the hide rule - the
+    /// verb now hides only on true cell overflow (see
+    /// `tabs::remove_fits_inline`); the token stays pinned for the fill
+    /// contract's history.
+    #[allow(dead_code)]
     pub const REMOVE_INLINE_MIN_W: f32 = 1700.0;
     /// AF-UI2-P1 (P2-4): the Discover Web button renders the `Web` word down
     /// to this window width; below it the icon-only globe variant takes over
@@ -145,6 +154,11 @@ pub mod col {
     /// headless text-width model (the layout probe): mean char advance of
     /// the table's Small font at scale 1, and the ellipsis glyph width
     pub const CHAR_W_SMALL: f32 = 6.4;
+    /// AF-PR3A (review point 2): the mean char advance of the BUTTON face
+    /// (15.5 pt: the Small model scaled by the face ratio) - the headless
+    /// width of the row-verb buttons in the Remove affordance probe
+    #[cfg_attr(not(test), allow(dead_code))] // read by the af_pr3a Remove sweep
+    pub const CHAR_W_BODY: f32 = 7.6;
     pub const ELLIPSIS_GLYPH_W: f32 = 10.0;
 }
 

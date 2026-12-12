@@ -771,8 +771,8 @@ mod af_ui2c3_widget_tests {
     fn the_tooltip_format_is_the_one_em_dash_pattern() {
         // AFUI-22 (INT-10): `"{what} — {detail}"`, one format
         assert_eq!(
-            crate::design::tip("Stop the background job", "rows keep what resolved"),
-            "Stop the background job \u{2014} rows keep what resolved"
+            crate::design::tip("Stop the background job", "each addon keeps what resolved"),
+            "Stop the background job \u{2014} each addon keeps what resolved"
         );
     }
 }
