@@ -1642,7 +1642,11 @@ impl AppGui {
         let mut cmds: Vec<Cmd> = Vec::new();
         // Uniform control height across the bar (matches the discover toolbar),
         // so buttons, the filter field and the flavor combo share a centerline.
-        ui.style_mut().spacing.interact_size.y = 30.0;
+        // AF-UI2-C1 (R-1): the bar's control budget carries the font scale
+        // (egui zoom grows the glyphs, not the point sizes: at 2.5x a 30 pt
+        // button clipped its own label).
+        let ch = tabs::row_height_at(30.0, self.cfg.ui.scale);
+        ui.style_mut().spacing.interact_size.y = ch;
 
         ui.horizontal(|ui| {
             let scanning = self.scanning;
@@ -1658,7 +1662,7 @@ impl AppGui {
             if ui
                 .add_enabled(
                     gates.scan_enabled,
-                    egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, 30.0)),
+                    egui::Button::new(scan_lbl).min_size(egui::vec2(0.0, ch)),
                 )
                 .on_hover_text(if enriching && !scanning {
                     STARTUP_JOB_TIP.to_string()
@@ -1678,7 +1682,7 @@ impl AppGui {
             if ui
                 .add_enabled(
                     gates.check_enabled,
-                    egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, 30.0)),
+                    egui::Button::new(chk_lbl).min_size(egui::vec2(0.0, ch)),
                 )
                 .on_hover_text(if enriching && !checking {
                     STARTUP_JOB_TIP.to_string()
@@ -1700,7 +1704,7 @@ impl AppGui {
                 // Reserve the cluster's fixed share of the bar (AF-UX3b spec 7):
                 // the Stop button beside it never leaves the panel.
                 ui.add_sized(
-                    [tabs::ENRICH_CLUSTER_W - 60.0, 30.0],
+                    [tabs::ENRICH_CLUSTER_W - 60.0, ch],
                     egui::Label::new(egui::RichText::new(txt).strong()),
                 );
             }
@@ -1716,7 +1720,7 @@ impl AppGui {
                     format!("Installing {}", self.applying.current)
                 };
                 ui.add_sized(
-                    [tabs::ENRICH_CLUSTER_W - 60.0, 30.0],
+                    [tabs::ENRICH_CLUSTER_W - 60.0, ch],
                     egui::Label::new(egui::RichText::new(txt).strong()),
                 )
                 .on_hover_text(hover);
@@ -1733,7 +1737,7 @@ impl AppGui {
             if ui
                 .add_enabled(
                     gates.apply_enabled,
-                    egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)),
+                    egui::Button::new(label).min_size(egui::vec2(0.0, ch)),
                 )
                 .on_hover_text(if applying {
                     "An install batch is already running".to_string()
@@ -1755,7 +1759,7 @@ impl AppGui {
             let clusters = (enriching as i32 + applying as i32) as f32 * tabs::ENRICH_CLUSTER_W;
             let fw = tabs::filter_field_w(ui.available_width() - 100.0 - clusters);
             ui.add_sized(
-                [fw, 30.0],
+                [fw, ch],
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("filter addons...")
                     .margin(egui::Margin::symmetric(8, 8)),

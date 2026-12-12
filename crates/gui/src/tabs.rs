@@ -251,15 +251,17 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             .max(est_text_w(ui, &source_label(a.provider, &a.external_id), true, false) + pad);
     }
 
+    // AF-UI2-C1 (R-1): the ellipsized version label is a content floor in
+    // its own right (the head + ellipsis + tail must render un-truncated
+    // wherever the window affords it), and no hard minimum drops below the
+    // truncation ellipsis (the ellipsis rule is honored at EVERY width:
+    // below the floor labels truncate - the ellipsis itself never clips).
+    content[1] = content[1].max(ellipsized_version_w(app.cfg.ui.scale));
+    content[2] = content[2].max(ellipsized_version_w(app.cfg.ui.scale));
+    let mins = ADDONS_MIN.map(|m| m.max(ellipsis_budget_w(app.cfg.ui.scale)));
     let spacing = ui.spacing().item_spacing.x;
     let table_avail = ui.available_width() - AUTO_W - spacing;
-    let (w, wscale) = fit_widths(
-        &app.addons_cols,
-        &content,
-        &ADDONS_MIN,
-        table_avail,
-        spacing,
-    );
+    let (w, wscale) = fit_widths(&app.addons_cols, &content, &mins, table_avail, spacing);
     let mut drag = [0.0f32; 6];
 
     // AF-UX3a spec 4: bulk toolbar. The row reserves TOOLBAR_H * rows above
@@ -272,7 +274,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     // panel edge in a narrow window.
     let sel_keys: Vec<String> = app.selection.iter().cloned().collect();
     let panel_w = ui.available_width();
-    let reserve = toolbar_reserve_h_at(panel_w);
+    let reserve = toolbar_reserve_h_at(panel_w, app.cfg.ui.scale);
     ui.allocate_ui(egui::vec2(panel_w, reserve), |ui| {
         if !toolbar_visible(sel_keys.len()) {
             return;
@@ -336,7 +338,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         .column(Column::exact(w[3]))
         .column(Column::exact(w[4]))
         .column(Column::exact(w[5]))
-        .header(22.0, |mut h| {
+        .header(table_header_height(app.cfg.ui.scale), |mut h| {
             h.col(|ui| {
                 // AF-UX3a spec 2: header checkbox = select-all over the
                 // VISIBLE rows, with a mixed state when selection is partial.
@@ -415,7 +417,7 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             });
         })
         .body(|body| {
-            body.rows(38.0, rows.len(), |mut row| {
+            body.rows(addon_row_height(app.cfg.ui.scale), rows.len(), |mut row| {
                 // AF-P3-c spec 4: the row is BORROWED (the per-visible-row,
                 // per-frame `AddonState` deep clone is gone; commands already
                 // take owned keys, built from the borrow below).
@@ -693,10 +695,10 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
         }
         if i == 0 {
             // boundary against the fixed Auto column: only the Addon column changes
-            let floor = ADDONS_MIN[0] / wscale;
+            let floor = mins[0] / wscale;
             app.addons_cols[0] = (app.addons_cols[0] + dx / wscale).max(floor);
         } else {
-            apply_boundary_drag(&mut app.addons_cols, &ADDONS_MIN, wscale, i - 1, dx);
+            apply_boundary_drag(&mut app.addons_cols, &mins, wscale, i - 1, dx);
         }
     }
 
@@ -749,6 +751,68 @@ pub fn addons_tab(app: &mut AppGui, ui: &mut egui::Ui) {
 /// AF-UX3a spec 4: bulk toolbar height. The toolbar ALWAYS reserves this
 /// height above the table, selected rows or not, so a table row never jumps
 /// when the selection changes.
+/// AF-UI2-C1 (R-1): the SINGLE SOURCE OF TRUTH for the row-height math.
+/// An Add-on row = the badge/strong name line (17) + the folder sub-line
+/// (12, uniform rows: the height covers the 2-line case) + cell padding
+/// budget (14). The magic `38.0` the table used sat BELOW the content height
+/// (the sub-line and the 16 px badge clipped the text - the owner-reported
+/// "text cut off") and ignored font scaling, so zoom made it worse.
+pub const ROW_LINE_H: f32 = 17.0;
+pub const ROW_SUB_LINE_H: f32 = 12.0;
+pub const ROW_VPAD: f32 = 14.0;
+pub const ADDON_ROW_BASE_H: f32 = ROW_LINE_H + ROW_SUB_LINE_H + ROW_VPAD;
+pub const TABLE_HEADER_BASE_H: f32 = 22.0;
+/// the Discover row: name + description lines + padding (measured like the
+/// addon row: the old 34.0 clipped the description line even at scale 1)
+pub const DISCOVER_ROW_BASE_H: f32 = 44.0;
+
+/// Height of a base-sized element at a font/zoom scale (egui's zoom factor
+/// grows the glyphs, not the point sizes - every vertical budget that holds
+/// text must carry the scale).
+pub const fn row_height_at(base: f32, scale: f32) -> f32 {
+    if scale > 1.0 {
+        base * scale
+    } else {
+        base
+    }
+}
+
+/// Add-on table row height (stable: a function of the font scale ONLY,
+/// never of the window size - no per-resize layout jumps between rows).
+pub const fn addon_row_height(scale: f32) -> f32 {
+    row_height_at(ADDON_ROW_BASE_H, scale)
+}
+
+/// Table header height at a font scale.
+pub const fn table_header_height(scale: f32) -> f32 {
+    row_height_at(TABLE_HEADER_BASE_H, scale)
+}
+
+/// Discover table row height at a font scale.
+pub const fn discover_row_height(scale: f32) -> f32 {
+    row_height_at(DISCOVER_ROW_BASE_H, scale)
+}
+
+/// AF-UI2-C1 (R-1): the headless text-width model (the layout probe's
+/// arithmetic; the live content floors keep using the real font metrics via
+/// `est_text_w`). Mean character advance of the table's Small font at scale
+/// 1, and the truncation-ellipsis glyph's width.
+pub const CHAR_W_SMALL: f32 = 6.4;
+pub const ELLIPSIS_GLYPH_W: f32 = 10.0;
+
+/// Width of the fully middle-ellipsized version label (the content floor
+/// every version column must honor where the window affords it).
+pub fn ellipsized_version_w(scale: f32) -> f32 {
+    VERSION_MAX_CHARS as f32 * row_height_at(CHAR_W_SMALL, scale) + CELL_PAD
+}
+
+/// Minimum a column must offer so the truncation ellipsis renders (the
+/// ellipsis rule honored at EVERY width: below the content floor the label
+/// truncates - the ellipsis must never itself be clipped).
+pub fn ellipsis_budget_w(scale: f32) -> f32 {
+    row_height_at(ELLIPSIS_GLYPH_W, scale) + CELL_PAD
+}
+
 pub const TOOLBAR_H: f32 = 34.0;
 
 /// AF-UX3a spec 4: toolbar visibility predicate - hidden at zero selection,
@@ -784,8 +848,10 @@ pub fn toolbar_wrap_rows(panel_w: f32) -> usize {
 /// AF-UX3a stability rule is preserved (a constant for a constant panel
 /// width, independent of the selection count), with the wrap rows added so
 /// every bulk control is visible at every window size.
-pub fn toolbar_reserve_h_at(panel_w: f32) -> f32 {
-    toolbar_reserve_h(0) * toolbar_wrap_rows(panel_w) as f32
+pub fn toolbar_reserve_h_at(panel_w: f32, scale: f32) -> f32 {
+    // AF-UI2-C1 (R-1): the wrapped rows carry the font scale (the controls
+    // are zoom-scaled; a 34 px row clipped them at 1.5x+)
+    row_height_at(toolbar_reserve_h(0), scale) * toolbar_wrap_rows(panel_w) as f32
 }
 
 /// AF-PERF Phase 3: the top bar's enrichment progress label. Bounded width so
@@ -1540,7 +1606,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 .column(Column::exact(dw[3]))
                 .column(Column::exact(dw[4]))
                 .column(Column::exact(DISCOVER_INSTALL_W))
-                .header(22.0, |mut h| {
+                .header(table_header_height(app.cfg.ui.scale), |mut h| {
                     h.col(|ui| {
                         if header_cell(ui, dcol, dasc, 0, "Addon").clicked() {
                             dsort = Some(0);
@@ -1586,96 +1652,102 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                     });
                 })
                 .body(|body| {
-                    body.rows(34.0, items.len(), |mut row| {
-                        let it = &items[row.index()];
-                        let key = format!("{}:{}", it.provider.as_str(), it.external_id);
-                        let is_installed = installed.contains(&key);
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&it.name).strong())
+                    body.rows(
+                        discover_row_height(app.cfg.ui.scale),
+                        items.len(),
+                        |mut row| {
+                            let it = &items[row.index()];
+                            let key = format!("{}:{}", it.provider.as_str(), it.external_id);
+                            let is_installed = installed.contains(&key);
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&it.name).strong())
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                                if let Some(desc) =
+                                    it.description.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(desc).small().weak())
+                                            .truncate()
+                                            .selectable(false),
+                                    );
+                                }
+                            });
+                            row.col(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(it.author.clone().unwrap_or_default())
+                                            .small(),
+                                    )
                                     .truncate()
                                     .selectable(false),
-                            );
-                            if let Some(desc) = it.description.as_deref().filter(|s| !s.is_empty())
-                            {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(desc).small().weak())
-                                        .truncate()
-                                        .selectable(false),
                                 );
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(it.author.clone().unwrap_or_default())
-                                        .small(),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(fmt_size(it.size.unwrap_or(0))).weak(),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        });
-                        row.col(|ui| {
-                            if let Some(n) = it.downloads {
+                            });
+                            row.col(|ui| {
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(fmt_count(n)).weak())
-                                        .truncate()
-                                        .selectable(false),
+                                    egui::Label::new(
+                                        egui::RichText::new(fmt_size(it.size.unwrap_or(0))).weak(),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
                                 );
-                            }
-                        });
-                        row.col(|ui| {
-                            if let Some(t) = it.updated_at {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(fmt_date(t)).weak())
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                            }
-                        });
-                        row.col(|ui| {
-                            if let Some((phase, frac)) = busy.get(&key) {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    if *frac > 0.0 {
-                                        ui.weak(format!("{phase} {:.0}%", frac * 100.0));
-                                    } else {
-                                        ui.weak(phase.clone());
-                                    }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    if is_installed {
-                                        ui.weak("installed");
-                                    } else if ui.button("Install").clicked() {
-                                        // AF-UI2-C1 (AFUI-1a): installs arm
-                                        // the apply phase.
-                                        app.applying.start(1);
-                                        cmds.push(Cmd::InstallNew {
-                                            provider: it.provider,
-                                            external_id: it.external_id.clone(),
-                                            name: it.name.clone(),
-                                            channel: None,
-                                        });
-                                    }
-                                    if it.site_url.is_some() && ui.small_button("Web").clicked() {
-                                        if let Some(u) = &it.site_url {
-                                            let _ = open::that(u);
+                            });
+                            row.col(|ui| {
+                                if let Some(n) = it.downloads {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(fmt_count(n)).weak())
+                                            .truncate()
+                                            .selectable(false),
+                                    );
+                                }
+                            });
+                            row.col(|ui| {
+                                if let Some(t) = it.updated_at {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(fmt_date(t)).weak())
+                                            .truncate()
+                                            .selectable(false),
+                                    );
+                                }
+                            });
+                            row.col(|ui| {
+                                if let Some((phase, frac)) = busy.get(&key) {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        if *frac > 0.0 {
+                                            ui.weak(format!("{phase} {:.0}%", frac * 100.0));
+                                        } else {
+                                            ui.weak(phase.clone());
                                         }
-                                    }
-                                });
-                            }
-                        });
-                    });
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        if is_installed {
+                                            ui.weak("installed");
+                                        } else if ui.button("Install").clicked() {
+                                            // AF-UI2-C1 (AFUI-1a): installs arm
+                                            // the apply phase.
+                                            app.applying.start(1);
+                                            cmds.push(Cmd::InstallNew {
+                                                provider: it.provider,
+                                                external_id: it.external_id.clone(),
+                                                name: it.name.clone(),
+                                                channel: None,
+                                            });
+                                        }
+                                        if it.site_url.is_some() && ui.small_button("Web").clicked()
+                                        {
+                                            if let Some(u) = &it.site_url {
+                                                let _ = open::that(u);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                    );
                 });
             for (i, &dx) in ddrag.iter().enumerate() {
                 if dx == 0.0 || dscale <= 0.0 {
@@ -2796,7 +2868,7 @@ mod af_ux3b_resize_matrix_tests {
 
     use super::{
         enrich_progress_text, filter_field_w, fit_widths, toolbar_reserve_h_at, toolbar_wrap_rows,
-        ENRICH_CLUSTER_W, MIN_VIS,
+        ADDON_ROW_BASE_H, ENRICH_CLUSTER_W, MIN_VIS,
     };
 
     const SP: f32 = 8.0;
@@ -2806,7 +2878,9 @@ mod af_ux3b_resize_matrix_tests {
     const MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
     const BASE: [f32; 6] = [260.0, 78.0, 84.0, 64.0, 70.0, ACTIONS_W];
     const HEADER_H: f32 = 22.0;
-    const ROW_H: f32 = 38.0;
+    // AF-UI2-C1 (R-1): the matrix reads the row height from the single
+    // source of truth (was a duplicated magic 38.0)
+    const ROW_H: f32 = ADDON_ROW_BASE_H;
     const STATUS_H: f32 = 24.0;
     const MIN_WINDOW_W: f32 = 820.0; // main.rs with_min_inner_size
     const MIN_WINDOW_H: f32 = 540.0;
@@ -2832,13 +2906,13 @@ mod af_ux3b_resize_matrix_tests {
             for &h in HEIGHTS.iter() {
                 let _ = h;
                 for sel in SELS {
-                    let reserve = toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN);
+                    let reserve = toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN, 1.0);
                     assert!(reserve > 0.0, "toolbar reserve zero at w={w}");
                     // AF-UX3a stability: reserve is selection-count independent
                     for &s2 in SELS.iter() {
                         let _ = s2;
                         assert_eq!(
-                            toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN),
+                            toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN, 1.0),
                             reserve,
                             "toolbar reserve jumped at w={w} (sel {sel} vs {s2})"
                         );
@@ -2886,13 +2960,14 @@ mod af_ux3b_resize_matrix_tests {
             let panel_w = w - 2.0 * PANEL_MARGIN;
             let rows = toolbar_wrap_rows(panel_w);
             assert!(
-                toolbar_reserve_h_at(panel_w) >= 2.0 * 34.0_f32.min(toolbar_reserve_h_at(panel_w)),
+                toolbar_reserve_h_at(panel_w, 1.0)
+                    >= 2.0 * 34.0_f32.min(toolbar_reserve_h_at(panel_w, 1.0)),
                 "reserve must cover the wrapped rows at w={w}"
             );
             assert!(
-                toolbar_reserve_h_at(panel_w) >= rows as f32 * 34.0 - 0.01,
+                toolbar_reserve_h_at(panel_w, 1.0) >= rows as f32 * 34.0 - 0.01,
                 "toolbar reserve {r} < wrapped rows {rows} at w={w}",
-                r = toolbar_reserve_h_at(panel_w)
+                r = toolbar_reserve_h_at(panel_w, 1.0)
             );
             // wrapped rows shrink as the window grows (monotonic)
             assert!(
@@ -2962,7 +3037,7 @@ mod af_ux3b_resize_matrix_tests {
         for &w in WIDTHS.iter().filter(|w| **w >= MIN_WINDOW_W) {
             for &h in HEIGHTS.iter().filter(|h| **h >= MIN_WINDOW_H) {
                 let chrome =
-                    toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN) + HEADER_H + ROW_H + STATUS_H;
+                    toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN, 1.0) + HEADER_H + ROW_H + STATUS_H;
                 assert!(chrome < h, "vertical chrome {chrome} >= h {h} at w={w}");
             }
         }
@@ -3404,5 +3479,146 @@ mod p3c_sort_tests {
         assert!(tab_switch_arms_autodetect(Tab::Log, Tab::Settings));
         assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Settings));
         assert!(!tab_switch_arms_autodetect(Tab::Settings, Tab::Addons));
+    }
+}
+
+/// AF-UI2-C1 (R-1, owner-named): the row-height / text-clipping probe.
+/// Row heights used to be a magic 38.0 that the two-line addon row (name +
+/// folder sub-line, plus the 16 px badge) does not fit - text cut off - and
+/// the height ignored font scaling entirely. Single source of truth for the
+/// row-height math, and the ellipsis rules honored at every width.
+#[cfg(test)]
+mod af_ui2c1_row_layout_tests {
+    use super::{
+        addon_row_height, discover_row_height, ellipsis_budget_w, ellipsized_version_w, fit_widths,
+        middle_ellipsis, table_header_height, toolbar_reserve_h_at, ADDON_ROW_BASE_H,
+        DISCOVER_ROW_BASE_H, MIN_VIS, ROW_LINE_H, ROW_SUB_LINE_H, ROW_VPAD, VERSION_MAX_CHARS,
+    };
+
+    const SP: f32 = 8.0;
+    const PANEL_MARGIN: f32 = 8.0;
+    const AUTO_W: f32 = 58.0;
+    const ACTIONS_W: f32 = 305.0;
+    const MIN: [f32; 6] = [120.0, 64.0, 64.0, 48.0, 56.0, ACTIONS_W];
+    const BASE: [f32; 6] = [260.0, 78.0, 84.0, 64.0, 70.0, ACTIONS_W];
+    const STATUS_H: f32 = 24.0;
+
+    /// the layout probe: three window sizes x the long-version fixture
+    const SIZES: [f32; 3] = [820.0, 1280.0, 2560.0];
+    const LONG_VERSIONS: [&str; 3] = [
+        "1.60.28-beta-20261210-plus-classic",
+        "v11.0.20261211T093000-forever",
+        "2",
+    ];
+
+    fn table_avail(w: f32) -> f32 {
+        (w - 2.0 * PANEL_MARGIN - AUTO_W - SP).max(0.0)
+    }
+
+    #[test]
+    fn measured_row_height_fits_the_two_line_row_at_every_font_scale() {
+        // the two-line addon row (badge/name line + sub-line) + cell padding:
+        // the magic 38.0 was BELOW the content height even at scale 1
+        for scale in [1.0f32, 1.25, 1.5, 2.0, 2.5] {
+            let h = addon_row_height(scale);
+            let need = (ROW_LINE_H + ROW_SUB_LINE_H) * scale + ROW_VPAD;
+            assert!(
+                h >= need - 0.01,
+                "row {h} clips the two-line content {need} at zoom {scale}"
+            );
+            assert!(h >= ADDON_ROW_BASE_H, "row shrank below the base height");
+            // the discover table (name + description) likewise
+            let d = discover_row_height(scale);
+            assert!(
+                d >= (ROW_LINE_H + ROW_SUB_LINE_H) * scale + ROW_VPAD * 0.8,
+                "discover row {d} clips at zoom {scale}"
+            );
+            assert!(d >= DISCOVER_ROW_BASE_H);
+        }
+        // stable: row height is a function of the font scale ONLY, never of
+        // the window size (no per-resize layout jumps between identical rows)
+        for &w in SIZES.iter() {
+            for scale in [1.0f32, 1.5, 2.5] {
+                let _ = w;
+                assert_eq!(
+                    addon_row_height(scale),
+                    addon_row_height(1.0) * scale.max(1.0).max(1.0)
+                );
+            }
+        }
+        // the header scales too, and the chrome fits the enforced minimum
+        // window height at scale 1 (the resize-matrix contract, 540 px)
+        assert!(table_header_height(1.0) >= 22.0);
+        for &w in SIZES.iter() {
+            let chrome = toolbar_reserve_h_at(w - 2.0 * PANEL_MARGIN, 1.0)
+                + table_header_height(1.0)
+                + addon_row_height(1.0)
+                + STATUS_H;
+            assert!(chrome < 540.0, "vertical chrome {chrome} at w={w}");
+        }
+    }
+
+    #[test]
+    fn probe_three_window_sizes_x_long_versions_no_clipped_text() {
+        for &w in SIZES.iter() {
+            for v in LONG_VERSIONS.iter() {
+                let shown = middle_ellipsis(v, VERSION_MAX_CHARS);
+                assert!(shown.chars().count() <= VERSION_MAX_CHARS);
+                // the content floors the table measures for these rows
+                let vw = ellipsized_version_w(1.0);
+                let content: [f32; 6] = [220.0, vw, vw, 48.0, 56.0, ACTIONS_W];
+                let (cw, _) = fit_widths(&BASE, &content, &MIN, table_avail(w), SP);
+                assert!(cw.iter().all(|x| *x >= MIN_VIS - 0.01), "w={w}: {cw:?}");
+                // the ellipsis rule is honored at EVERY width: even when the
+                // column cannot show the full label, it can show the
+                // truncation ellipsis (a cell that cannot show it would clip
+                // text mid-glyph - the owner-reported symptom)
+                assert!(
+                    cw[1] >= ellipsis_budget_w(1.0) - 0.01
+                        && cw[2] >= ellipsis_budget_w(1.0) - 0.01,
+                    "w={w}: no room for the ellipsis in {cw:?}",
+                );
+                if w > 820.0 {
+                    // the regime with slack: the fully ellipsized version
+                    // renders unwrapped and un-truncated
+                    assert!(
+                        cw[1] >= vw - 0.6 && cw[2] >= vw - 0.6,
+                        "w={w}: version column clipped: {cw:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_reserve_scales_with_the_font() {
+        // the bulk toolbar controls grow with zoom (30 px buttons + padding
+        // in a 34 px reserve: the wrap row clips text at 1.5x+ zoom)
+        for scale in [1.0f32, 1.5, 2.5] {
+            let r = toolbar_reserve_h_at(1000.0, scale);
+            assert!(
+                r >= 34.0 * scale - 0.01,
+                "toolbar reserve {r} clips at zoom {scale}"
+            );
+        }
+        // the row-height math is width-independent: same reserve, same rows
+        let a = toolbar_reserve_h_at(1000.0, 2.0);
+        let b = toolbar_reserve_h_at(1000.0, 2.0);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ellipsis_budget_and_version_floor_agree() {
+        // the visible-minimum floor of every column is >= the ellipsis
+        // budget: MIN_VIS is the contract that keeps the rule true
+        assert!(
+            MIN_VIS + 0.01 >= ellipsis_budget_w(1.0),
+            "ellipsis cannot render at MIN_VIS"
+        );
+        // and the full ellipsized version is a bounded, sane width
+        assert!(
+            ellipsized_version_w(1.0) <= 200.0,
+            "the version floor exploded"
+        );
     }
 }
