@@ -154,6 +154,21 @@ pub fn danger_button(
     .min_size(egui::vec2(0.0, min_h))
 }
 
+/// Native input, focus and response. The caller supplies the specific
+/// accessible name (close dialog, clear filter, dismiss report, etc.).
+pub fn dismiss_control(ui: &mut egui::Ui, side: f32) -> egui::Response {
+    let size = egui::vec2(side, side);
+    let response = ui.add(egui::Button::new("").min_size(size));
+    let c = response.rect.center();
+    let d = side * 0.18;
+    let stroke = egui::Stroke::new(1.7, ui.visuals().text_color());
+    for x in [-d, d] {
+        let v = egui::vec2(x, d);
+        ui.painter().line_segment([c - v, c + v], stroke);
+    }
+    response
+}
+
 /// AF-UI2-P1 (P1-3): the ONE title language. Changelog/Trace (Windows) carry
 /// the title bar + X; the four confirms (Modals) used to carry nothing, so
 /// dialogs and windows were two visual languages of title. The row every
@@ -173,7 +188,7 @@ pub fn modal_title_row(ui: &mut egui::Ui, title: &str) -> bool {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).size(title_pt).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let x = ui.small_button("\u{2715}");
+            let x = dismiss_control(ui, crate::design::col::BANNER_DISMISS_W);
             set_a11y_label(&x, egui::Role::Button, true, format!("Close {title}"));
             x.clone()
                 .on_hover_text(crate::design::tip("Close", "dismiss, nothing happens"));
@@ -377,7 +392,7 @@ fn addons_tab_inner(
         });
         let _ = ui.horizontal(|ui| {
             ui.strong(format!("Showing: {} failed", rows.len()));
-            let x = ui.small_button("\u{2715}");
+            let x = dismiss_control(ui, crate::design::col::BANNER_DISMISS_W);
             set_a11y_label(
                 &x,
                 egui::Role::Button,
@@ -3787,7 +3802,7 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     if let Some(m) = app.settings_msg.clone() {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(m).weak());
-            let dismiss = ui.small_button("✕");
+            let dismiss = dismiss_control(ui, crate::design::col::BANNER_DISMISS_W);
             // AF-P3-b spec 3: glyph-only button -> explicit a11y name.
             // AF-UI2-C3 (A-12): named - the paste-note cross shared "Dismiss"
             set_a11y_label(
