@@ -3447,6 +3447,7 @@ impl AppGui {
                 self.changelog = None;
             } else if self.trace_view.is_some() {
                 self.trace_view = None;
+                self.restore_modal_focus(ctx);
             }
         }
         if let Some(cl) = &mut self.changelog {
@@ -3564,6 +3565,7 @@ impl AppGui {
             }
             if close {
                 self.trace_view = None;
+                self.restore_modal_focus(ctx);
             }
         }
     }

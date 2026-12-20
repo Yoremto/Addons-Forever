@@ -3372,59 +3372,74 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
     let mut save_form: Option<AppConfig> = None;
     let cfg_snapshot = app.cfg.clone();
 
-    // AF-UI2-P1 (P1-4): the pinned action bar (Panel::bottom, inside the
-    // tab, above the global status bar): the Save row used to live at the
-    // bottom of the scroll content - off-screen at 1080x760 AND at 820/200 %
-    // while the yellow warning said `press Save settings below`. The bar
-    // carries `[ Save settings ]` (the AFUI-8 primary) + `[ Revert ]`
-    // (outline), right-aligned; the left side the dirty state (weak). The
-    // scroll area below fills panel-minus-bar. The yellow `NOT SAVED`
-    // warning stays in the content.
+    // AF-UI2-P1 (P1-4) / ARC-140: the pinned action bar, manually laid out
+    // at the bottom of the tab's available rect (NOT a nested Panel::bottom -
+    // a panel nested inside the shell's CentralPanel does not reliably shrink
+    // the available rect for the ScrollArea that follows it, so the scroll
+    // content ran behind the bar and the Portable setup card's bottom was
+    // clipped at the save strip). The bar carries `[ Save settings ]`
+    // (the AFUI-8 primary) + `[ Revert ]` (outline), right-aligned; the left
+    // side the dirty state (weak). The scroll area fills panel-minus-bar.
     //
-    // The bar renders FIRST (panels reserve their edge before the central
-    // area); its dirty state reads the form at the top of the frame - the
-    // per-field writes land as the scroll area renders, one frame of lag
-    // (the pattern every live form in the tab layer uses); the click
-    // actions run on the FINAL form, below.
+    // The bar renders FIRST in its own child UI; its dirty state reads the
+    // form at the top of the frame - the per-field writes land as the scroll
+    // area renders, one frame of lag (the pattern every live form in the tab
+    // layer uses); the click actions run on the FINAL form, below.
     let dirty_n = settings_dirty_count(&form, &cfg_snapshot);
     let dark = ui.visuals().dark_mode;
     let mut save_now = false;
     let mut revert_now = false;
-    egui::Panel::bottom("settings-actions").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.weak(dirty_state_text(dirty_n));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add(primary_button("Save settings", DIALOG_ACTION_MIN_H, dark));
-                set_a11y_label(
-                    &save,
-                    egui::Role::Button,
-                    true,
-                    "Save settings - writes addons-forever.ini".into(),
-                );
-                save.clone().on_hover_text(crate::design::tip(
-                    "Save settings",
-                    "the whole config applies on Save",
-                ));
-                if save.clicked() {
-                    save_now = true;
-                }
-                let revert = ui.add(
-                    egui::Button::new("Revert").min_size(egui::vec2(0.0, DIALOG_ACTION_MIN_H)),
-                );
-                set_a11y_label(&revert, egui::Role::Button, true, "Revert".into());
-                revert
-                    .clone()
-                    .on_hover_text(crate::design::tip("Revert", "back to the last saved"));
-                if revert.clicked() {
-                    revert_now = true;
-                }
-            });
+
+    // Manually split the available rect: the action bar reserves the bottom
+    // strip, the scroll area gets everything above it.
+    let tab_rect = ui.available_rect_before_wrap();
+    // The bar height: the action buttons' floor plus vertical breathing room
+    // (the bar's horizontal layout centers the buttons vertically).
+    let bar_h = DIALOG_ACTION_MIN_H + 16.0;
+    let bar_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(tab_rect.min.x, tab_rect.max.y - bar_h),
+        tab_rect.max,
+    );
+    let content_rect = egui::Rect::from_min_max(
+        tab_rect.min,
+        egui::Pos2::new(tab_rect.max.x, bar_rect.min.y),
+    );
+
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+    bar_ui.horizontal(|ui| {
+        ui.weak(dirty_state_text(dirty_n));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let save = ui.add(primary_button("Save settings", DIALOG_ACTION_MIN_H, dark));
+            set_a11y_label(
+                &save,
+                egui::Role::Button,
+                true,
+                "Save settings - writes addons-forever.ini".into(),
+            );
+            save.clone().on_hover_text(crate::design::tip(
+                "Save settings",
+                "the whole config applies on Save",
+            ));
+            if save.clicked() {
+                save_now = true;
+            }
+            let revert = ui.add(
+                egui::Button::new("Revert").min_size(egui::vec2(0.0, DIALOG_ACTION_MIN_H)),
+            );
+            set_a11y_label(&revert, egui::Role::Button, true, "Revert".into());
+            revert
+                .clone()
+                .on_hover_text(crate::design::tip("Revert", "back to the last saved"));
+            if revert.clicked() {
+                revert_now = true;
+            }
         });
     });
 
+    let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show(&mut content_ui, |ui| {
         ui.group(|ui| {
             ui.heading("WoW client");
             egui::Grid::new("set-paths").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -6721,20 +6736,23 @@ mod af_ui2p1_settings_bar_tests {
 
     #[test]
     fn the_save_row_is_pinned_above_the_status_bar() {
-        // the bar is a Panel::bottom inside the tab, rendered BEFORE the
-        // scroll area (the reserve-before-content order egui requires);
-        // the Save verb is the AFUI-8 primary at the 28 pt floor
+        // ARC-140: the bar is a manually-laid-out child UI at the bottom of
+        // the tab's available rect (NOT a nested Panel::bottom - a panel
+        // nested inside the shell's CentralPanel does not reliably shrink
+        // the available rect for the ScrollArea that follows it). The bar
+        // renders BEFORE the scroll area; the Save verb is the AFUI-8
+        // primary at the 28 pt floor.
         let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
             .expect("source");
         let bar = src
-            .find("Panel::bottom(\"settings-actions\")")
-            .expect("the pinned bar (P1-4)");
+            .find("let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));")
+            .expect("the pinned bar (ARC-140)");
         let scroll = src
-            .find(".auto_shrink([false, false])")
+            .find("let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));")
             .expect("the settings scroll area");
         assert!(
             bar < scroll,
-            "the bar reserves its edge before the scroll area"
+            "the bar reserves its rect before the scroll area"
         );
         assert!(
             src.contains("primary_button(\"Save settings\""),
@@ -6768,7 +6786,9 @@ mod af_ui2p1_settings_bar_tests {
         // restores the snapshot: the deferred pattern, pinned at the site
         let src = std::fs::read_to_string(format!("{}/src/tabs.rs", env!("CARGO_MANIFEST_DIR")))
             .expect("source");
-        let bar = src.find("Panel::bottom(\"settings-actions\")").unwrap();
+        let bar = src
+            .find("let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));")
+            .unwrap();
         let tail = &src[bar..];
         assert!(tail.contains("Cmd::SaveConfig(Box::new(form.clone()))"));
         assert!(tail.contains("form = (*cfg_snapshot).clone()"), "Revert");
