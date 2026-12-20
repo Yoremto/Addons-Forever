@@ -3423,9 +3423,8 @@ pub fn settings_tab(app: &mut AppGui, ui: &mut egui::Ui) {
             if save.clicked() {
                 save_now = true;
             }
-            let revert = ui.add(
-                egui::Button::new("Revert").min_size(egui::vec2(0.0, DIALOG_ACTION_MIN_H)),
-            );
+            let revert =
+                ui.add(egui::Button::new("Revert").min_size(egui::vec2(0.0, DIALOG_ACTION_MIN_H)));
             set_a11y_label(&revert, egui::Role::Button, true, "Revert".into());
             revert
                 .clone()
@@ -6748,7 +6747,9 @@ mod af_ui2p1_settings_bar_tests {
             .find("let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));")
             .expect("the pinned bar (ARC-140)");
         let scroll = src
-            .find("let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));")
+            .find(
+                "let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));",
+            )
             .expect("the settings scroll area");
         assert!(
             bar < scroll,
