@@ -5553,6 +5553,7 @@ impl eframe::App for AppGui {
             self.body_ui(ui);
         });
         self.chrome_over(ui, body);
+        crate::chrome::window_drag(ui.ctx(), ui.ctx().viewport_rect());
     }
 }
 

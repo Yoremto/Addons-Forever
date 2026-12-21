@@ -450,6 +450,31 @@ fn row_line(ui: &mut egui::Ui, skinned: bool, paint: impl FnOnce(&mut egui::Ui))
     }
 }
 
+/// Keep a two-line result label centered against the row's icon lane. The
+/// classic theme keeps its original vertical layout; the skinned theme gives
+/// the text the full row height and centers the stack on the main axis.
+fn row_text_column(
+    ui: &mut egui::Ui,
+    cell: egui::Rect,
+    skinned: bool,
+    paint: impl FnOnce(&mut egui::Ui),
+) {
+    if !skinned {
+        let _ = ui.vertical(paint);
+        return;
+    }
+    let bounds = egui::Rect::from_min_size(
+        egui::pos2(ui.cursor().min.x, cell.min.y),
+        egui::vec2(ui.available_width(), cell.height()),
+    );
+    let mut layout = egui::Layout::top_down(egui::Align::LEFT);
+    layout.main_align = egui::Align::Center;
+    let _ = ui.scope_builder(
+        egui::UiBuilder::new().max_rect(bounds).layout(layout),
+        paint,
+    );
+}
+
 fn addons_tab_inner(
     app: &mut AppGui,
     ui: &mut egui::Ui,
@@ -3990,7 +4015,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                                         }
                                         ui.add_space(lane_w);
                                     }
-                                    ui.vertical(|ui| {
+                                    row_text_column(ui, cell, skin, |ui| {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&it.name).strong(),

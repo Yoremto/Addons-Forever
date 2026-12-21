@@ -243,6 +243,56 @@ pub fn drag_area(ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
+/// Whether a drag originated in decorative window space rather than on a
+/// control. The rectangles come from egui's previous completed pass, so this
+/// also works for widgets painted later in the current pass.
+fn drag_origin_is_free(viewport: Rect, origin: Pos2, interactive: &[Rect]) -> bool {
+    viewport.contains(origin) && !interactive.iter().any(|rect| rect.contains(origin))
+}
+
+/// Start a window drag from anywhere that is not an interactive widget.
+///
+/// egui's normal drag widgets are deliberately used for the caption and resize
+/// edges. For the rest of the window, use the pointer's original press position
+/// instead of its current position: moving onto a button during a drag must not
+/// change the decision. The temporary flag makes sure StartDrag is sent once
+/// per press, not once per frame while the pointer remains down.
+pub fn window_drag(ctx: &egui::Context, viewport: Rect) {
+    if ctx.any_popup_open() {
+        return;
+    }
+    let (primary_down, primary_pressed, dragging, origin) = ctx.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.is_decidedly_dragging(),
+            i.pointer.press_origin(),
+        )
+    });
+    let state_id = Id::NULL.with("af-window-drag-active");
+    if primary_pressed || !primary_down {
+        ctx.data_mut(|data| data.insert_temp(state_id, false));
+        return;
+    }
+    if !dragging {
+        return;
+    }
+    if ctx
+        .data(|data| data.get_temp::<bool>(state_id))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Some(origin) = origin else {
+        return;
+    };
+    if !drag_origin_is_free(viewport, origin, &ctx.interactive_rects_last_pass()) {
+        return;
+    }
+    ctx.data_mut(|data| data.insert_temp(state_id, true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+}
+
 /// The resize edges around `body`: a thin band straddling each edge (it
 /// reaches into the margin, and inside the body when there is none) plus
 /// larger corner squares. Added last so they win over the widgets beneath.
@@ -340,6 +390,44 @@ fn cursor_for(d: ResizeDirection) -> CursorIcon {
 mod tests {
     use super::*;
 
+    fn drag_started_from(origin: Pos2) -> bool {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let button = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(40.0));
+        for frame in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(viewport),
+                time: Some(1_000.0 + frame as f64 * 0.1),
+                ..Default::default()
+            };
+            match frame {
+                0 => raw.events.push(egui::Event::PointerMoved(origin)),
+                1 => raw.events.push(egui::Event::PointerButton {
+                    pos: origin,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }),
+                _ => raw
+                    .events
+                    .push(egui::Event::PointerMoved(origin + Vec2::new(30.0, 0.0))),
+            }
+            let out = ctx.run_ui(raw, |ui| {
+                ui.interact(button, Id::unique("af-test-button"), Sense::click());
+                window_drag(ui.ctx(), viewport);
+            });
+            out.drop_without_applying_deltas();
+        }
+        ctx.data(|data| data.get_temp::<bool>(Id::NULL.with("af-window-drag-active")))
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn pointer_drag_uses_the_original_origin() {
+        assert!(drag_started_from(Pos2::new(300.0, 300.0)));
+        assert!(!drag_started_from(Pos2::new(120.0, 120.0)));
+    }
+
     #[test]
     fn no_margin_without_the_skin_or_when_filling_the_screen() {
         let v = Vec2::new(1440.0, 1040.0);
@@ -407,6 +495,28 @@ mod tests {
                 o.name
             );
         }
+    }
+
+    #[test]
+    fn window_drag_only_starts_on_decorative_space() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let button = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(40.0));
+        let interactive = [button];
+        assert!(drag_origin_is_free(
+            viewport,
+            Pos2::new(300.0, 300.0),
+            &interactive
+        ));
+        assert!(!drag_origin_is_free(
+            viewport,
+            Pos2::new(120.0, 120.0),
+            &interactive
+        ));
+        assert!(!drag_origin_is_free(
+            viewport,
+            Pos2::new(900.0, 300.0),
+            &interactive
+        ));
     }
 
     #[test]
