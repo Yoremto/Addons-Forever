@@ -6,12 +6,13 @@ that weakens it is a bug.
 
 ## Network traffic
 
-The app contacts an addon provider's public API only for actions you asked for:
-scanning (identifying your installed addons), search, update checks, downloads,
-dependency lookups, and app self-update checks. Offline mode (`[network] offline`,
-a Settings checkbox) is a hard boundary: with it on, no code path makes a request,
-and the app works from its local cache. There is no first-party server for this
-project, not even a website.
+The app contacts addon providers for actions you asked for: scanning
+(identifying your installed addons), search, update checks, downloads,
+dependency lookups, and app self-update checks. With **Load project icons
+online** enabled (the default), it also fetches thumbnails for visible projects.
+Offline mode (`[network] offline`, a Settings checkbox) is a hard boundary: with
+it on, no code path makes a request, and the app works from its local cache.
+There is no first-party server for this project, not even a website.
 
 The HTTP layer enforces a domain allowlist. A request to any host outside this list
 is refused before it leaves the process:
@@ -26,14 +27,15 @@ is refused before it leaves the process:
 | `addons.wago.io` | Reserved: the Wago API key (`[network] wago_api_key`) is stored for a future Wago provider. No Wago provider module ships yet, so the app makes no request to this host and the key is never sent. |
 | hosts of zip URLs you add yourself | `zip URL` installs: the URL you type authorizes exactly that host |
 
-### Project icons (opt-in, off by default)
+### Project icons (on by default, opt-out)
 
-Addons can show their own thumbnail artwork. Installed addons can display the
-image their own files declare, with no network activity, whether or not this
-setting is on. Provider thumbnails in My Addons and Discover share one opt-in, `[network] load_project_icons` (a Settings checkbox,
-**off by default**). When you turn it on (and are not in Offline mode) the app
-fetches one small image per project you can see, only from a distinct
-image-only allowlist, separate from the provider API hosts above:
+Installed addons can display the image their own files declare, with no network
+activity, whether or not this setting is on. Provider thumbnails in My Addons and
+Discover share one setting, `[network] load_project_icons` (a Settings checkbox,
+**on by default**). An explicit `false` in the INI opts out. When it is on (and
+you are not in Offline mode) the app fetches one small image per project you can
+see, only from a distinct image-only allowlist, separate from the provider API
+hosts above:
 
 | Domain | Purpose |
 |---|---|
@@ -43,12 +45,12 @@ image-only allowlist, separate from the provider API hosts above:
 
 This image path is deliberately tight: it uses no API key, no GitHub token, no
 provider headers, no cookies, and no referrer; it does not follow redirects; it
-has a short timeout; it accepts only PNG/JPEG under a size budget; and the only
-thing the image host sees is its own image URL (so your IP address and which
-project image you are viewing) plus the static `User-Agent`. The images live in
-memory only, are never written to disk, and are dropped when you switch edition
-or turn the setting off. Offline mode blocks even this path: with it on, no code
-path makes a request. A GitHub owner avatar is never used as project artwork.
+has a short timeout; and it accepts only PNG/JPEG under a size budget. The image
+host sees the request, including your IP address and which project image you are
+viewing, plus the static `User-Agent`. The images live in memory only, are never
+written to disk, and are dropped when you switch edition or turn the setting off.
+Offline mode blocks even this path: with it on, no code path makes a request. A
+GitHub owner avatar is never used as project artwork.
 
 What the functional requests disclose:
 
@@ -64,14 +66,14 @@ your IP address. Beyond that, the app sends a static `User-Agent`
 (`addons-forever/<version>`) with no machine identifier, path, locale, or anything
 unique. The app has no client id.
 
-The one automatic startup request is the check for a new version of the app itself
-on GitHub Releases, sent to `api.github.com` for the configured `update_repo`
-(default: this project's releases). It discovers a new version only: nothing
-downloads and nothing is installed unless you press the update button, and
-enabling automatic installs is your choice in Settings. Turn the check off by
-clearing `update_repo` in the config, setting `[network] offline = true`, or any
-ad block: it is one plain API call to GitHub, and GitHub logs it like any
-request, including your IP address.
+The app also checks for a new version of the app itself on GitHub Releases when
+it starts, sent to `api.github.com` for the configured `update_repo` (default:
+this project's releases). It discovers a new version only: nothing downloads and
+nothing is installed unless you press the update button, and enabling automatic
+installs is your choice in Settings. Turn the check off by clearing `update_repo`
+in the config, setting `[network] offline = true`, or any ad block: it is one
+plain API call to GitHub, and GitHub logs it like any request, including your IP
+address.
 
 ## What is stored, and where
 

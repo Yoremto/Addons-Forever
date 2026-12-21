@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Windows CI and release packaging now use the MSVC target.
+- Project artwork is loaded online by default; an explicit opt-out and Offline mode remain supported.
 - Row, footer, settings, Help, Log, and Discover layouts have been refined for different window sizes, display scales, and zoom levels.
 - Missing check and close symbols now use the bundled artwork instead of relying on font glyphs.
 

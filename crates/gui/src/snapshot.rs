@@ -990,7 +990,7 @@ fn emit(name: &str, size: [f32; 2], ppp: f32, w: usize, h: usize, buf: &[Color32
 }
 
 /// AF124 (Acceptance 1): the MISSING-IMAGE half of the icon pair - every
-/// identity unresolved (opt-in never granted, offline fixture), so every row
+/// identity unresolved (the fixture has no provider image URL), so every row
 /// falls back to the initials placeholder and no artwork slot is painted.
 fn snap_missing_image(name: &str, size: [f32; 2], ppp: f32, dark: bool) {
     std::fs::create_dir_all(out_dir()).ok();

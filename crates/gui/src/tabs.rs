@@ -5369,17 +5369,17 @@ fn sg_providers(_app: &mut AppGui, ui: &mut egui::Ui, s: &mut SettingsCtx<'_>) {
         )
         .on_hover_text("Browse cached state only; no requests at all");
     }
-    // AF124 (Project-Icons): the image opt-in. OFF by default (a previously
-    // unseen key); nothing is fetched until Save, and Offline mode always
-    // wins. Local declared artwork never needs this.
+    // AF124 (Project-Icons): the image policy. ON by default; an explicit
+    // false opts out. Settings edits still require Save, and Offline mode
+    // always wins. Local declared artwork never needs this.
     if skin {
         sk_cb(
             ui,
             &mut s.form.network.load_project_icons,
             "Load project icons online",
             Some(
-                "Fetch the addon's own thumbnail from its provider image host \
-                 (small images, no other data leaves the app); installs keep \
+                "Fetch the addon's own thumbnail from its provider image host. \
+                 The image host sees the request and your IP address; installs keep \
                  working without it",
             ),
         );
@@ -5389,8 +5389,8 @@ fn sg_providers(_app: &mut AppGui, ui: &mut egui::Ui, s: &mut SettingsCtx<'_>) {
             "Load project icons online",
         )
         .on_hover_text(
-            "Fetch the addon's own thumbnail from its provider image host \
-             (small images, no other data leaves the app); installs keep \
+            "Fetch the addon's own thumbnail from its provider image host. \
+             The image host sees the request and your IP address; installs keep \
              working without it",
         );
     }

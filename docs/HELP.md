@@ -78,14 +78,15 @@ sites you use, and the Log tab shows what happened. The Privacy notes
 ship next to the program (PRIVACY.md).
 
 Installed addons can use artwork declared in their own files. If you see
-initials, the app has no usable image for that row yet. For provider images
-in My Addons and Discover, open Settings, turn on **Load project icons
-online** under Providers & network, and save. Check for updates to refresh
-addon details. Some projects have no supported image.
+initials, the app has no usable image for that row yet. Provider images in My
+Addons and Discover use **Load project icons online** under Providers & network,
+which is enabled by default. If you disabled it, turn it on and save. Check for
+updates to refresh addon details. Some projects have no supported image.
 
-Online images are off by default. Offline mode blocks them. The app
-requests images for visible projects from supported providers without
-sending API keys or tokens. Images stay in memory.
+Online images are on by default. Offline mode blocks them. The app requests
+images for visible projects from supported providers without sending API keys or
+tokens. The image host sees the request and your IP address. Images stay in
+memory.
 
 ## Project page
 

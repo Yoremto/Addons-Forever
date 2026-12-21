@@ -4007,9 +4007,11 @@ impl AppGui {
         // anchors to the MEASURED footer allocation (set by the previous
         // frame's bottom panel), not a window fraction; the fraction stays
         // as the first-frame fallback.
+        // Keep the rule above the framed key and globe icons; the old 6 pt
+        // clearance let their tops cross the brass line.
         let (_, bottom_gap) = self.shell_bands(true, screen.height());
         let fy = if self.status_h > 0.0 {
-            (screen.max.y - self.status_h - bottom_gap - 6.0)
+            (screen.max.y - self.status_h - bottom_gap - 12.0)
                 .min(screen.max.y - 24.0)
                 .max(screen.min.y + screen.height() * 0.5)
         } else {
@@ -8010,15 +8012,33 @@ mod project_icon_policy {
     }
 
     #[test]
-    fn default_policy_makes_zero_requests() {
+    fn opted_out_policy_makes_zero_requests() {
         let mut app = AppGui::test_view();
+        std::sync::Arc::make_mut(&mut app.cfg)
+            .network
+            .load_project_icons = false;
         let mut cmds = Vec::new();
         assert!(!app.cfg.network.load_project_icons);
         let tex = app.project_icon_slot("curse", "1", Some(url()), &[], &mut cmds);
         assert!(tex.is_none());
         assert!(
             cmds.is_empty(),
-            "the opt-in is unsaved/off: the checkbox alone may never send traffic"
+            "an explicit opt-out may never send traffic"
+        );
+    }
+
+    #[test]
+    fn default_policy_enables_project_icon_jobs() {
+        let mut app = AppGui::test_view();
+        assert!(app.cfg.network.load_project_icons);
+        let mut cmds = Vec::new();
+        let tex = app.project_icon_slot("curse", "1", Some(url()), &[], &mut cmds);
+        assert!(tex.is_none());
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| matches!(c, Cmd::LoadProjectIcon { .. }))
+                .count(),
+            1
         );
     }
 
@@ -8066,6 +8086,9 @@ mod project_icon_policy {
     #[test]
     fn a_policy_switch_bumps_the_generation_and_drops_old_work() {
         let mut app = AppGui::test_view();
+        std::sync::Arc::make_mut(&mut app.cfg)
+            .network
+            .load_project_icons = false;
         let g0 = app.icon_gen();
         let mut c = (*app.cfg).clone();
         c.network.load_project_icons = true;
@@ -8156,6 +8179,9 @@ mod project_icon_policy {
     fn af3_policy_change_precedes_cache_read_and_late_completion() {
         let ctx = egui::Context::default();
         let mut app = AppGui::test_view();
+        std::sync::Arc::make_mut(&mut app.cfg)
+            .network
+            .load_project_icons = false;
         let mut cmds = Vec::new();
         let dirs = vec!["Sample".to_string()];
         let id = crate::project_icons::IconIdent {
