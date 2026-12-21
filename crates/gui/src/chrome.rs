@@ -262,20 +262,33 @@ impl Default for WindowDragState {
 
 /// Whether a drag originated in decorative window space rather than on a
 /// control or a resize zone. The interactive rectangles come from egui's
-/// previous completed pass; resize zones are checked explicitly because
-/// macOS handles those natively without registering egui interactions.
+/// previous completed pass. `resizing` is false for maximized/fullscreen
+/// windows, where no resize zones are active. `native_resize` additionally
+/// reserves the outer viewport edge on macOS, where the OS handles resizing
+/// without registering egui interactions.
 fn drag_origin_is_free(
     viewport: Rect,
     origin: Pos2,
     interactive: &[Rect],
     body: Rect,
     margin: f32,
+    resizing: bool,
+    native_resize: bool,
 ) -> bool {
+    let body_resize = if resizing {
+        resize_zones(body, margin)
+    } else {
+        Vec::new()
+    };
+    let outer_resize = if resizing && native_resize {
+        resize_zones(viewport, 0.0)
+    } else {
+        Vec::new()
+    };
     viewport.contains(origin)
         && !interactive.iter().any(|rect| rect.contains(origin))
-        && !resize_zones(body, margin)
-            .iter()
-            .any(|(_, rect)| rect.contains(origin))
+        && !body_resize.iter().any(|(_, rect)| rect.contains(origin))
+        && !outer_resize.iter().any(|(_, rect)| rect.contains(origin))
 }
 
 /// Start a window drag from anywhere that is not an interactive widget.
@@ -294,11 +307,21 @@ pub fn window_drag(ctx: &egui::Context, viewport: Rect, body: Rect, margin: f32)
         )
     });
     let state_id = Id::NULL.with("af-window-drag-active");
+    let resizing = !fills_screen(ctx);
+    let native_resize = cfg!(target_os = "macos") && resizing;
     if primary_pressed {
         let interactive = ctx.interactive_rects_last_pass();
         let free = !ctx.any_popup_open()
             && origin.is_some_and(|origin| {
-                drag_origin_is_free(viewport, origin, &interactive, body, margin)
+                drag_origin_is_free(
+                    viewport,
+                    origin,
+                    &interactive,
+                    body,
+                    margin,
+                    resizing,
+                    native_resize,
+                )
             });
         ctx.data_mut(|data| {
             data.insert_temp(
@@ -578,21 +601,27 @@ mod tests {
             Pos2::new(300.0, 300.0),
             &interactive,
             viewport,
-            0.0
+            0.0,
+            true,
+            false
         ));
         assert!(!drag_origin_is_free(
             viewport,
             Pos2::new(120.0, 120.0),
             &interactive,
             viewport,
-            0.0
+            0.0,
+            true,
+            false
         ));
         assert!(!drag_origin_is_free(
             viewport,
             Pos2::new(900.0, 300.0),
             &interactive,
             viewport,
-            0.0
+            0.0,
+            true,
+            false
         ));
         // Resize edges stay native even when egui does not register them.
         assert!(!drag_origin_is_free(
@@ -600,7 +629,51 @@ mod tests {
             Pos2::new(2.0, 300.0),
             &interactive,
             viewport,
-            0.0
+            0.0,
+            true,
+            false
+        ));
+
+        // A deep skin margin does not leave the actual window edge draggable
+        // on macOS. Other platforms keep the outer margin draggable.
+        let body = viewport.shrink(20.0);
+        let outer_edge = Pos2::new(2.0, 300.0);
+        assert!(drag_origin_is_free(
+            viewport,
+            outer_edge,
+            &interactive,
+            body,
+            20.0,
+            true,
+            false
+        ));
+        assert!(!drag_origin_is_free(
+            viewport,
+            outer_edge,
+            &interactive,
+            body,
+            20.0,
+            true,
+            true
+        ));
+        // Maximized/fullscreen windows have no active resize zones.
+        assert!(drag_origin_is_free(
+            viewport,
+            outer_edge,
+            &interactive,
+            body,
+            20.0,
+            false,
+            false
+        ));
+        assert!(!drag_origin_is_free(
+            viewport,
+            Pos2::new(20.0, 300.0),
+            &interactive,
+            body,
+            20.0,
+            true,
+            false
         ));
     }
 
