@@ -451,26 +451,43 @@ fn row_line(ui: &mut egui::Ui, skinned: bool, paint: impl FnOnce(&mut egui::Ui))
 }
 
 /// Keep a two-line result label centered against the row's icon lane. The
-/// classic theme keeps its original vertical layout; the skinned theme gives
-/// the text the full row height and centers the stack on the main axis.
+/// classic theme keeps its original vertical layout. For the skinned theme,
+/// measure the actual content first: a top-down egui layout always aligns its
+/// children to the top, regardless of `main_align`. The closure runs once in
+/// an invisible sizing pass and once for painting, so keep it side-effect-free.
 fn row_text_column(
     ui: &mut egui::Ui,
     cell: egui::Rect,
     skinned: bool,
-    paint: impl FnOnce(&mut egui::Ui),
+    mut paint: impl FnMut(&mut egui::Ui),
 ) {
     if !skinned {
         let _ = ui.vertical(paint);
         return;
     }
-    let bounds = egui::Rect::from_min_size(
-        egui::pos2(ui.cursor().min.x, cell.min.y),
-        egui::vec2(ui.available_width(), cell.height()),
+    let x = ui.cursor().min.x;
+    let width = ui.available_width();
+    let measurement_bounds =
+        egui::Rect::from_min_size(egui::pos2(x, cell.min.y), egui::vec2(width, cell.height()));
+    let mut measurement = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("af-row-text-measure")
+            .max_rect(measurement_bounds)
+            .layout(egui::Layout::top_down(egui::Align::LEFT))
+            .sizing_pass()
+            .invisible(),
     );
-    let mut layout = egui::Layout::top_down(egui::Align::LEFT);
-    layout.main_align = egui::Align::Center;
+    paint(&mut measurement);
+    let stack_height = measurement.min_size().y;
+    let bounds = egui::Rect::from_min_size(
+        egui::pos2(x, cell.center().y - stack_height * 0.5),
+        egui::vec2(width, stack_height),
+    );
     let _ = ui.scope_builder(
-        egui::UiBuilder::new().max_rect(bounds).layout(layout),
+        egui::UiBuilder::new()
+            .id_salt("af-row-text-paint")
+            .max_rect(bounds)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
         paint,
     );
 }
@@ -10021,7 +10038,7 @@ mod af_pr3b_scope_tests {
 // columns (Size, Downloads) share one right edge, header and body.
 #[cfg(test)]
 mod af_pr3b_discover_alignment_tests {
-    use super::{discover_tab, AppGui};
+    use super::{discover_tab, row_text_column, AppGui};
     use addons_forever_core::types::{ProviderKind, SearchItem};
 
     fn item(i: usize) -> SearchItem {
@@ -10127,6 +10144,36 @@ mod af_pr3b_discover_alignment_tests {
             .collect();
         out.drop_without_applying_deltas();
         (v, polys)
+    }
+
+    #[test]
+    fn the_result_text_stack_is_centered_in_the_row() {
+        let ctx = egui::Context::default();
+        let cell = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0));
+        let mut title = None;
+        let mut description = None;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(cell),
+                ..Default::default()
+            },
+            |ui| {
+                row_text_column(ui, cell, true, |ui| {
+                    title = Some(ui.label("Title").rect);
+                    description = Some(ui.label("Description").rect);
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        let stack = title
+            .expect("the title must paint")
+            .union(description.expect("the description must paint"));
+        assert!(
+            (stack.center().y - cell.center().y).abs() < 0.01,
+            "text stack center {:.3} differs from row center {:.3}: {stack:?}",
+            stack.center().y,
+            cell.center().y
+        );
     }
 
     #[test]

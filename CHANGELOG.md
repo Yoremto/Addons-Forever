@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Addon titles and descriptions are centered vertically with their icons.
+- Window dragging preserves native resize gestures and uses the press-time origin when controls change during a drag.
 - Settings content no longer clips above the fixed save bar, and scrolling remains inside the intended frames.
 - Help and Log layouts no longer collide or clip at extreme widths and zoom levels.
 - Modal focus is restored correctly after Trace and other dialogs close.

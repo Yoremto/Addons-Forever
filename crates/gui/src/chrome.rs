@@ -243,24 +243,48 @@ pub fn drag_area(ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WindowDragState {
+    origin: Pos2,
+    free: bool,
+    started: bool,
+}
+
+impl Default for WindowDragState {
+    fn default() -> Self {
+        Self {
+            origin: Pos2::ZERO,
+            free: false,
+            started: false,
+        }
+    }
+}
+
 /// Whether a drag originated in decorative window space rather than on a
-/// control. The rectangles come from egui's previous completed pass, so this
-/// also works for widgets painted later in the current pass.
-fn drag_origin_is_free(viewport: Rect, origin: Pos2, interactive: &[Rect]) -> bool {
-    viewport.contains(origin) && !interactive.iter().any(|rect| rect.contains(origin))
+/// control or a resize zone. The interactive rectangles come from egui's
+/// previous completed pass; resize zones are checked explicitly because
+/// macOS handles those natively without registering egui interactions.
+fn drag_origin_is_free(
+    viewport: Rect,
+    origin: Pos2,
+    interactive: &[Rect],
+    body: Rect,
+    margin: f32,
+) -> bool {
+    viewport.contains(origin)
+        && !interactive.iter().any(|rect| rect.contains(origin))
+        && !resize_zones(body, margin)
+            .iter()
+            .any(|(_, rect)| rect.contains(origin))
 }
 
 /// Start a window drag from anywhere that is not an interactive widget.
 ///
-/// egui's normal drag widgets are deliberately used for the caption and resize
-/// edges. For the rest of the window, use the pointer's original press position
-/// instead of its current position: moving onto a button during a drag must not
-/// change the decision. The temporary flag makes sure StartDrag is sent once
-/// per press, not once per frame while the pointer remains down.
-pub fn window_drag(ctx: &egui::Context, viewport: Rect) {
-    if ctx.any_popup_open() {
-        return;
-    }
+/// The press frame latches the origin and its free/resize decision. Later UI
+/// changes cannot alter that decision, and StartDrag is sent only once per
+/// press. This also keeps native macOS resize gestures out of the global drag
+/// path.
+pub fn window_drag(ctx: &egui::Context, viewport: Rect, body: Rect, margin: f32) {
     let (primary_down, primary_pressed, dragging, origin) = ctx.input(|i| {
         (
             i.pointer.primary_down(),
@@ -270,26 +294,46 @@ pub fn window_drag(ctx: &egui::Context, viewport: Rect) {
         )
     });
     let state_id = Id::NULL.with("af-window-drag-active");
-    if primary_pressed || !primary_down {
-        ctx.data_mut(|data| data.insert_temp(state_id, false));
+    if primary_pressed {
+        let interactive = ctx.interactive_rects_last_pass();
+        let free = !ctx.any_popup_open()
+            && origin.is_some_and(|origin| {
+                drag_origin_is_free(viewport, origin, &interactive, body, margin)
+            });
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                state_id,
+                WindowDragState {
+                    origin: origin.unwrap_or(Pos2::ZERO),
+                    free,
+                    started: false,
+                },
+            )
+        });
         return;
     }
-    if !dragging {
+    if !primary_down {
+        ctx.data_mut(|data| data.insert_temp(state_id, WindowDragState::default()));
         return;
     }
-    if ctx
-        .data(|data| data.get_temp::<bool>(state_id))
-        .unwrap_or(false)
-    {
+    if ctx.any_popup_open() {
         return;
     }
-    let Some(origin) = origin else {
+    let Some(state) = ctx.data(|data| data.get_temp::<WindowDragState>(state_id)) else {
         return;
     };
-    if !drag_origin_is_free(viewport, origin, &ctx.interactive_rects_last_pass()) {
+    if !dragging || state.started || !state.free || !viewport.contains(state.origin) {
         return;
     }
-    ctx.data_mut(|data| data.insert_temp(state_id, true));
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            state_id,
+            WindowDragState {
+                started: true,
+                ..state
+            },
+        )
+    });
     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
 }
 
@@ -391,6 +435,14 @@ mod tests {
     use super::*;
 
     fn drag_started_from(origin: Pos2) -> bool {
+        drag_started_from_with_button(origin, true, true)
+    }
+
+    fn drag_started_from_with_button(
+        origin: Pos2,
+        button_at_press: bool,
+        button_at_drag: bool,
+    ) -> bool {
         let ctx = egui::Context::default();
         let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let button = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(40.0));
@@ -413,12 +465,20 @@ mod tests {
                     .push(egui::Event::PointerMoved(origin + Vec2::new(30.0, 0.0))),
             }
             let out = ctx.run_ui(raw, |ui| {
-                ui.interact(button, Id::unique("af-test-button"), Sense::click());
-                window_drag(ui.ctx(), viewport);
+                let show_button = if frame < 2 {
+                    button_at_press
+                } else {
+                    button_at_drag
+                };
+                if show_button {
+                    ui.interact(button, Id::unique("af-test-button"), Sense::click());
+                }
+                window_drag(ui.ctx(), viewport, viewport, 0.0);
             });
             out.drop_without_applying_deltas();
         }
-        ctx.data(|data| data.get_temp::<bool>(Id::NULL.with("af-window-drag-active")))
+        ctx.data(|data| data.get_temp::<WindowDragState>(Id::NULL.with("af-window-drag-active")))
+            .map(|state| state.started)
             .unwrap_or(false)
     }
 
@@ -426,6 +486,17 @@ mod tests {
     fn pointer_drag_uses_the_original_origin() {
         assert!(drag_started_from(Pos2::new(300.0, 300.0)));
         assert!(!drag_started_from(Pos2::new(120.0, 120.0)));
+        // The decision is latched on press, not recomputed after the UI changes.
+        assert!(!drag_started_from_with_button(
+            Pos2::new(120.0, 120.0),
+            true,
+            false
+        ));
+        assert!(drag_started_from_with_button(
+            Pos2::new(120.0, 120.0),
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -505,17 +576,31 @@ mod tests {
         assert!(drag_origin_is_free(
             viewport,
             Pos2::new(300.0, 300.0),
-            &interactive
+            &interactive,
+            viewport,
+            0.0
         ));
         assert!(!drag_origin_is_free(
             viewport,
             Pos2::new(120.0, 120.0),
-            &interactive
+            &interactive,
+            viewport,
+            0.0
         ));
         assert!(!drag_origin_is_free(
             viewport,
             Pos2::new(900.0, 300.0),
-            &interactive
+            &interactive,
+            viewport,
+            0.0
+        ));
+        // Resize edges stay native even when egui does not register them.
+        assert!(!drag_origin_is_free(
+            viewport,
+            Pos2::new(2.0, 300.0),
+            &interactive,
+            viewport,
+            0.0
         ));
     }
 
