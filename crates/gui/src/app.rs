@@ -557,7 +557,11 @@ fn footer_bullet(ui: &mut egui::Ui, scale: f32) {
         .y
         .max(ui.text_style_height(&egui::TextStyle::Body));
     let avail = ui.available_rect_before_wrap();
-    let rect = egui::Rect::from_min_size(avail.min, egui::vec2(2.0 * r + 8.0, h));
+    let width = 2.0 * r + 8.0;
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(avail.min.x + width * 0.5, avail.center().y),
+        egui::vec2(width, h),
+    );
     crate::skin::ctl::diamond(ui.painter(), rect.center(), r, crate::skin::ink::GOLD);
     ui.advance_cursor_after_rect(rect);
 }
@@ -568,14 +572,11 @@ fn footer_bullet(ui: &mut egui::Ui, scale: f32) {
 /// beside the mark stay the real, accessible labels.
 fn footer_slot_icon(ui: &mut egui::Ui, icon: &str, size: f32, scale: f32, framed: bool) {
     let s = crate::tabs::row_height_at(size, scale);
-    let h = ui
-        .spacing()
-        .interact_size
-        .y
-        .max(ui.text_style_height(&egui::TextStyle::Body));
     let avail = ui.available_rect_before_wrap();
-    let rect = egui::Rect::from_min_size(avail.min, egui::vec2(s, s))
-        .translate(egui::vec2(0.0, (h - s).max(0.0) * 0.5));
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(avail.min.x + s * 0.5, avail.center().y),
+        egui::vec2(s, s),
+    );
     if framed {
         crate::skin::ctl::slot_frame(ui, rect, icon);
     } else {
@@ -2853,9 +2854,12 @@ impl AppGui {
                     if resp.response.has_focus() {
                         crate::skin::paint_focus_ring(ui.painter(), rect, 2.0);
                     }
-                    if resp.response.hovered() {
-                        crate::skin::paint_hover_rim(ui.painter(), rect);
-                    }
+                    crate::skin::paint_hover_glow(
+                        ui,
+                        rect,
+                        resp.response.id,
+                        resp.response.hovered(),
+                    );
                 } else {
                     egui::ComboBox::from_id_salt("flavor")
                         .selected_text(flavor_txt)
@@ -3153,6 +3157,7 @@ impl AppGui {
                     cls.bg_stroke = egui::Stroke::NONE;
                 }
                 vs.override_text_color = Some(crate::skin::ink::IVORY);
+                vs.text_edit_bg_color = Some(egui::Color32::TRANSPARENT);
                 let saved = std::mem::replace(ui.visuals_mut(), vs);
                 // the magnifier column (a wider left margin) is reserved INSIDE
                 // the field: the box stays [fw, ch] so no layout probe moves
@@ -3163,9 +3168,10 @@ impl AppGui {
                         .margin(egui::Margin {
                             left: 26,
                             right: FIELD_PAD_I8,
-                            top: FIELD_PAD_I8,
-                            bottom: FIELD_PAD_I8,
-                        }),
+                            top: 4,
+                            bottom: 4,
+                        })
+                        .align(egui::Align2::LEFT_CENTER),
                 );
                 *ui.visuals_mut() = saved;
                 // the mockup's filter-well decorations: the brass magnifier
@@ -3308,8 +3314,16 @@ impl AppGui {
                 FooterFreshness::UpToDate => {
                     if skin {
                         footer_bullet(ui, self.cfg.ui.scale);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Up to date")
+                                    .color(crate::skin::ink::PROVIDER),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        ui.weak("up to date");
                     }
-                    ui.weak("up to date");
                 }
                 FooterFreshness::CheckIncomplete => {
                 // AF-UI2-C1 (AFUI-3, WCAG 2.2.1): an incomplete check is an
@@ -3816,14 +3830,12 @@ impl AppGui {
                 if resp.clicked() && !checked {
                     self.tab = *tab;
                 }
-                // state feedback on top: hover brightens the rim, press
-                // darkens, focus gets the pale-gold ring
+                // state feedback on top: a center-out hover glow, press
+                // darkening, and focus ring
                 if resp.has_focus() {
                     skin::paint_focus_ring(ui.painter(), rect.expand(1.0), 2.0);
                 }
-                if resp.hovered() {
-                    skin::paint_hover_rim(ui.painter(), rect);
-                }
+                skin::paint_hover_glow(ui, rect, resp.id, resp.hovered());
                 if resp.is_pointer_button_down_on() {
                     ui.painter().rect_stroke(
                         rect.shrink(3.0),
@@ -3866,6 +3878,7 @@ impl AppGui {
         let m = self.content_margin;
         for f in [&mut top, &mut bottom, &mut central] {
             f.fill = egui::Color32::TRANSPARENT;
+            f.stroke = egui::Stroke::NONE;
             f.inner_margin.left = m.max(0.0) as i8;
             f.inner_margin.right = m.max(0.0) as i8;
         }
@@ -3893,21 +3906,25 @@ impl AppGui {
         let (top_frame, bottom_frame, central_frame) =
             self.shell_frames(ui.style(), skin, client_h);
         let (top_band, bottom_gap) = self.shell_bands(skin, client_h);
-        egui::Panel::top("top").frame(top_frame).show(ui, |ui| {
-            // AF-PR4 (item 1): ONE header row (the app-wide cluster rides
-            // its right edge); AF124: the crest band is measured space,
-            // not a saturated i8 margin.
-            if top_band > 0.0 {
-                ui.add_space(top_band);
-            }
-            ui.horizontal(|ui| {
-                self.tab_bar(ui);
-                ui.add_space(12.0);
-                self.top_bar(ui);
+        egui::Panel::top("top")
+            .frame(top_frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                // AF-PR4 (item 1): ONE header row (the app-wide cluster rides
+                // its right edge); AF124: the crest band is measured space,
+                // not a saturated i8 margin.
+                if top_band > 0.0 {
+                    ui.add_space(top_band);
+                }
+                ui.horizontal(|ui| {
+                    self.tab_bar(ui);
+                    ui.add_space(12.0);
+                    self.top_bar(ui);
+                });
             });
-        });
         egui::Panel::bottom("status")
             .frame(bottom_frame)
+            .show_separator_line(false)
             .show(ui, |ui| {
                 self.status_bar(ui);
                 // AF124: remember the MEASURED footer content height; the
@@ -5429,6 +5446,29 @@ impl eframe::App for AppGui {
 
     /// Runs before every UI pass, and also while the window is hidden (tray).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe 0.37 enables winit's undecorated DWM shadow on Windows even
+        // when ViewportBuilder::with_has_shadow(false) was requested. Clear
+        // it when the native window appears and after a window-state change.
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowExtWindows as _;
+
+            let state = ctx.input(|input| {
+                let viewport = input.viewport();
+                (
+                    viewport.maximized.unwrap_or(false),
+                    viewport.fullscreen.unwrap_or(false),
+                )
+            });
+            let id = egui::Id::new("af-windows-undecorated-shadow-state");
+            let previous = ctx.data(|data| data.get_temp::<(bool, bool)>(id));
+            if previous != Some(state) {
+                if let Some(window) = _frame.winit_window() {
+                    window.set_undecorated_shadow(false);
+                    ctx.data_mut(|data| data.insert_temp(id, state));
+                }
+            }
+        }
         self.drain_events(ctx);
         let want_title = match &self.self_update_available {
             Some(v) => format!("Addons Forever  (update {v} available)"),
@@ -5548,7 +5588,6 @@ impl eframe::App for AppGui {
         // (the viewport minus the transparent margin), and the whole app
         // lives inside it; the caption, drag and resize zones go on top.
         let body = ui.ctx().content_rect();
-        crate::chrome::paint_shadow(ui.ctx(), body, self.chrome_margin(ui.ctx()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             self.body_ui(ui);
         });

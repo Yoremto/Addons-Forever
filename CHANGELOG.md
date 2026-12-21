@@ -21,7 +21,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Addon titles and descriptions are centered vertically with their icons.
+- Addon titles and descriptions are centered vertically with their icons, including the My Addons row stack.
+- The skinned window surround is transparent, with native and rectangular shadows and panel separator strokes removed.
+- Menu hover uses a subtle center-out glow, and sortable headers remain clickable without triggering window drags.
+- Header checkboxes, filter icons, and footer marks are vertically centered; Help text scrolls over the lower book artwork.
+- Footer status labels use consistent capitalization and styling.
 - Window dragging preserves native resize gestures and uses the press-time origin when controls change during a drag.
 - Settings content no longer clips above the fixed save bar, and scrolling remains inside the intended frames.
 - Help and Log layouts no longer collide or clip at extreme widths and zoom levels.

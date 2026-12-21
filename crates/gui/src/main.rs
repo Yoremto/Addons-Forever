@@ -191,9 +191,9 @@ fn main() -> eframe::Result<()> {
 ///
 /// The window draws its own chrome (`chrome`): no OS title bar or border,
 /// and a transparent surface so the skin's ornaments can hang past the app
-/// body. The minimum is the 820 x 540 body floor plus that margin. The OS
-/// shadow is off (macOS would derive it from the first frame's alpha and
-/// ghost on resize); `chrome::paint_shadow` draws one instead.
+/// body. The minimum is the 820 x 540 body floor plus that margin. Both the
+/// OS shadow and a rectangular replacement are disabled: the transparent
+/// surface and the ornament artwork provide the visible surround.
 pub fn startup_options(cfg: &addons_forever_core::config::AppConfig) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

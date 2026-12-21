@@ -263,7 +263,6 @@ fn render_inner_ex(
         // The window chrome exactly as the live `ui` lays it out: the body
         // is the content rect inside the transparent margin.
         let body = ui.ctx().content_rect();
-        crate::chrome::paint_shadow(ui.ctx(), body, app.chrome_margin(ui.ctx()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             let skin = app.paint_vanilla_backdrop(ui);
             if !skin {
@@ -374,8 +373,8 @@ fn render_inner_ex(
     let w = (size[0] * ppp_out).round() as usize;
     let h = (size[1] * ppp_out).round() as usize;
     let mut r = Raster::new(w, h);
-    // a light "desktop" behind a transparent margin, so the overhang and
-    // the shadow show in the capture
+    // a light "desktop" behind a transparent margin, so the ornament
+    // overhang is visible in the capture
     r.clear(if margin > 0.0 {
         Color32::from_rgb(196, 202, 210)
     } else {
@@ -810,6 +809,7 @@ fn af124_snapshots() {
     }
     snap("08-compact", Tab::Addons, [820.0, 540.0], 1.0, true);
     snap("02-discover", Tab::Discover, [1440.0, 1040.0], 1.0, true);
+    snap_hover("v4-hover", [1440.0, 1040.0], 1.0, true);
     snap_discover_results("03-search-results", [1440.0, 1040.0], 1.0, true);
     snap("04-settings", Tab::Settings, [1440.0, 1040.0], 1.0, true);
     snap("05-log", Tab::Log, [1440.0, 1040.0], 1.0, true);
@@ -910,6 +910,17 @@ fn snap_settings_scrolled(name: &str, size: [f32; 2], ppp: f32, dark: bool) {
     let mut app = fixture_app(Tab::Settings);
     app.tab = Tab::Settings;
     let wheels = vec![(egui::pos2(size[0] * 0.5, size[1] * 0.5), -9_000.0)];
+    let (w, h, buf) = render_inner(&mut app, size, ppp, dark, false, Some(wheels));
+    emit(name, size, ppp, w, h, &buf);
+}
+
+/// Capture a settled hover state over the Discover tab. A zero-delta wheel
+/// event parks the pointer there without changing any application state.
+fn snap_hover(name: &str, size: [f32; 2], ppp: f32, dark: bool) {
+    std::fs::create_dir_all(out_dir()).ok();
+    let mut app = fixture_app(Tab::Addons);
+    let pointer = egui::pos2(size[0] * 0.28, 175.0);
+    let wheels = vec![(pointer, 0.0)];
     let (w, h, buf) = render_inner(&mut app, size, ppp, dark, false, Some(wheels));
     emit(name, size, ppp, w, h, &buf);
 }

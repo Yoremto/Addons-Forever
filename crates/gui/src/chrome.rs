@@ -60,22 +60,6 @@ pub fn overhang_for(margin: f32, s: f32) -> f32 {
     (margin / (MARGIN_PX * s)).clamp(0.0, 1.0)
 }
 
-/// The soft drop shadow the OS no longer draws, painted into the margin.
-pub fn paint_shadow(ctx: &egui::Context, body: Rect, margin: f32) {
-    if margin <= 0.0 {
-        return;
-    }
-    let mut p = ctx.layer_painter(egui::LayerId::background());
-    p.set_clip_rect(ctx.viewport_rect());
-    let shadow = egui::epaint::Shadow {
-        offset: [0, (margin * 0.25) as i8],
-        blur: (margin * 0.9).min(255.0) as u8,
-        spread: 0,
-        color: Color32::from_black_alpha(150),
-    };
-    p.add(shadow.as_shape(body, 0.0));
-}
-
 /// The three caption verbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caption {
@@ -215,7 +199,7 @@ fn paint_caption(
         }
     }
     if skin_on {
-        skin::ctl::paint_state(ui, rect, skin::State::of(resp, true));
+        skin::ctl::paint_state(ui, rect, skin::State::of(resp, true), resp.id);
     } else if resp.has_focus() {
         p.rect_stroke(
             rect,

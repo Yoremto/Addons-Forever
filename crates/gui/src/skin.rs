@@ -941,7 +941,7 @@ impl State {
     }
 
     /// The texture tint for the state: resting full, hover keeps the face
-    /// (the rim highlight is painted on top), press darkens the center,
+    /// (the center-out glow is painted on top), press darkens the center,
     /// disabled mutes the face while the label stays legible.
     pub fn tint(&self) -> Color32 {
         if self.disabled {
@@ -968,14 +968,32 @@ pub fn paint_focus_ring(painter: &egui::Painter, rect: Rect, stroke: f32) {
     );
 }
 
-/// The hover rim highlight painted on top of a nine-sliced control.
-pub fn paint_hover_rim(painter: &egui::Painter, rect: Rect) {
-    painter.rect_stroke(
-        rect.shrink(1.0),
-        0.0,
-        egui::Stroke::new(1.0, Color32::from_rgba_premultiplied(255, 241, 173, 110)),
-        egui::StrokeKind::Inside,
-    );
+/// A subtle center-out hover glow. The nested rectangles are clipped to the
+/// control, so the effect brightens the middle without painting an outline.
+/// The animation also runs while unhovered so the glow fades away cleanly.
+pub fn paint_hover_glow(ui: &egui::Ui, rect: Rect, id: egui::Id, hovered: bool) {
+    let t = ui.ctx().animate_bool_with_time(id, hovered, 0.12);
+    if t <= 0.001 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let center = rect.center();
+    let layers = 6;
+    // Paint the large, faint layer first and the smaller, brighter layers on
+    // top. Scaling every layer with `t` makes the glow travel outward from
+    // the center instead of appearing as a rectangular rim.
+    for layer in (0..layers).rev() {
+        let f = (layer + 1) as f32 / layers as f32;
+        let scale = (0.30 + 0.70 * f) * t;
+        let layer_rect = Rect::from_center_size(center, rect.size() * scale);
+        let alpha = ((5.0 + 13.0 * (1.0 - f)) * t).round() as u8;
+        let rounding = layer_rect.width().min(layer_rect.height()) * 0.18;
+        p.rect_filled(
+            layer_rect,
+            rounding,
+            Color32::from_rgba_unmultiplied(255, 241, 173, alpha),
+        );
+    }
 }
 
 /// The window-size class driving the compact geometry switches.
@@ -992,17 +1010,17 @@ pub fn content_margin(width_pt: f32) -> f32 {
 }
 
 /// The reusable control painters (phase 2). Every helper paints the supplied
-/// nine-slice face + the guide's interaction feedback (hover rim, press
-/// darken, focus ring) on `ui.painter()` and places the REAL egui widget into
+/// nine-slice face + the guide's interaction feedback (center-out hover glow,
+/// press darken, focus ring) on `ui.painter()` and places the REAL egui widget into
 /// the same rect with its own frame off, so the Response, hit area, focus,
 /// keyboard and accessibility metadata stay egui's; the face is painted
 /// BEFORE the glyph (insertion order = z) and the state overlays are painted
 /// on the border after the Response exists.
 pub mod ctl {
     use super::{
-        ink, paint_focus_ring, paint_hover_rim, paint_nine, textures, SkinTextures, State,
+        ink, paint_focus_ring, paint_hover_glow, paint_nine, textures, SkinTextures, State,
     };
-    use egui::{Color32, FontId, Pos2, Rect, Stroke, TextureHandle};
+    use egui::{Color32, FontId, Id, Pos2, Rect, Stroke, TextureHandle};
 
     /// Which supplied part paints a control's face.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1055,17 +1073,15 @@ pub mod ctl {
     }
 
     /// The interaction feedback on top of a face: the 2 pt pale-gold focus
-    /// ring, the hover rim, the pressed darkening (a border inset, so the
-    /// label stays legible - the guide's "darken the center" reads as the
-    /// iron bevel collapsing inward).
-    pub fn paint_state(ui: &egui::Ui, rect: Rect, st: State) {
+    /// ring, the center-out hover glow, and the pressed darkening (a border
+    /// inset, so the label stays legible - the guide's "darken the center"
+    /// reads as the iron bevel collapsing inward).
+    pub fn paint_state(ui: &egui::Ui, rect: Rect, st: State, id: Id) {
         let p = ui.painter();
         if st.focused {
             paint_focus_ring(p, rect.expand(1.0), 2.0);
         }
-        if st.hovered {
-            paint_hover_rim(p, rect);
-        }
+        paint_hover_glow(ui, rect, id, st.hovered);
         if st.pressed {
             p.rect_stroke(
                 rect.shrink(2.0),
@@ -1149,7 +1165,7 @@ pub mod ctl {
             let origin = Pos2::new(left + symbol + gap, c.y - galley.size().y * 0.5);
             p.galley(origin, galley, fg);
         }
-        paint_state(ui, r, State::of(&resp, active));
+        paint_state(ui, r, State::of(&resp, active), resp.id);
         resp
     }
 

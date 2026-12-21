@@ -1093,8 +1093,14 @@ fn addons_tab_inner(
                 // AF-PR3B (item 1): icon-only header checkbox - the tight
                 // checkbox column (22 pt) fits the box, not the word; the
                 // tri-state word rides the a11y name and the hover.
+                // The toolbar's 30 pt interaction height must not make a
+                // checkbox taller than the 22 pt header band. Scope only this
+                // widget's style and restore the row/toolbar value afterward.
+                let saved_interact_height = ui.spacing().interact_size.y;
+                ui.spacing_mut().interact_size.y = table_header_height(app.cfg.ui.scale);
                 let resp =
                     ui.add(egui::Checkbox::new(&mut checked, "").indeterminate(tri.is_none()));
+                ui.spacing_mut().interact_size.y = saved_interact_height;
                 // AF-UI2-C2 (AFUI-13, lead call D2): "Sel" -> "All".
                 // AF-UI2-C3 (AFUI-21 / A-4): ONE named info, the TRI-state
                 // baked into the name (egui 0.37 emits no mixed-state node;
@@ -1324,10 +1330,10 @@ fn addons_tab_inner(
                         Some(reason) => crate::rowstate::failure_sub_line(reason),
                         None => sub_line(&a.folders, &a.name, a.manual),
                     };
+                    let head = ui
+                        .text_style_height(&egui::TextStyle::Body)
+                        .max(ui.spacing().interact_size.y);
                     let mut name_lane = app.skin_on.then(|| {
-                        let head = ui
-                            .text_style_height(&egui::TextStyle::Body)
-                            .max(ui.spacing().interact_size.y);
                         let extra = if compact || sub.is_empty() {
                             0.0
                         } else {
@@ -1414,9 +1420,15 @@ fn addons_tab_inner(
                                     egui::Layout::left_to_right(egui::Align::Center);
                                 name_layout.main_align = egui::Align::Min;
                                 let sub_hover = sub_line(&a.folders, &a.name, a.manual);
+                                // A zero-height slot lets egui center an empty
+                                // child and then paints the label downward out
+                                // of the measured stack. Skinned rows give the
+                                // name its real lane height; classic keeps its
+                                // original allocation.
+                                let name_h = if app.skin_on { head } else { 0.0 };
                                 let name_resp = ui
                                     .allocate_ui_with_layout(
-                                        egui::vec2(name_w, 0.0),
+                                        egui::vec2(name_w, name_h),
                                         name_layout,
                                         |ui| {
                                             if app.skin_on && chip.is_some() {
@@ -2803,8 +2815,9 @@ fn header_cell(
         .galley(egui::pos2(x, y), galley.clone(), ui.visuals().text_color());
     // the label consumed the cell: the click target is the whole header
     // cell (as the old button)
-    let (rect, resp) = ui.allocate_at_least(egui::vec2(cell.width(), 1.0), egui::Sense::click());
-    let _ = rect;
+    // Register the interaction on the full cell. A one-pixel allocation leaves
+    // most of the header looking like decorative space to the window drag path.
+    let resp = ui.allocate_rect(cell, egui::Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2867,6 +2880,33 @@ fn header_cell(
     }
     resp
 }
+
+#[cfg(test)]
+mod header_cell_tests {
+    use super::header_cell;
+
+    #[test]
+    fn the_sort_hit_target_covers_the_full_header_cell() {
+        let ctx = egui::Context::default();
+        let cell = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 36.0));
+        let mut response = None;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(cell),
+                ..Default::default()
+            },
+            |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| {
+                    response = Some(header_cell(ui, 0, false, 0, "Addon", false));
+                });
+            },
+        );
+        out.drop_without_applying_deltas();
+        let response = response.expect("the header must be painted");
+        assert_eq!(response.rect, cell);
+    }
+}
+
 /// AF-PR3B (item 10): an unknown size (0 = not measured yet, e.g. a list
 /// seeded from the ini before the first scan) renders as the AFUI-18 dim
 /// en-dash, never blank - "the size column never populates" read as a dead
@@ -3343,9 +3383,7 @@ pub fn discover_tab(app: &mut AppGui, ui: &mut egui::Ui) {
                 if resp.response.has_focus() {
                     crate::skin::paint_focus_ring(ui.painter(), rect, 2.0);
                 }
-                if resp.response.hovered() {
-                    crate::skin::paint_hover_rim(ui.painter(), rect);
-                }
+                crate::skin::paint_hover_glow(ui, rect, resp.response.id, resp.response.hovered());
             } else {
                 egui::ComboBox::from_id_salt("disc-provider")
                     .width(crate::design::col::DISCOVER_LABEL_W)
@@ -4860,9 +4898,7 @@ fn sk_combo(
     if resp.response.has_focus() {
         crate::skin::paint_focus_ring(ui.painter(), rect, 2.0);
     }
-    if resp.response.hovered() {
-        crate::skin::paint_hover_rim(ui.painter(), rect);
-    }
+    crate::skin::paint_hover_glow(ui, rect, resp.response.id, resp.response.hovered());
 }
 
 /// ARC-124 (04): a checkbox on the `box`/`checked` art squares behind the
@@ -6090,7 +6126,9 @@ pub fn help_spread_rects(bounds: egui::Rect) -> (egui::Rect, egui::Rect, egui::R
             book.min.y + book.height() * y,
         )
     };
-    let left = egui::Rect::from_min_max(at(0.060, 0.076), at(0.447, 0.666));
+    // The left leaf continues over the lower castle artwork. Clipping it at
+    // the old 0.666 boundary hid the end of the document before scrolling.
+    let left = egui::Rect::from_min_max(at(0.060, 0.076), at(0.447, 0.905));
     let right = egui::Rect::from_min_max(at(0.548, 0.076), at(0.909, 0.905));
     (book, left, right)
 }
@@ -6235,7 +6273,7 @@ fn help_tab_spread(ui: &mut egui::Ui, allow_keys: bool) {
 
 #[cfg(test)]
 mod af3_book_tests {
-    use super::book_progress;
+    use super::{book_progress, help_spread_rects};
     #[test]
     fn af3_uneven_leaves_have_one_normalized_position() {
         for ranges in [[900.0, 375.0], [40.0, 600.0], [0.0, 125.0], [0.0, 0.0]] {
@@ -6248,6 +6286,14 @@ mod af3_book_tests {
         }
         assert_eq!(book_progress(-100.0, [30.0, 20.0]), 0.0);
         assert_eq!(book_progress(900.0, [30.0, 20.0]), 1.0);
+    }
+
+    #[test]
+    fn the_left_leaf_reaches_the_lower_book_artwork() {
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let (_, left, right) = help_spread_rects(bounds);
+        assert_eq!(left.max.y, right.max.y);
+        assert!(left.max.y > bounds.min.y + bounds.height() * 0.8);
     }
 }
 
