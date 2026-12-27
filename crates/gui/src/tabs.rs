@@ -5614,33 +5614,34 @@ fn sg_app(app: &mut AppGui, ui: &mut egui::Ui, s: &mut SettingsCtx<'_>) {
 }
 fn sg_portable(app: &mut AppGui, ui: &mut egui::Ui, s: &mut SettingsCtx<'_>) {
     let skin = crate::skin::active(ui.ctx());
-    ui.horizontal(|ui| {
-        // AF-P3-c spec 1: the export/import pickers are off-thread
-        // (Cmd::Dialog; the chosen path comes back as Ev::DialogResult
-        // and is forwarded to Cmd::ExportAddons / Cmd::ImportAddons).
-        let export_open = app.dialog_open.as_ref() == Some(&DialogPurpose::ExportAddons);
-        let import_open = app.dialog_open.as_ref() == Some(&DialogPurpose::ImportAddons);
-        let can_pick = app.dialog_open.is_none();
-        let export_lbl = if export_open {
-            "Export addon list\u{2026}"
-        } else {
-            "Export addon list..."
-        };
-        let export = if skin {
+    let can_pick = app.dialog_open.is_none();
+    let action = |ui: &mut egui::Ui, label: &str, mark: Option<&str>| {
+        if skin {
             crate::skin::ctl::button(
                 ui,
                 crate::skin::ctl::Part::Steel,
-                export_lbl,
+                label,
                 &crate::skin::font::row_action(),
                 crate::skin::ink::GOLD,
                 crate::design::control::ACTION_MIN_H,
                 10.0,
                 can_pick,
-                Some("text"),
+                mark,
             )
         } else {
-            ui.add_enabled(can_pick, egui::Button::new(export_lbl))
+            ui.add_enabled(can_pick, egui::Button::new(label))
+        }
+    };
+
+    ui.label("Addon list (JSON)");
+    ui.horizontal_wrapped(|ui| {
+        let export_open = app.dialog_open.as_ref() == Some(&DialogPurpose::ExportAddons);
+        let export_lbl = if export_open {
+            "Export addon list\u{2026}"
+        } else {
+            "Export addon list..."
         };
+        let export = action(ui, export_lbl, Some("text"));
         set_a11y_label(
             &export,
             egui::Role::Button,
@@ -5654,26 +5655,14 @@ fn sg_portable(app: &mut AppGui, ui: &mut egui::Ui, s: &mut SettingsCtx<'_>) {
                 purpose: DialogPurpose::ExportAddons,
             });
         }
+
+        let import_open = app.dialog_open.as_ref() == Some(&DialogPurpose::ImportAddons);
         let import_lbl = if import_open {
             "Import addon list\u{2026}"
         } else {
             "Import addon list..."
         };
-        let import = if skin {
-            crate::skin::ctl::button(
-                ui,
-                crate::skin::ctl::Part::Steel,
-                import_lbl,
-                &crate::skin::font::row_action(),
-                crate::skin::ink::GOLD,
-                crate::design::control::ACTION_MIN_H,
-                10.0,
-                can_pick,
-                Some("folder"),
-            )
-        } else {
-            ui.add_enabled(can_pick, egui::Button::new(import_lbl))
-        };
+        let import = action(ui, import_lbl, Some("folder"));
         set_a11y_label(
             &import,
             egui::Role::Button,
@@ -5690,8 +5679,124 @@ fn sg_portable(app: &mut AppGui, ui: &mut egui::Ui, s: &mut SettingsCtx<'_>) {
     });
     ui.label(
         egui::RichText::new(
-            "Export writes a JSON manifest of your addons (source, id, name). \
-             Import installs each addon from its source, so a fresh setup ends up with the same set.",
+            "The JSON list stores online source references. Import installs each addon from its source.",
+        )
+        .small()
+        .weak(),
+    );
+
+    ui.add_space(8.0);
+    ui.label("Device migration (ZIP profile)");
+    if skin {
+        sk_cb(
+            ui,
+            &mut app.profile_export_options.include_files,
+            "Include installed files in exports",
+            Some("Embed the exact addon folders. Unmanaged local addons need these files to be restored."),
+        );
+        sk_cb(
+            ui,
+            &mut app.profile_export_options.include_settings,
+            "Include app and addon settings in exports",
+            Some("Credentials, the AddOns path, offline mode, and window geometry are never included."),
+        );
+        sk_cb(
+            ui,
+            &mut app.profile_export_options.include_saved_variables,
+            "Include WoW saved variables in exports",
+            Some("Only files declared by the exported addons are included. This is opt-in."),
+        );
+        sk_cb(
+            ui,
+            &mut app.profile_import_options.apply_settings,
+            "Apply settings when importing a profile",
+            Some("Imported settings are saved and applied to this device."),
+        );
+        sk_cb(
+            ui,
+            &mut app.profile_import_options.restore_saved_variables,
+            "Restore WoW saved variables when importing",
+            Some("Opt in before overwriting saved variables in this device's WTF folder."),
+        );
+    } else {
+        ui.checkbox(
+            &mut app.profile_export_options.include_files,
+            "Include installed files in exports",
+        )
+        .on_hover_text(
+            "Embed exact addon folders. Unmanaged local addons need these files to be restored.",
+        );
+        ui.checkbox(
+            &mut app.profile_export_options.include_settings,
+            "Include app and addon settings in exports",
+        )
+        .on_hover_text(
+            "Credentials, the AddOns path, offline mode, and window geometry are never included.",
+        );
+        ui.checkbox(
+            &mut app.profile_export_options.include_saved_variables,
+            "Include WoW saved variables in exports",
+        )
+        .on_hover_text("Only files declared by the exported addons are included. This is opt-in.");
+        ui.checkbox(
+            &mut app.profile_import_options.apply_settings,
+            "Apply settings when importing a profile",
+        )
+        .on_hover_text("Imported settings are saved and applied to this device.");
+        ui.checkbox(
+            &mut app.profile_import_options.restore_saved_variables,
+            "Restore WoW saved variables when importing",
+        )
+        .on_hover_text("Opt in before overwriting saved variables in this device's WTF folder.");
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let export_open = app.dialog_open.as_ref() == Some(&DialogPurpose::ExportProfile);
+        let export_lbl = if export_open {
+            "Export profile\u{2026}"
+        } else {
+            "Export profile..."
+        };
+        let export = action(ui, export_lbl, Some("text"));
+        set_a11y_label(
+            &export,
+            egui::Role::Button,
+            can_pick,
+            "Export a ZIP migration profile".into(),
+        );
+        if export.clicked()
+            && crate::app::dialog_click_arms(&mut app.dialog_open, DialogPurpose::ExportProfile)
+        {
+            s.cmds.push(Cmd::Dialog {
+                purpose: DialogPurpose::ExportProfile,
+            });
+        }
+
+        let import_open = app.dialog_open.as_ref() == Some(&DialogPurpose::ImportProfile);
+        let import_lbl = if import_open {
+            "Import profile\u{2026}"
+        } else {
+            "Import profile..."
+        };
+        let import = action(ui, import_lbl, Some("folder"));
+        set_a11y_label(
+            &import,
+            egui::Role::Button,
+            can_pick,
+            "Import a ZIP migration profile".into(),
+        );
+        if import.clicked()
+            && crate::app::dialog_click_arms(&mut app.dialog_open, DialogPurpose::ImportProfile)
+        {
+            s.cmds.push(Cmd::Dialog {
+                purpose: DialogPurpose::ImportProfile,
+            });
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "A profile keeps online addons as source references. Bundled files restore exact copies, including local addons. \
+             Save settings before exporting or importing so the profile uses the saved configuration.",
         )
         .small()
         .weak(),

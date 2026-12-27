@@ -88,7 +88,8 @@ CLI FLAGS (after the command)
   --json                   machine-readable JSON on stdout (where the
                            command supports it: scan, list, check, update,
                            install, uninstall, search, changelog, flags,
-                           export, selfupdate check). snake_case keys, no
+                           export, export-profile, import-profile,
+                           selfupdate check). snake_case keys, no
                            ANSI; errors print an {"ok":false,"code":N,
                            "error":...} object on stdout AND an `error:`
                            line on stderr. Successful payloads carry
@@ -147,6 +148,10 @@ COMMANDS
                              (then <file> is optional)
                              JSON: count + the manifest fields
   import <file.json>         install from an export manifest
+  export-profile <file.zip>  write a migration profile. Flags: --no-files,
+                             --no-settings, --saved-variables
+  import-profile <file.zip>  restore a migration profile. Flags: --no-settings,
+                             --saved-variables (restore WTF saved variables)
   set-path <dir>             AddOns folder
   set-flavor <flavor>        forever (default), retail, ...
   set-version <x.y.z>        client version for compatibility
@@ -182,6 +187,48 @@ fn persist_flags(data_dir: &Path, store: &StateStore) -> Result<(), CliError> {
         cfg.save(&path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn profile_export_args(
+    args: &[String],
+) -> Result<(PathBuf, addons_forever_core::profile::ProfileExportOptions), CliError> {
+    let path = args
+        .get(1)
+        .ok_or_else(|| usage("usage: cli export-profile <file.zip>"))?;
+    let mut options = addons_forever_core::profile::ProfileExportOptions {
+        include_files: true,
+        include_settings: true,
+        include_saved_variables: false,
+    };
+    for flag in &args[2..] {
+        match flag.as_str() {
+            "--no-files" => options.include_files = false,
+            "--no-settings" => options.include_settings = false,
+            "--saved-variables" => options.include_saved_variables = true,
+            other => return Err(usage(format!("unknown export-profile flag `{other}`"))),
+        }
+    }
+    Ok((PathBuf::from(path), options))
+}
+
+fn profile_import_args(
+    args: &[String],
+) -> Result<(PathBuf, addons_forever_core::profile::ProfileImportOptions), CliError> {
+    let path = args
+        .get(1)
+        .ok_or_else(|| usage("usage: cli import-profile <file.zip>"))?;
+    let mut options = addons_forever_core::profile::ProfileImportOptions {
+        apply_settings: true,
+        restore_saved_variables: false,
+    };
+    for flag in &args[2..] {
+        match flag.as_str() {
+            "--no-settings" => options.apply_settings = false,
+            "--saved-variables" => options.restore_saved_variables = true,
+            other => return Err(usage(format!("unknown import-profile flag `{other}`"))),
+        }
+    }
+    Ok((PathBuf::from(path), options))
 }
 
 pub fn run(args: &[String], data_dir: PathBuf, cfg: Arc<AppConfig>) -> i32 {
@@ -344,8 +391,10 @@ impl<'a> Cli<'a> {
                 | "uninstall"
                 | "fp"
                 | "import"
+                | "import-profile"
                 | "list"
                 | "export"
+                | "export-profile"
                 | "changelog"
         );
         let addons_dir = if needs_dir {
@@ -370,7 +419,7 @@ impl<'a> Cli<'a> {
         // against nothing and report empty success.
         if matches!(
             cmd,
-            "check" | "update" | "uninstall" | "list" | "export" | "changelog"
+            "check" | "update" | "uninstall" | "list" | "export" | "export-profile" | "changelog"
         ) {
             let report = addons_forever_core::engine::scan::scan_addons(
                 &ctx,
@@ -463,6 +512,11 @@ impl<'a> Cli<'a> {
             "export" => self.cmd_export(&store, args),
             "import" => {
                 self.cmd_import(&ctx, &reg, &sel, &addons_dir, &mut store, args)
+                    .await
+            }
+            "export-profile" => self.cmd_export_profile(&store, &addons_dir, args),
+            "import-profile" => {
+                self.cmd_import_profile(&ctx, &addons_dir, &mut store, args)
                     .await
             }
             other => Err(CliError::new(
@@ -1256,6 +1310,97 @@ impl<'a> Cli<'a> {
         self.emit("flags", json!({"flags": rows_json}), &human)
     }
 
+    fn cmd_export_profile(
+        &mut self,
+        store: &StateStore,
+        addons_dir: &Path,
+        args: &[String],
+    ) -> Result<(), CliError> {
+        let (path, options) = profile_export_args(args)?;
+        let report = addons_forever_core::profile::export_profile(
+            store, &self.cfg, addons_dir, &path, options,
+        )
+        .map_err(|e| e.to_string())?;
+        for warning in &report.warnings {
+            self.warn(warning);
+        }
+        let human = vec![format!(
+            "exported migration profile to {} ({} addon(s))",
+            path.display(),
+            report.addons
+        )];
+        let payload = json!({
+            "path": path,
+            "addons": report.addons,
+            "files": report.files,
+            "saved_variables": report.saved_variables,
+            "warnings": report.warnings,
+        });
+        self.emit("export-profile", payload, &human)
+    }
+
+    async fn cmd_import_profile(
+        &mut self,
+        ctx: &AppCtx,
+        addons_dir: &Path,
+        store: &mut StateStore,
+        args: &[String],
+    ) -> Result<(), CliError> {
+        let (path, options) = profile_import_args(args)?;
+        let report =
+            addons_forever_core::profile::import_profile(ctx, store, addons_dir, &path, options)
+                .await
+                .map_err(|e| e.to_string())?;
+        let mut cfg = report.config.clone();
+        store.write_overrides(&mut cfg);
+        cfg.save(self.config_path).map_err(|e| e.to_string())?;
+        self.cfg = Arc::new(cfg);
+        for warning in &report.warnings {
+            self.warn(warning);
+        }
+        let offline_refused = report.installed == 0
+            && report.failed > 0
+            && report
+                .warnings
+                .iter()
+                .any(|warning| warning.to_ascii_lowercase().contains("offline"));
+        if offline_refused {
+            return Err(CliError::new(
+                exit::OFFLINE,
+                "offline mode refused every remote profile entry; zero requests were made",
+            ));
+        }
+        let human = vec![format!(
+            "profile import done: {}/{} addon(s) restored, {} skipped, {} failed",
+            report.installed,
+            report.installed + report.skipped + report.failed,
+            report.skipped,
+            report.failed
+        )];
+        if report.failed > 0 {
+            if !self.json {
+                self.line(&human[0]);
+            }
+            return Err(CliError::new(
+                exit::PARTIAL,
+                format!(
+                    "{} of {} profile entries failed",
+                    report.failed,
+                    report.installed + report.skipped + report.failed
+                ),
+            ));
+        }
+        let payload = json!({
+            "path": path,
+            "installed": report.installed,
+            "skipped": report.skipped,
+            "failed": report.failed,
+            "settings_applied": report.settings_applied,
+            "saved_variables_restored": report.saved_variables_restored,
+        });
+        self.emit("import-profile", payload, &human)
+    }
+
     fn cmd_export(&mut self, store: &StateStore, args: &[String]) -> Result<(), CliError> {
         let path = args.get(1);
         if path.is_none() && !self.json {
@@ -1906,6 +2051,106 @@ mod tests {
     }
 
     #[test]
+    fn profile_arguments_keep_saved_variables_opt_in() {
+        let args = vec![
+            "export-profile".to_string(),
+            "profile.zip".to_string(),
+            "--no-files".to_string(),
+            "--no-settings".to_string(),
+        ];
+        let (_, export) =
+            profile_export_args(&args).unwrap_or_else(|e| panic!("export args: {}", e.msg));
+        assert!(!export.include_files);
+        assert!(!export.include_settings);
+        assert!(!export.include_saved_variables);
+
+        let args = vec![
+            "import-profile".to_string(),
+            "profile.zip".to_string(),
+            "--saved-variables".to_string(),
+        ];
+        let (_, import) =
+            profile_import_args(&args).unwrap_or_else(|e| panic!("import args: {}", e.msg));
+        assert!(import.apply_settings);
+        assert!(import.restore_saved_variables);
+
+        let args = vec!["import-profile".to_string(), "profile.zip".to_string()];
+        let (_, import) =
+            profile_import_args(&args).unwrap_or_else(|e| panic!("default import args: {}", e.msg));
+        assert!(!import.restore_saved_variables);
+    }
+
+    #[test]
+    fn remote_profile_import_refuses_offline_without_a_request() {
+        let e = env();
+        write_addon_folder(&e.addons, "Bartender");
+        let mut source_cfg = AppConfig::default();
+        source_cfg.app.addons_dir = Some(e.addons.display().to_string());
+        source_cfg.network.offline = true;
+        source_cfg.addons.insert(
+            "curse:42".into(),
+            addons_forever_core::config::AddonOverride {
+                provider: Some(ProviderKind::Curse),
+                external_id: Some("42".into()),
+                name: Some("Bartender".into()),
+                folders: vec!["Bartender".into()],
+                ..Default::default()
+            },
+        );
+        let source_store = StateStore::seed_from_cfg(&source_cfg);
+        let profile = e.dir.path().join("remote.zip");
+        addons_forever_core::profile::export_profile(
+            &source_store,
+            &source_cfg,
+            &e.addons,
+            &profile,
+            addons_forever_core::profile::ProfileExportOptions {
+                include_files: false,
+                include_settings: false,
+                include_saved_variables: false,
+            },
+        )
+        .expect("reference profile");
+        let (code, _, err) = cli(
+            &e,
+            cfg(&e),
+            &["import-profile", &profile.display().to_string()],
+        );
+        assert_eq!(code, exit::OFFLINE, "offline remote import: {err}");
+        assert!(err.contains("zero requests"), "{err}");
+    }
+
+    #[test]
+    fn local_profile_round_trip_restores_exact_files_offline() {
+        let source = env();
+        write_addon_folder(&source.addons, "Bartender");
+        std::fs::write(source.addons.join("Bartender").join("Core.lua"), b"exact").unwrap();
+        let profile = source.dir.path().join("local.zip");
+        let (code, out, err) = cli(
+            &source,
+            cfg(&source),
+            &[
+                "export-profile",
+                &profile.display().to_string(),
+                "--no-settings",
+            ],
+        );
+        assert_eq!(code, exit::OK, "export local profile: {out} {err}");
+
+        let destination = env();
+        let (code, out, err) = cli(
+            &destination,
+            cfg(&destination),
+            &["import-profile", &profile.display().to_string()],
+        );
+        assert_eq!(code, exit::OK, "import local profile: {out} {err}");
+        assert_eq!(
+            std::fs::read(destination.addons.join("Bartender").join("Core.lua")).unwrap(),
+            b"exact"
+        );
+    }
+
+    #[test]
     fn export_writes_file_and_json_manifest_to_stdout() {
         let e = env();
         write_addon_folder(&e.addons, "Bartender");
@@ -1937,6 +2182,8 @@ mod tests {
             &["offline"][..],
             &["import"][..],
             &["export"][..],
+            &["import-profile"][..],
+            &["export-profile"][..],
             &["selfupdate", "bogus"][..],
             &["search"][..],
             &["uninstall"][..],
@@ -1964,6 +2211,8 @@ mod tests {
             "flags",
             "export",
             "import",
+            "export-profile",
+            "import-profile",
             "set-path",
             "set-flavor",
             "set-version",

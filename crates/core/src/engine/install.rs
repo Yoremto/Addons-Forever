@@ -18,11 +18,11 @@ use crate::types::{AppCtx, ProviderKind, RemoteFile, RemoteMeta};
 /// stays far above that so it only ever bounds abusive servers.
 pub const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Cap for a single unpacked entry.
-const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Cap for the total unpacked size.
-const MAX_UNPACKED_TOTAL: u128 = 8 * 1024 * 1024 * 1024;
+pub(crate) const MAX_UNPACKED_TOTAL: u128 = 8 * 1024 * 1024 * 1024;
 /// Cap for the number of archive entries (inode/CPU exhaustion guard).
-const MAX_ENTRIES: usize = 100_000;
+pub(crate) const MAX_ENTRIES: usize = 100_000;
 
 /// Install progress notifications.
 #[derive(Clone, Debug, PartialEq)]
@@ -729,6 +729,155 @@ pub async fn install_from_zip_file(
         interfaces,
         size_bytes,
     })
+}
+
+/// Restore already-extracted addon folders without downloading anything.
+///
+/// This is the snapshot half of the install pipeline used by migration
+/// profiles. Folder names and ownership are checked before anything is moved,
+/// and [`do_swap`] supplies the same backup/rollback protection as a normal
+/// install. Symlinks in the snapshot are refused rather than followed.
+pub fn install_snapshot_folders(
+    ctx: &AppCtx,
+    addons_dir: &Path,
+    source_dir: &Path,
+    folders: &[String],
+    owned: &std::collections::BTreeMap<String, String>,
+    my_key: &str,
+) -> Result<InstallOutcome> {
+    if folders.is_empty() {
+        return Err(Error::provider(
+            "install",
+            "snapshot contains no addon folders",
+        ));
+    }
+
+    let mut roots = Vec::with_capacity(folders.len());
+    for (i, name) in folders.iter().enumerate() {
+        if !is_safe_folder_name(name) {
+            return Err(Error::provider(
+                "install",
+                format!("unsafe addon folder name: {name}"),
+            ));
+        }
+        if folders[..i]
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::provider(
+                "install",
+                format!("snapshot contains duplicate folders: {name}"),
+            ));
+        }
+        let src = source_dir.join(name);
+        let ft = std::fs::symlink_metadata(&src).map_err(|e| {
+            Error::provider(
+                "install",
+                format!("snapshot folder {name} is unavailable: {e}"),
+            )
+        })?;
+        if ft.is_symlink() || !ft.is_dir() {
+            return Err(Error::provider(
+                "install",
+                format!("snapshot folder {name} is not a plain directory"),
+            ));
+        }
+        validate_snapshot_tree(&src)?;
+        if let Some(owner) = owned.get(&name.to_lowercase()) {
+            if !owner.eq_ignore_ascii_case(my_key) {
+                return Err(Error::provider(
+                    "install",
+                    format!(
+                        "snapshot contains folder {name}, which is owned by {owner}; remove that addon first"
+                    ),
+                ));
+            }
+        }
+        roots.push((src, name.clone()));
+    }
+
+    let names: Vec<String> = roots.iter().map(|(_, name)| name.clone()).collect();
+    std::fs::create_dir_all(addons_dir)?;
+    let tmp = fa_tmp_dir(addons_dir);
+    let backup_dir = snapshot_dir(&tmp, my_key);
+    let existing_any = names.iter().any(|name| addons_dir.join(name).exists());
+    do_swap(addons_dir, &roots, &names, &backup_dir)?;
+
+    let flavor = ctx.cfg.app.flavor;
+    let mut version = None;
+    let mut interfaces = Vec::new();
+    let mut size_bytes = 0u64;
+    for name in &names {
+        let dir = addons_dir.join(name);
+        size_bytes += dir_size(&dir);
+        if let Some(toc_path) = toc::find_toc(&dir, name, flavor) {
+            match std::fs::read(&toc_path) {
+                Ok(raw) => {
+                    let parsed = toc::parse(&toc::decode_text(&raw));
+                    if version.is_none() {
+                        version = parsed.version;
+                    }
+                    for interface in parsed.interface {
+                        if !interfaces.contains(&interface) {
+                            interfaces.push(interface);
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!("installed TOC unreadable ({name}): {e}"),
+            }
+        }
+    }
+    interfaces.sort_unstable();
+    if existing_any {
+        let keep = if ctx.cfg.updates.keep_backups { 3 } else { 0 };
+        let _ = prune_backups(&tmp.join("backup"), my_key, keep);
+    }
+
+    Ok(InstallOutcome {
+        folders: names,
+        version,
+        interfaces,
+        size_bytes,
+    })
+}
+
+fn validate_snapshot_tree(root: &Path) -> Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Err(Error::provider(
+                    "install",
+                    "snapshot contains too many entries",
+                ));
+            }
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                return Err(Error::provider(
+                    "install",
+                    format!(
+                        "symlink entries are not allowed: {}",
+                        entry.path().display()
+                    ),
+                ));
+            }
+            if ft.is_dir() {
+                pending.push(entry.path());
+            } else if !ft.is_file() {
+                return Err(Error::provider(
+                    "install",
+                    format!(
+                        "special entries are not allowed: {}",
+                        entry.path().display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Test/CLI convenience: stage in-memory bytes as the archive file the
@@ -1727,5 +1876,60 @@ mod tests {
         std::fs::write(root.join("toc.txt"), b"12345").unwrap();
         std::fs::write(root.join("sub/deep/f.lua"), b"678").unwrap();
         assert_eq!(dir_size(root), 8);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_profile_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn snapshot_install_replaces_exact_folder_and_checks_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("Interface").join("AddOns");
+        let source = tmp.path().join("snapshot");
+        std::fs::create_dir_all(addons.join("Good")).unwrap();
+        std::fs::create_dir_all(source.join("Good")).unwrap();
+        std::fs::write(addons.join("Good").join("Old.lua"), b"old").unwrap();
+        std::fs::write(source.join("Good").join("Good.toc"), b"## Version: 2.0\n").unwrap();
+        std::fs::write(source.join("Good").join("Fresh.lua"), b"fresh").unwrap();
+        let ctx = AppCtx {
+            http: net::build_client("test/0"),
+            cfg: Arc::new(AppConfig::default()),
+            app_version: "test",
+        };
+        let folders = vec!["Good".to_string()];
+        let outcome = install_snapshot_folders(
+            &ctx,
+            &addons,
+            &source,
+            &folders,
+            &BTreeMap::new(),
+            "curse:good",
+        )
+        .unwrap();
+        assert_eq!(outcome.folders, folders);
+        assert_eq!(outcome.version.as_deref(), Some("2.0"));
+        assert!(!addons.join("Good").join("Old.lua").exists());
+        assert_eq!(
+            std::fs::read(addons.join("Good").join("Fresh.lua")).unwrap(),
+            b"fresh"
+        );
+
+        let second = tmp.path().join("second");
+        std::fs::create_dir_all(second.join("Good")).unwrap();
+        std::fs::write(second.join("Good").join("New.lua"), b"new").unwrap();
+        let owned = BTreeMap::from([("good".to_string(), "curse:other".to_string())]);
+        let error =
+            install_snapshot_folders(&ctx, &addons, &second, &folders, &owned, "curse:good")
+                .unwrap_err();
+        assert!(error.to_string().contains("owned"));
+        assert_eq!(
+            std::fs::read(addons.join("Good").join("Fresh.lua")).unwrap(),
+            b"fresh"
+        );
     }
 }

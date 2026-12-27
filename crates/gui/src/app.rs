@@ -1291,6 +1291,10 @@ pub struct AppGui {
     pub source_editor: Option<SourceEditor>,
     pub settings_form: Option<Box<AppConfig>>,
     pub settings_msg: Option<String>,
+    /// Migration profile choices are session-only. Saved variables are always
+    /// opt-in, and importing never inherits another device's credentials or path.
+    pub profile_export_options: addons_forever_core::profile::ProfileExportOptions,
+    pub profile_import_options: addons_forever_core::profile::ProfileImportOptions,
     /// ARC-127 v3: monotonic save identity and the one in-flight settings
     /// save (id + the exact draft submitted). The draft stays dirty until
     /// the worker's `Ev::ConfigSaved` acknowledges this id.
@@ -1469,6 +1473,15 @@ impl AppGui {
             source_editor: None,
             settings_form: None,
             settings_msg: None,
+            profile_export_options: addons_forever_core::profile::ProfileExportOptions {
+                include_files: true,
+                include_settings: true,
+                include_saved_variables: false,
+            },
+            profile_import_options: addons_forever_core::profile::ProfileImportOptions {
+                apply_settings: true,
+                restore_saved_variables: false,
+            },
             save_seq: 0,
             pending_config_save: None,
             self_update_info: None,
@@ -1606,6 +1619,15 @@ impl AppGui {
             source_editor: None,
             settings_form: None,
             settings_msg: None,
+            profile_export_options: addons_forever_core::profile::ProfileExportOptions {
+                include_files: true,
+                include_settings: true,
+                include_saved_variables: false,
+            },
+            profile_import_options: addons_forever_core::profile::ProfileImportOptions {
+                apply_settings: true,
+                restore_saved_variables: false,
+            },
             save_seq: 0,
             pending_config_save: None,
             self_update_info: None,
@@ -1764,6 +1786,14 @@ impl AppGui {
             }
             (P::ExportAddons, O::Picked(p)) => self.send(Cmd::ExportAddons(p)),
             (P::ImportAddons, O::Picked(p)) => self.send(Cmd::ImportAddons(p)),
+            (P::ExportProfile, O::Picked(p)) => {
+                let options = self.profile_export_options.clone();
+                self.send(Cmd::ExportProfile { path: p, options });
+            }
+            (P::ImportProfile, O::Picked(p)) => {
+                let options = self.profile_import_options.clone();
+                self.send(Cmd::ImportProfile { path: p, options });
+            }
             (P::SaveLog { .. }, O::Wrote(p)) => {
                 self.push_log(format!("log saved to {}", p.display()))
             }
@@ -2280,6 +2310,15 @@ impl AppGui {
                     self.push_log(format!("FAILED config save: {msg}"));
                     self.scanning = false;
                 }
+            }
+            Ev::ProfileConfigImported { cfg } => {
+                let cfg = std::sync::Arc::new(*cfg);
+                self.settings_form = Some(Box::new((*cfg).clone()));
+                self.cfg = cfg;
+                self.settings_msg =
+                    Some("Migration profile settings imported and saved.".to_string());
+                self.settings_autodetect = None;
+                self.autodetect_dirty = true;
             }
             Ev::SearchDone {
                 provider,

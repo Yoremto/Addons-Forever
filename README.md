@@ -39,7 +39,9 @@ with [egui](https://github.com/emilk/egui). Release history: [CHANGELOG.md](CHAN
   update, install, uninstall, search, changelog, flags, export and import —
   machine-readable `--json`, stable exit codes, scriptable and usable over SSH.
 - **Portable.** All settings and your per-addon choices live in `addons-forever.ini`
-  next to the executable. Copy the folder to move machines.
+  next to the executable. JSON exports keep online addon references, and ZIP migration
+  profiles can also carry exact addon files, sanitized settings, and opt-in WoW saved
+  variables for moving to another device.
 
 ## Get and run
 
@@ -96,6 +98,23 @@ Hand-editing rules:
   documented default rather than failing the load; a corrupt file is an error,
   so you notice.
 
+## Device migration profiles
+
+Settings > Portable setup can export a ZIP profile instead of the small JSON addon list.
+Online addons remain provider references. With **Include installed files in exports** enabled,
+the profile also contains the exact addon folders, including unmanaged local addons. Without
+those files, local entries are reported and skipped on import rather than sent to a provider.
+
+App and addon settings are optional and sanitized: API keys, tokens, the AddOns path, offline
+mode, window geometry, the app update repository, and automatic app updates are not exported.
+Those destination-specific controls stay unchanged. WoW saved variables are a separate opt-in on both
+export and import. Only `SavedVariables` and `SavedVariablesPerCharacter` files declared by the
+exported addons are included, preserving their account and realm paths. Import never restores
+them unless you explicitly enable that option.
+
+The CLI equivalents are `export-profile` and `import-profile`. Use `--no-files` or `--no-settings`
+to omit those parts, and `--saved-variables` to include or restore saved variables.
+
 ## Display scaling (high-DPI)
 
 addons-forever uses the OS scale factor (Windows 125% / 150% / 200%):
@@ -134,6 +153,8 @@ addons-forever cli changelog <name>
 addons-forever cli flags [name]                # persisted per-addon intent (pins, ignored, ...)
 addons-forever cli export <file.json>          # addon list for another setup
 addons-forever cli import <file.json>
+addons-forever cli export-profile <file.zip>   # full device migration profile
+addons-forever cli import-profile <file.zip>   # restore a migration profile
 addons-forever cli set-path <AddOns dir>
 addons-forever cli set-flavor <forever|retail|...>
 addons-forever cli set-version <x.y.z>
@@ -143,7 +164,8 @@ addons-forever cli selfupdate apply            # download + verify + swap
 ```
 
 Flags: `--json` on scan, list, check, update, install, uninstall, search,
-changelog, flags, export (manifest to stdout) and selfupdate check; `--yes`
+changelog, flags, export, export-profile, import-profile and selfupdate check;
+`--yes`
 skips the interactive uninstall confirmation (piped/CI runs never prompt).
 Top-level: `addons-forever --version`, `--help`, and `--data-dir <dir>`
 (overrides `ADDONS_FOREVER_DATA_DIR`; the .ini lives in that directory).
@@ -152,10 +174,9 @@ Exit codes: 0 ok, 1 fatal error, 2 offline-gate refusal (zero requests),
 
 ## Tests
 
-`cargo test --workspace` runs the offline suite: 579 tests (200 core + 364 GUI
-+ 15 md2html)
-as of v1.0.0; no test opens a socket (the `[network] offline` gate is enforced
-in the engine, and the perf rig's request counters assert zero on refusals).
+`cargo test --workspace` runs the offline suite; no test opens a socket (the
+`[network] offline` gate is enforced in the engine, and the perf rig's request
+counters assert zero on refusals).
 `FA_LIVE=1 cargo test --workspace -- --include-ignored` adds live smoke tests
 against CurseForge, Tukui, GitHub, MMOUI and the Hub.
 
