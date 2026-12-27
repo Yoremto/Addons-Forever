@@ -44,6 +44,21 @@ The addon's folders are deleted (its saved variables in `WTF` stay, so a
 reinstall picks up where it left off). The confirmation dialog lists
 exactly which folders will be deleted.
 
+### Move to another device
+
+Open **Settings > Portable setup** and choose **Export profile...**. Online addons are
+stored as source references. Enable **Include installed files in exports** to carry the
+exact addon folders, including local addons that have no online source. App and addon
+settings are optional and never include credentials or the old device's paths.
+
+On the other device, set the AddOns folder, save Settings, then choose **Import profile...**.
+Bundled files are restored directly. Online entries without files are downloaded from their
+sources. Local entries without files are listed as skipped.
+
+WoW saved variables are never included or restored by default. To migrate them, enable
+both the export and import saved-variable options. Only files declared by the exported
+addons are included, and import backups are kept in the app's scratch folder.
+
 ### The log
 
 Open **Log** to see scans, installs and updates. Choose **Trace** on

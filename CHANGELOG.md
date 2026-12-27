@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- ZIP device migration profiles in Settings and the CLI. Online addons stay as source references, exact addon files can be embedded, and local addons are restored without a provider. App and per-addon settings are sanitized, while WoW saved variables require a separate export and import opt-in.
+
 ## [1.0.0] - 2026-12-21
 
 This release adds the Vanilla skin, custom window chrome, project artwork, and a round of layout and reliability fixes. Verified by an offline suite of 579 tests (200 core + 364 GUI + 15 md2html).

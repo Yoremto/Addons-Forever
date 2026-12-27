@@ -95,6 +95,11 @@ The app is portable: everything lives next to the executable.
 - Addon state is kept in memory and rebuilt from a scan of your AddOns folder at
   startup. No log files, no caches, no hidden data. The Log tab can export its
   contents to a file when you ask it to.
+- A migration profile is written only to the file you choose. It can contain addon
+  files and sanitized settings. API keys, tokens, the AddOns path, offline mode, window
+  geometry, the app update repository, and automatic app updates are never included.
+  WoW saved variables are included only when
+  you explicitly opt in, and are restored only when you explicitly opt in on import.
 
 ## Credentials you provide
 
@@ -106,7 +111,8 @@ Nothing is required to run the app, and every key stays in the local `.ini`.
 
 ## No-install by design
 
-The program is a single executable. It writes no registry keys, registers no
-services, and touches no files outside its own folder, the `.fa-tmp` scratch
-directory beside your `AddOns` folder, and the `AddOns` folder itself, which is
-its entire job.
+The program is a single executable. It writes no registry keys and registers no
+services. Its normal operations touch only its own folder, the `.fa-tmp` scratch
+directory beside your `AddOns` folder, and the `AddOns` folder itself. An explicit
+migration profile can also write the user-selected profile file and, only with the
+saved-variables restore opt-in, the matching files under the game's `WTF` folder.

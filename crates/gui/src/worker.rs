@@ -66,6 +66,17 @@ pub enum Cmd {
     ExportAddons(std::path::PathBuf),
     /// Install every addon listed in a portable JSON manifest.
     ImportAddons(std::path::PathBuf),
+    /// Export a ZIP migration profile, optionally including installed files,
+    /// sanitized settings, and saved variables.
+    ExportProfile {
+        path: std::path::PathBuf,
+        options: addons_forever_core::profile::ProfileExportOptions,
+    },
+    /// Restore a ZIP migration profile into this device.
+    ImportProfile {
+        path: std::path::PathBuf,
+        options: addons_forever_core::profile::ProfileImportOptions,
+    },
     /// Manual provider binding ("set source").
     Override {
         key: String,
@@ -177,6 +188,10 @@ pub enum DialogPurpose {
     ExportAddons,
     /// Settings "Import addon list...": choose the manifest to read.
     ImportAddons,
+    /// Settings "Export profile...": choose the ZIP migration profile target.
+    ExportProfile,
+    /// Settings "Import profile...": choose the ZIP migration profile to read.
+    ImportProfile,
     /// Log tab "Save log...": choose the text file, then write `text` to it
     /// (spec 6: the write runs on the SAME blocking task as the dialog).
     SaveLog { text: String },
@@ -261,6 +276,13 @@ impl DialogDriver for RfdDialogs {
                 .save_file(),
             DialogPurpose::ImportAddons => rfd::FileDialog::new()
                 .add_filter("Addons Forever export", &["json"])
+                .pick_file(),
+            DialogPurpose::ExportProfile => rfd::FileDialog::new()
+                .add_filter("Addons Forever profile", &["zip"])
+                .set_file_name("addons-forever-profile.zip")
+                .save_file(),
+            DialogPurpose::ImportProfile => rfd::FileDialog::new()
+                .add_filter("Addons Forever profile", &["zip"])
                 .pick_file(),
             DialogPurpose::SaveLog { .. } => rfd::FileDialog::new()
                 .set_file_name("addons-forever-log.txt")
@@ -380,6 +402,11 @@ pub enum Ev {
     ConfigSaved {
         id: u64,
         result: Result<(), String>,
+    },
+    /// A migration profile imported sanitized settings. The worker has already
+    /// saved them; the GUI adopts the same active config and settings draft.
+    ProfileConfigImported {
+        cfg: Box<AppConfig>,
     },
     /// AF-UI2-C3 (AFUI-12 / UX P1-3): the loader collapsed legacy
     /// per-addon auto-update flags into the global switch. The GUI shows
@@ -1748,6 +1775,137 @@ impl Worker {
         self.log(format!("import done: {ok}/{n} addon(s) in your set"));
     }
 
+    fn do_export_profile(
+        &mut self,
+        path: std::path::PathBuf,
+        options: addons_forever_core::profile::ProfileExportOptions,
+    ) {
+        let Some(dir) = self.addons_dir() else {
+            let msg = "profile export: no AddOns directory configured".to_string();
+            self.log(&msg);
+            let _ = self.ev.send(Ev::Failed {
+                key: "profile-export".into(),
+                msg,
+            });
+            return;
+        };
+        match addons_forever_core::profile::export_profile(
+            &self.store,
+            &self.cfg,
+            &dir,
+            &path,
+            options,
+        ) {
+            Ok(report) => {
+                for warning in &report.warnings {
+                    self.log(format!("profile export: {warning}"));
+                }
+                self.log(format!(
+                    "exported migration profile to {} ({} addon(s))",
+                    path.display(),
+                    report.addons
+                ));
+            }
+            Err(e) => {
+                let msg = format!("profile export failed: {e}");
+                self.log(&msg);
+                let _ = self.ev.send(Ev::Failed {
+                    key: "profile-export".into(),
+                    msg,
+                });
+            }
+        }
+    }
+
+    async fn do_import_profile(
+        &mut self,
+        path: std::path::PathBuf,
+        options: addons_forever_core::profile::ProfileImportOptions,
+    ) {
+        let Some(dir) = self.addons_dir() else {
+            let msg = "profile import: no AddOns directory configured".to_string();
+            self.log(&msg);
+            let _ = self.ev.send(Ev::Failed {
+                key: "profile-import".into(),
+                msg,
+            });
+            return;
+        };
+        // A profile replaces the visible inventory and may change flavor or
+        // channels. Supersede background work so an older scan cannot win the
+        // race and replace the imported rows afterwards.
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.gen += 1;
+        self.jobs_running = 0;
+        self.startup_check_armed = false;
+        self.pending_check_auto_apply = false;
+        self.apply_all_pending = None;
+        let report = match addons_forever_core::profile::import_profile(
+            &self.ctx,
+            &mut self.store,
+            &dir,
+            &path,
+            options,
+        )
+        .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                let msg = format!("profile import failed: {e}");
+                self.log(&msg);
+                let _ = self.ev.send(Ev::Failed {
+                    key: "profile-import".into(),
+                    msg,
+                });
+                return;
+            }
+        };
+
+        let mut cfg = report.config.clone();
+        self.store.write_overrides(&mut cfg);
+        let config_path = AppConfig::config_path(&self.data_dir);
+        if let Err(e) = cfg.save(&config_path) {
+            let msg = format!("profile import config save failed: {e}");
+            self.log(&msg);
+            let _ = self.ev.send(Ev::Failed {
+                key: "profile-import".into(),
+                msg,
+            });
+            self.emit_state_full();
+            return;
+        }
+        self.cfg = Arc::new(cfg.clone());
+        self.ctx = AppCtx::new(self.cfg.clone(), self.ctx.app_version);
+        if report.settings_applied {
+            let _ = self
+                .ev
+                .send(Ev::ProfileConfigImported { cfg: Box::new(cfg) });
+        }
+        for warning in &report.warnings {
+            self.log(warning);
+        }
+        self.emit_state_full();
+        self.log(format!(
+            "profile import done: {}/{} addon(s) restored, {} skipped, {} failed",
+            report.installed,
+            report.installed + report.skipped + report.failed,
+            report.skipped,
+            report.failed
+        ));
+        if report.saved_variables_restored > 0 {
+            self.log(format!(
+                "restored {} WoW saved variable file(s)",
+                report.saved_variables_restored
+            ));
+        }
+        if report.failed > 0 {
+            let _ = self.ev.send(Ev::Failed {
+                key: "profile-import".into(),
+                msg: format!("{} profile addon(s) failed", report.failed),
+            });
+        }
+    }
+
     /// Search fetches ALL result pages (bounded) so the UI can sort the complete
     /// result list, not just one server page.
     /// AF124 (Project-Icons): detached icon fetch - three concurrent jobs
@@ -2865,6 +3023,8 @@ async fn dispatch(
         Cmd::Changelog { key } => w.do_changelog(key).await,
         Cmd::ExportAddons(p) => w.do_export(p),
         Cmd::ImportAddons(p) => w.do_import(p).await,
+        Cmd::ExportProfile { path, options } => w.do_export_profile(path, options),
+        Cmd::ImportProfile { path, options } => w.do_import_profile(path, options).await,
         Cmd::SetFlags {
             key,
             auto,
